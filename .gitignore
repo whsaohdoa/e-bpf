@@ -11,3 +11,8 @@ target/
 # Local, machine-specific Docker settings (mirrors, host paths, container
 # names, privilege posture). See .env.template for the documented defaults.
 .env
+
+# Local run artifacts (E10 harness evidence, packet/aggregate CSVs, CI snapshots).
+# `out/ci/e10/` is uploaded as an artifact by `.github/workflows/e10.yml`; nothing
+# under `out/` is ever committed. Do not add a second output directory.
+out/

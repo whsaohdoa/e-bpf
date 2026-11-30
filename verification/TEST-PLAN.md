@@ -272,6 +272,18 @@ BLOCK 键的 16 列 schema），全部毫秒级、不加载 eBPF。
 | S-04 | SIGKILL（不可 flush） | 文档化的"允许丢 partial"，但 CSV 不损坏、可解析 |
 | S-05 | `cargo mutants`（`aggregate.rs`） | mutation score ≥ 70% |
 
+### 5.6 E10 控制面真机链路（4 条，跨 Rust/Spring/k3d）
+
+约定同 §5：`E10-` 前缀；“层级”指 ADR-0015 的 CI 档位，`本地` 指开发者机器（`env-up.sh` 起的
+栈）；命令细节只在 `CONTRIBUTING.md` §6.1，本表只写用例口径。
+
+| id | 层级 | 前置 | 场景 | 期望 |
+|---|---|---|---|---|
+| E10-1 | 本地 / L2 | Docker + Compose v2；无遗留 `cc-*` 容器 | 一键起环境：`env-up.sh --profile dev` → `env-check.sh --profile dev` → 再执行一次 `env-up.sh` → `env-down.sh` | dev 就绪 ≤3 min、`env-check` 全绿、第二次 `up` 幂等无副作用、`down` 后 `docker ps` 无 `cc-*` 且 `k3d cluster list` 无 `cc-train0` |
+| E10-2 | 本地 / L3 | 宿主 Linux + k3d v5.9.0（特权 Pod）；E8 的 `cc-agents` 命名空间/TLS secret/netpol 已就绪 | agent 上报：`env-up.sh --profile train0 --agent` 后等 `kubectl -n cc-agents get pod probe-agent` Ready、agent 日志连上 9090；重启 Pod 两次再看 `control.agent` | Pod Ready 且 XDP 挂在 `veth1a`；`machine_id='probe-agent'` 的行数保持 1（不随 Pod 名漂移膨胀）；`env-up --agent` 自动写入准入行（`agent_id=agent-m1`、`status=active`）；日志无 `--window-ms must be between` 类拒绝 |
+| E10-3 | 本地 / L3 | E10-2 成功；E8-1 的 `report_sample` 已合并落库 | 造流入库：`e10-check.sh`（`kubectl exec -c load -- xtask send --iface veth1b --count 100 --only accept` → 30s 轮询三表 → 引用完整性 SQL → 二次发送） | `report_window ≥1`、`report ≥1`、`report_sample ≥1`，`report_sample(window_id,key_hash)` ⊆ `report` 0 行违规，窗口数继续递增；失败落 `out/ci/e10/<ts>/` 并非 0 退出 |
+| E10-4 | L2 / L3 | `.github/workflows/e10.yml` 已合入；PR 命中 `control-center/**`、`probe/**`、workflow 自身；L3 需 nightly 或 `workflow_dispatch` | CI 档位：PR 跑 L2；手动/定时跑 L3；故意改坏 `smoke.sh` 的断言看 L2 变红 | L2 在 PR 上绿且阻断（红则不能合并）、`gate` 把 skipped 聚合成绿；L3 成败都不影响 PR 合并，且每次运行都有 `e10-evidence-*` artifact（含 `out/ci/e10/`） |
+
 ---
 
 ## 6. 确定性与抗抖动
@@ -296,6 +308,11 @@ BLOCK 键的 16 列 schema），全部毫秒级、不加载 eBPF。
 | bpf | 每个 PR（并行） | `cargo +nightly build -p probe-ebpf --target bpfel-unknown-none -Z build-std=core`（等价 build.rs 的编译门） | < 2 min |
 | e2e | push main / 打 tag / 手动 | 特权容器内 L3（`--privileged`，挂 `/sys/kernel/btf`），产物：JUnit + 归一化 CSV + `bpftool net` | < 6 min |
 | nightly | 定时 | L4（S-01..S-05）+ e2e×5 抖动探测 | 45 min |
+
+控制中心侧的 E10 档位不在本表：`.github/workflows/e10.yml` 的 L2（compose 四镜像 build +
+`smoke.sh`/`audit-check.sh`，PR 阻断）与 L3（k3d 特权 agent + `e10-check.sh`，nightly/手动，
+`continue-on-error` 非阻断）对应 §5.6 的 E10-4，职责划分见 `docs/adr/0015-ci-tiering.md`。
+
 
 ```yaml
 name: ci

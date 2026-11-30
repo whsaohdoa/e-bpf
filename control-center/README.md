@@ -54,7 +54,9 @@ k3d 下同样的名字走 Traefik Ingress，`/api` → `cc-mgmt`，`/` → `cc-w
 在该端口上提供原生 gRPC，`cc.role=mgmt` 不注册任何 `BindableService`，所以不监听 9090 ——
 `scripts/smoke.sh` 的两条断言分别盯这两个事实。k3d 侧的 agent 命名空间、TLS secret 与 netpol
 接线已由 E8 落地（`scripts/k3d-certs.sh`，清单见 `deploy/k3d/k8s/05-agents-namespace.yaml`、
-`75-agent-netpol.yaml`），特权 agent 容器本身仍属 E10。
+`75-agent-netpol.yaml`）；特权 agent 容器与真机造流由 E10 落地（`probe/Dockerfile.agent` 镜像 +
+`deploy/k3d/k8s/80-agent-pod.yaml`，`scripts/env-up.sh --profile train0 --agent` 拉起，
+`scripts/e10-check.sh` 断言入库）。
 
 ## 3. 快速开始（compose）
 
@@ -88,8 +90,9 @@ bash scripts/k3d-down.sh
 （`cc-train0/control-plane-tls` 给服务端、`cc-agents/agent-tls` 给 agent 客户端），证书含
 集群内 SAN `cc-control.cc-train0.svc.cluster.local`；旧证书缺这个 SAN 时会自动轮换。
 `cc-agents` 命名空间与单向 netpol 在 `deploy/k3d/k8s/05-agents-namespace.yaml`、
-`75-agent-netpol.yaml` 里（agent 只能出向 9090，别的都拒）。k3d 下的 agent 容器本身
-（特权、挂载 `agent-tls`）还没做，属 E10。
+`75-agent-netpol.yaml` 里（agent 只能出向 9090，别的都拒）；k3d 下的 agent 容器（特权、挂载
+`agent-tls`、同 Pod 内 `veth1a`/`veth1b` 数据面）由 E10 的 `80-agent-pod.yaml` 落地，
+`env-up.sh --profile train0 --agent` 负责构建并导入镜像后 apply 它。
 
 ## 5. 数据库与迁移
 
@@ -126,7 +129,10 @@ bash scripts/k3d-down.sh
 种子数据（admin/aud/alice/bob/carol、g1/g2、m1/m2）、审计只追加、outbox 表结构、
 两库物理隔离、compose + k3d 两套部署、全程 UTC、`control.agent.v1.AgentControl` gRPC
 服务端（9090，mTLS `clientAuth=REQUIRE`；Watch 仍 `UNIMPLEMENTED`）、k3d 的 `cc-agents`
-命名空间 + 两个 TLS secret + 9090 单向放行（E8，`scripts/k3d-agent-check.sh` 验收）。
+命名空间 + 两个 TLS secret + 9090 单向放行（E8，`scripts/k3d-agent-check.sh` 验收）+
+特权 `probe-agent` Pod（E10：固定 machine_id、Pod 内 veth 对、`e10-check.sh` 断言三表入库）、
+一键环境编排（E10：`scripts/env-up.sh`/`env-check.sh`/`env-down.sh`）、CI 档位
+（`.github/workflows/e10.yml`：L2 compose 冒烟 PR 阻断、L3 k3d 真机链路 nightly 非阻断）。
 
 还没有（对应计划后续切片，不假装完成）：
 
@@ -152,8 +158,8 @@ app/                     Maven 单模块 cc-service（Boot 4.1.2 / Java 21）
   src/main/resources/db/{mgmt,control}/changelog.sql   Liquibase formatted SQL
 web/                     Vite + React SPA（dev 代理 /api → 127.0.0.1:8081）
 deploy/images/           四个镜像的 Dockerfile + cc-pg initdb + nginx.conf
-deploy/k3d/              cluster.yaml + k8s/ 清单（kustomize；含 05-agents-namespace.yaml、75-agent-netpol.yaml）
-scripts/                 up/down/smoke/p95/audit-check/migrate/psql/k3d-up/k3d-down/k3d-certs/k3d-agent-check
+deploy/k3d/              cluster.yaml + k8s/ 清单（kustomize；含 05-agents-namespace.yaml、75-agent-netpol.yaml、80-agent-pod.yaml）
+scripts/                 up/down/smoke/p95/audit-check/migrate/psql/k3d-up/k3d-down/k3d-certs/k3d-agent-check，以及 E10 的 env-up/env-check/env-down/e10-check/e10-faildump
 compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(profile tools)
 ```
 
@@ -163,14 +169,19 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
 - 单实例假设原样保留（内存防重放、单副本 StatefulSet），这是计划明确的范围。
 - `cc-toolbox` 需要 `--profile tools` 才起，且不挂 docker.sock：它查库、造 token，不编排容器。
 - 首次 `migrate.sh` 会在容器里下载 Liquibase 插件，几分钟；之后有 Maven 缓存则很快。
-- **CI 只覆盖「不装 Docker 的校验」**：`.github/workflows/control-center.yml` 跑 `mvn package`、
-  `npm ci && npm run build`、compose/kustomize 清单与脚本语法；四个镜像的 `docker build`、
-  k3d 起集群、smoke 仍只在本地 `scripts/*.sh`，所以 CI 绿不等于栈能起。
-- **E8 接线已完成，特权 agent 容器未落地**：`probe-agent` 已经会说 gRPC（见
-  `probe/README.md` 的「控制面通信」），这里的 `AgentControl` 服务端也已就绪，k3d 侧现在有
-  `cc-agents` 命名空间（`deploy/k3d/k8s/05-agents-namespace.yaml`）、两个 TLS secret
-  （`scripts/k3d-certs.sh` 把 `dev-certs.sh` 的 PKI 发布为 `cc-train0/control-plane-tls` 与
-  `cc-agents/agent-tls`，含集群内 SAN）和单向 netpol（`deploy/k3d/k8s/75-agent-netpol.yaml`），
-  `scripts/k3d-agent-check.sh` 逐条验收（mTLS 握手成功、8080 与 9090 跨命名空间均被拒）。
-  但真正跑 eBPF 的 agent 需要特权容器（E10），所以「agent 上报 → Web 可见」仍没有真机证据，
-  `ReportWindows` 目前只会来自测试流量。`Watch` 方法仍是 `UNIMPLEMENTED`（流式订阅留到后续迭代）。
+- **CI 分两档（E10）**：`.github/workflows/control-center.yml` 仍只跑「不装 Docker 的校验」
+  （`mvn package`、`npm ci && npm run build`、compose/kustomize 清单与脚本语法）；E10 新增
+  `.github/workflows/e10.yml`——L2 在 PR 上**阻断**，跑 `docker compose build` 四镜像 +
+  `scripts/up.sh`/`smoke.sh`/`audit-check.sh`；L3 只在 nightly/手动触发、`continue-on-error`
+  **非阻断**，起 k3d + 特权 agent 并跑 `e10-check.sh`，把 `out/ci/e10/` 作为 artifact 留档。
+  所以 CI 绿只代表 compose 栈能起；k3d 真机链路仍是报告态（S2 观察期，见 ADR-0015）。
+- **E8 接线 + E10 特权 agent 容器**：`probe-agent` 会说 gRPC（见 `probe/README.md` 的
+  「控制面通信」），`AgentControl` 服务端已就绪；k3d 侧现在有 `cc-agents` 命名空间
+  （`deploy/k3d/k8s/05-agents-namespace.yaml`）、两个 TLS secret（`scripts/k3d-certs.sh` 把
+  `dev-certs.sh` 的 PKI 发布为 `cc-train0/control-plane-tls` 与 `cc-agents/agent-tls`，含集群内
+  SAN）、单向 netpol（`deploy/k3d/k8s/75-agent-netpol.yaml`）与特权 Pod
+  （`deploy/k3d/k8s/80-agent-pod.yaml`：固定 `machine_id=probe-agent`、`veth1a` 挂 XDP、
+  同 Pod 的 `load` 容器从 `veth1b` 造流）；`scripts/env-up.sh --profile train0 --agent` 一条命令
+  拉起，`scripts/e10-check.sh` 断言 `report_window`/`report`/`report_sample` 三表入库与引用完整性。
+  **真机证据见 `docs/design/E10-review.md`（S1/S3/S4/S5 已回填，S2 待 CI L3）与
+  `verification/REPORT-e10.md`**，`Watch` 方法仍是 `UNIMPLEMENTED`（流式订阅留到后续迭代）。

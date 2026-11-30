@@ -75,6 +75,10 @@ ADR 不写进度。能力"有没有实现、实现到哪"只看 `docs/STATUS.md`
 | [0009](0009-review-lightweight-gate.md) | 评审降配但 gate 必绿 | 已接受 | 2026-11-18 | ≥1 条实质 review，不强制 approve，gate 兜底 |
 | [0010](0010-docs-single-entry.md) | 文档单入口 probe/docs/ | 已接受 | 2026-11-18 | 文档入库评审，外层 docs 副本废弃 |
 | [0011](0011-ci-gate-layering.md) | CI 与门禁分层 | 已接受（D7 待拍板） | 2026-11-18 | gate 恒执行，Docker 依赖用例不阻塞，CI 不跑真 PG |
+| [0012](0012-environment-orchestration.md) | 环境编排：dev/train0 双轨 + env-up/check/down | 已接受 | 2026-12-01 | 三脚本唯一入口、双 profile、可重入可拆除，`--agent` 显式叠加 |
+| [0013](0013-privileged-agent-container.md) | 特权 agent 容器：Dockerfile.agent + 特权 Pod + 固定 machine_id | 已接受 | 2026-12-01 | 独立镜像 B-3，Pod 持 veth/bpffs，machine_id 不随 Pod 名漂移 |
+| [0014](0014-datapath-and-traffic.md) | 数据面与造流：同 Pod 同 netns veth，复用 xtask send | 已接受 | 2026-12-01 | veth 对在 Pod 内闭环，断言只认三表入库与幂等 |
+| [0015](0015-ci-tiering.md) | CI 档位：L2 阻断、L3 报告态 | 已接受 | 2026-12-01 | compose 冒烟进 PR 门，k3d 真机链路 nightly 非阻断并留证据 |
 
 ## 维护规则
 

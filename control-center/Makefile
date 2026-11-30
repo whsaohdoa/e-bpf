@@ -3,7 +3,8 @@
 # On Windows without make, call the same scripts through Git Bash: bash scripts/up.sh
 SHELL := /bin/bash
 
-.PHONY: help up down wipe smoke p95 audit-check migrate psql k3d-up k3d-down k3d-status test clean
+.PHONY: help up down wipe smoke p95 audit-check migrate psql k3d-up k3d-down k3d-status \
+	env-up env-down env-check e10-check test clean
 
 help:
 	@echo "make up            build and start the compose stack (pg + mgmt + control + web)"
@@ -17,6 +18,12 @@ help:
 	@echo "make k3d-up        same stack on a k3d cluster (port 8080, compose must be down)"
 	@echo "make k3d-down      delete the k3d cluster"
 	@echo "make k3d-status    pods, services and ingress"
+	@echo "make env-up PROFILE=dev|train0 [AGENT=1] [BUILD=1] [WIPE=1] [NEW_CERTS=1] [HOST_NETWORK=1]"
+	@echo "                   one-command environment; AGENT=1 adds the probe-agent"
+	@echo "make env-down PROFILE=dev|train0 [WIPE=1] [NEW_CERTS=1]"
+	@echo "                   tear the environment down and assert no residue"
+	@echo "make env-check PROFILE=dev|train0   read-only health check of that environment"
+	@echo "make e10-check [TIMEOUT=30] [COUNT=100]   E10 acceptance against the train0 agent"
 	@echo "make test          mvn test for the service (needs network on first run)"
 
 up:
@@ -51,6 +58,20 @@ k3d-down:
 
 k3d-status:
 	kubectl -n cc-train0 get pods,svc,ingress
+
+# E10 orchestration: thin wrappers only, all logic lives in scripts/env-*.sh.
+# Optional flags are expanded in place; an unset variable simply drops its flag.
+env-up:
+	bash scripts/env-up.sh --profile $(or $(PROFILE),dev) $(if $(filter 1,$(AGENT)),--agent) $(if $(filter 1,$(HOST_NETWORK)),--host-network) $(if $(filter 1,$(BUILD)),--build) $(if $(filter 1,$(WIPE)),--wipe) $(if $(filter 1,$(NEW_CERTS)),--new-certs) $(if $(IFACE),--iface $(IFACE))
+
+env-down:
+	bash scripts/env-down.sh --profile $(or $(PROFILE),dev) $(if $(filter 1,$(WIPE)),--wipe) $(if $(filter 1,$(NEW_CERTS)),--new-certs)
+
+env-check:
+	bash scripts/env-check.sh --profile $(or $(PROFILE),dev)
+
+e10-check:
+	bash scripts/e10-check.sh $(if $(TIMEOUT),--timeout $(TIMEOUT)) $(if $(COUNT),--count $(COUNT)) $(if $(FRAMES),--frames $(FRAMES))
 
 test:
 	docker run --rm --network host -v "$(CURDIR)/app:/app" -w /app \
