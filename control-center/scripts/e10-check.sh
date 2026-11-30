@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# E10 acceptance for the privileged probe-agent Pod (W3, design §5.3).
+#
+# Five steps, each one fatal on failure; a failure runs e10-faildump.sh first so
+# the run always leaves evidence:
+#
+#   1. wait until cc-agents/probe-agent is Ready (timeout, then a clear hint)
+#   2. replay the e2e fixture frames into veth1b from the `load` container, which
+#      shares the Pod netns, so the agent's XDP program sees them on veth1a
+#   3. poll control.report_window / control.report / control.report_sample until
+#      each has at least one row for the agent (the window is 1000 ms plus
+#      flush 100 ms / scan 50 ms, so 30 s is ample)
+#   4. referential integrity: no report row without its report_window parent and
+#      no report_sample row without the matching report row
+#   5. idempotency: send a second batch, assert the window count grows, the new
+#      window ids are strictly newer, and the old windows were neither rewritten
+#      nor duplicated
+#
+# agent_id vs machine_id (the trap this SQL exists for): the control plane keys
+# every report row by the agent identity it authenticated, which is the client
+# certificate CN -- dev-certs.sh:72 issues /CN=agent-m1 -- while the Pod pins the
+# fixed machine id "probe-agent" (decision D6, deploy/k3d/k8s/80-agent-pod.yaml).
+# Writing `agent_id = 'probe-agent'` therefore matches nothing. The scripts resolve
+# agent_id from control.agent.machine_id first; the sketch in
+# docs/design/E10-implementation-plan.md §3.2 (G2) that hardcodes it is a typo.
+#
+# Schema: db/control/changelog.sql
+#   control.agent          :4-13 and :87-96 (machine_id added, then made nullable)
+#   control.report_window  :125-135 (PK agent_id+window_id)
+#   control.report         :143-157 (FK -> report_window)
+#   control.report_sample  :158-165 (PK includes ts_offset_ns, no FK)
+#
+# Usage: e10-check.sh [--timeout SEC] [--ready-timeout SEC] [--count N]
+#                      [--frames DIR] [--help]
+# Only bash, kubectl and psql in the cluster are used; no jq, no yq, no host psql.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib.sh"
+
+CLUSTER="${CC_K3D_CLUSTER:-cc-train0}"
+AGENT_NS="${CC_AGENT_NS:-cc-agents}"
+AGENT_POD="${CC_AGENT_POD:-probe-agent}"
+LOAD_CONTAINER="${CC_AGENT_LOAD_CONTAINER:-load}"
+# 80-agent-pod.yaml (C-1): the agent attaches XDP to veth1a, the fixture frames are
+# replayed into its peer veth1b. Both live in the Pod netns.
+LOAD_IFACE="${CC_AGENT_LOAD_IFACE:-veth1b}"
+PG_NS=cc-train0
+PG_STS="${CC_PG_STS:-cc-pg}"
+PG_USER="${CC_PG_USER:-postgres}"
+PG_DB="${CC_PG_DB:-control}"
+# D6: fixed machine id; see the header for why it is not the agent_id.
+MACHINE_ID="${CC_AGENT_MACHINE_ID:-probe-agent}"
+
+TIMEOUT=30
+READY_TIMEOUT=180
+COUNT=100
+FRAMES_DIR="${E10_FRAMES_DIR:-}"
+
+usage() {
+    cat <<'EOF'
+Usage: e10-check.sh [options]
+
+Prove that the privileged probe-agent Pod registers, reports aggregated windows
+and samples, and stays idempotent over two traffic batches.
+
+  --timeout SEC        overall poll budget for each wait phase (default 30)
+  --ready-timeout SEC  budget for the Pod to become Ready (default 180)
+  --count N            frame-batch repetitions per send (default 100, 9 frames each)
+  --frames DIR         frame directory inside the agent image (default: image default)
+  -h, --help           show this help
+
+On success prints, as its last line:
+  PASS report_window=N report=M report_sample=K
+On failure it dumps evidence with e10-faildump.sh and exits non-zero.
+EOF
+}
+
+need_number() { # need_number FLAG VALUE
+    [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -gt 0 ] \
+        || fail "$1 expects a positive integer, got '$2'"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --timeout)
+            [ $# -ge 2 ] || fail "--timeout needs a value"
+            need_number "$1" "$2"
+            TIMEOUT=$2
+            shift 2
+            ;;
+        --ready-timeout)
+            [ $# -ge 2 ] || fail "--ready-timeout needs a value"
+            need_number "$1" "$2"
+            READY_TIMEOUT=$2
+            shift 2
+            ;;
+        --count)
+            [ $# -ge 2 ] || fail "--count needs a value"
+            need_number "$1" "$2"
+            COUNT=$2
+            shift 2
+            ;;
+        --frames)
+            [ $# -ge 2 ] || fail "--frames needs a directory"
+            FRAMES_DIR=$2
+            shift 2
+            ;;
+        *)
+            printf 'e10-check: unknown argument: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+# ------------------------------------------------------------------------------
+# helpers
+# ------------------------------------------------------------------------------
+# psql_query SQL -- one -tA result through the in-cluster postgres (local socket,
+# so no password; POSTGRES_USER/POSTGRES_DB come from 20-pg.yaml).
+psql_query() {
+    kubectl -n "$PG_NS" exec -i "statefulset/$PG_STS" -- \
+        psql -U "$PG_USER" -d "$PG_DB" -tA -v ON_ERROR_STOP=1 -c "$1"
+}
+
+# psql_scalar SQL -- first line of a single-value query; fails on psql errors.
+psql_scalar() {
+    local out
+    out="$(psql_query "$1" 2>&1)" || return 1
+    out="${out%%$'\n'*}"
+    printf '%s\n' "$out"
+}
+
+# evidence_dump -- run e10-faildump.sh and echo where it wrote, best effort.
+evidence_dump() {
+    local dir=""
+    warn "collecting failure evidence"
+    dir="$(bash "$SCRIPT_DIR/e10-faildump.sh" 2>/dev/null | tail -n 1 || true)"
+    if [ -n "$dir" ]; then
+        printf 'evidence: %s\n' "$dir" >&2
+    else
+        printf 'evidence: e10-faildump.sh produced no directory\n' >&2
+    fi
+}
+
+# die MESSAGE -- warn, dump evidence, leave non-zero.
+die() {
+    warn "$*"
+    evidence_dump
+    exit 1
+}
+
+# send_batch N -- replay the accept fixtures into LOAD_IFACE from the load
+# container. `--only accept` keeps the run deterministic (9 frames per count).
+send_batch() {
+    local n=$1
+    local frames=()
+    if [ -n "$FRAMES_DIR" ]; then
+        frames=(--frames "$FRAMES_DIR")
+    fi
+    log "sending $n frame batches into $LOAD_IFACE (container '$LOAD_CONTAINER')"
+    kubectl -n "$AGENT_NS" exec "$AGENT_POD" -c "$LOAD_CONTAINER" -- \
+        /usr/local/bin/xtask send --iface "$LOAD_IFACE" ${frames[@]+"${frames[@]}"} \
+        --count "$n" --only accept \
+        || die "xtask send failed inside $AGENT_NS/$AGENT_POD container '$LOAD_CONTAINER'; inspect: kubectl -n $AGENT_NS logs $AGENT_POD -c $LOAD_CONTAINER"
+}
+
+# resolve_agent_id -- agent_id bound to MACHINE_ID, empty when nothing registered.
+resolve_agent_id() {
+    local aid
+    aid="$(psql_scalar "select agent_id from control.agent where machine_id = '$MACHINE_ID' order by coalesce(registered_at, created_at) desc nulls last limit 1" 2>/dev/null)" || return 1
+    [[ "$aid" =~ ^[A-Za-z0-9._:@-]+$ ]] || return 1
+    printf '%s\n' "$aid"
+}
+
+# three_counts -- "report_window|report|report_sample" for AGENT_ID, or fail.
+three_counts() {
+    psql_scalar "select
+  (select count(*) from control.report_window where agent_id = '$AGENT_ID'),
+  (select count(*) from control.report where agent_id = '$AGENT_ID'),
+  (select count(*) from control.report_sample where agent_id = '$AGENT_ID')"
+}
+
+# ------------------------------------------------------------------------------
+# preflight
+# ------------------------------------------------------------------------------
+command -v kubectl >/dev/null 2>&1 || fail "kubectl is required but not on PATH"
+kubectl config current-context 2>/dev/null | grep -qx "k3d-$CLUSTER" \
+    || fail "kubectl context is not k3d-$CLUSTER; start the integration environment with: bash scripts/env-up.sh --profile train0 --agent"
+
+# ------------------------------------------------------------------------------
+# step 1: the Pod is Ready
+# ------------------------------------------------------------------------------
+log "1/5 waiting for pod/$AGENT_POD in namespace $AGENT_NS (timeout ${READY_TIMEOUT}s)"
+kubectl -n "$AGENT_NS" wait --for=condition=Ready "pod/$AGENT_POD" \
+    --timeout="${READY_TIMEOUT}s" \
+    || die "pod/$AGENT_POD did not become Ready within ${READY_TIMEOUT}s; inspect: kubectl -n $AGENT_NS describe pod $AGENT_POD"
+ok "pod/$AGENT_POD is Ready"
+
+# ------------------------------------------------------------------------------
+# step 2: send the first batch
+# ------------------------------------------------------------------------------
+send_batch "$COUNT"
+
+# ------------------------------------------------------------------------------
+# step 3: wait until all three tables hold at least one row for this agent
+# ------------------------------------------------------------------------------
+log "3/5 polling report_window/report/report_sample (timeout ${TIMEOUT}s)"
+AGENT_ID=""
+WINDOWS=0
+REPORTS=0
+SAMPLES=0
+deadline=$((SECONDS + TIMEOUT))
+while :; do
+    if [ -z "$AGENT_ID" ]; then
+        if AGENT_ID="$(resolve_agent_id)"; then
+            log "machine_id '$MACHINE_ID' is bound to agent_id '$AGENT_ID'"
+        else
+            AGENT_ID=""
+        fi
+    fi
+    if [ -n "$AGENT_ID" ]; then
+        if raw="$(three_counts 2>/dev/null)"; then
+            IFS='|' read -r w r s <<<"$raw" || true
+            [[ "$w" =~ ^[0-9]+$ ]] && WINDOWS=$w
+            [[ "$r" =~ ^[0-9]+$ ]] && REPORTS=$r
+            [[ "$s" =~ ^[0-9]+$ ]] && SAMPLES=$s
+        fi
+        if [ "$WINDOWS" -ge 1 ] && [ "$REPORTS" -ge 1 ] && [ "$SAMPLES" -ge 1 ]; then
+            break
+        fi
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+        die "no report rows after ${TIMEOUT}s: report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES (agent_id=${AGENT_ID:-unresolved}); the agent registers over mTLS -- if it logged 'agent.identity_mismatch', the agent is not enrolled yet: run 'bash scripts/env-up.sh --profile train0 --agent' (it writes control.agent) and re-check; logs: kubectl -n $AGENT_NS logs $AGENT_POD -c agent"
+    fi
+    sleep 2
+done
+ok "report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES"
+
+# ------------------------------------------------------------------------------
+# step 4: referential integrity -- every child row has its parent
+# ------------------------------------------------------------------------------
+log "4/5 checking referential integrity (0 orphan rows expected)"
+# report has an explicit FK to report_window, report_sample has none, so the two
+# invariants are asserted the same way: LEFT JOIN ... IS NULL counts orphans.
+if orphans="$(psql_scalar "select
+  (select count(*) from control.report r
+     left join control.report_window w
+       on w.agent_id = r.agent_id and w.window_id = r.window_id
+    where w.agent_id is null),
+  (select count(*) from control.report_sample s
+     left join control.report r
+       on r.agent_id = s.agent_id and r.window_id = s.window_id and r.key_hash = s.key_hash
+    where r.agent_id is null)" 2>/dev/null)"; then
+    IFS='|' read -r ORPHAN_REPORT ORPHAN_SAMPLE <<<"$orphans" || true
+    [[ "$ORPHAN_REPORT" =~ ^[0-9]+$ ]] && [[ "$ORPHAN_SAMPLE" =~ ^[0-9]+$ ]] \
+        || die "unexpected integrity query output: '$orphans'"
+    [ "$ORPHAN_REPORT" -eq 0 ] \
+        || die "control.report rows without a control.report_window parent: $ORPHAN_REPORT"
+    [ "$ORPHAN_SAMPLE" -eq 0 ] \
+        || die "control.report_sample rows without the matching control.report row: $ORPHAN_SAMPLE"
+    ok "report ⊆ report_window and report_sample ⊆ report (0 orphan rows)"
+else
+    die "referential integrity query failed"
+fi
+
+# ------------------------------------------------------------------------------
+# step 5: idempotency -- a second batch only appends newer windows
+# ------------------------------------------------------------------------------
+log "5/5 idempotency: second batch, then compare window state"
+PREV_WINDOWS=$WINDOWS
+PREV_MAX="$(psql_scalar "select coalesce(max(window_id), 0) from control.report_window where agent_id = '$AGENT_ID'" 2>/dev/null)" \
+    || die "cannot read max(window_id)"
+[[ "$PREV_MAX" =~ ^[0-9]+$ ]] || die "unexpected max(window_id) output: '$PREV_MAX'"
+
+send_batch "$COUNT"
+
+deadline=$((SECONDS + TIMEOUT))
+while :; do
+    if now="$(psql_scalar "select count(*) from control.report_window where agent_id = '$AGENT_ID'" 2>/dev/null)"; then
+        [[ "$now" =~ ^[0-9]+$ ]] && WINDOWS=$now
+    fi
+    [ "$WINDOWS" -gt "$PREV_WINDOWS" ] && break
+    if [ "$SECONDS" -ge "$deadline" ]; then
+        die "window count did not grow after the second batch: before=$PREV_WINDOWS now=$WINDOWS after ${TIMEOUT}s"
+    fi
+    sleep 2
+done
+
+MAX2="$(psql_scalar "select coalesce(max(window_id), 0) from control.report_window where agent_id = '$AGENT_ID'" 2>/dev/null)" \
+    || die "cannot read max(window_id) after the second batch"
+DUP="$(psql_scalar "select count(*) from (select agent_id, window_id from control.report_window where agent_id = '$AGENT_ID' group by agent_id, window_id having count(*) > 1) d" 2>/dev/null)" \
+    || die "cannot check duplicate windows"
+OLD_ROWS="$(psql_scalar "select count(*) from control.report_window where agent_id = '$AGENT_ID' and window_id <= $PREV_MAX" 2>/dev/null)" \
+    || die "cannot count the older windows"
+
+[[ "$MAX2" =~ ^[0-9]+$ ]] || die "unexpected max(window_id) output: '$MAX2'"
+[[ "$DUP" =~ ^[0-9]+$ ]] || die "unexpected duplicate-check output: '$DUP'"
+[[ "$OLD_ROWS" =~ ^[0-9]+$ ]] || die "unexpected old-window count: '$OLD_ROWS'"
+[ "$DUP" -eq 0 ] || die "duplicate (agent_id, window_id) rows: $DUP"
+[ "$OLD_ROWS" -eq "$PREV_WINDOWS" ] \
+    || die "the older windows were rewritten or lost: expected $PREV_WINDOWS rows with window_id <= $PREV_MAX, found $OLD_ROWS"
+[ "$MAX2" -gt "$PREV_MAX" ] \
+    || die "window ids did not advance: before <= $PREV_MAX, after <= $MAX2"
+ok "windows grew $PREV_WINDOWS -> $WINDOWS, max window_id $PREV_MAX -> $MAX2, old rows intact"
+
+# Final snapshot for the PASS line (the second batch may have added rows meanwhile).
+if raw="$(three_counts 2>/dev/null)"; then
+    IFS='|' read -r WINDOWS REPORTS SAMPLES <<<"$raw" || true
+    [[ "$WINDOWS" =~ ^[0-9]+$ ]] || die "unexpected final report_window count: '$WINDOWS'"
+    [[ "$REPORTS" =~ ^[0-9]+$ ]] || die "unexpected final report count: '$REPORTS'"
+    [[ "$SAMPLES" =~ ^[0-9]+$ ]] || die "unexpected final report_sample count: '$SAMPLES'"
+else
+    die "final count query failed"
+fi
+
+printf 'PASS report_window=%s report=%s report_sample=%s\n' "$WINDOWS" "$REPORTS" "$SAMPLES"
