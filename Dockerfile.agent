@@ -1,0 +1,258 @@
+# syntax=docker/dockerfile:1
+# check=skip=SecretsUsedInArgOrEnv
+#
+# LLVM_GPG_KEY_URL is the URL of a *public* signing key, not a secret; the
+# SecretsUsedInArgOrEnv check flags it on the name alone (hence the skip above).
+#
+# E10 image for the privileged probe-agent Pod (`control-center/deploy/k3d/k8s/
+# 80-agent-pod.yaml`, design B-3 in docs/design/E10-environment-and-harness.md
+# §4.2). Unlike Dockerfile.ci this is not a "binary-only" image: the same
+# binary runs as an agent, as the veth/init helper, and as the in-Pod traffic
+# generator, so the runtime layer carries iproute2 (`ip` in the initContainer,
+# and to inspect veth1a by hand), ca-certificates and openssl (mTLS is rustls;
+# the CLI is only there so `openssl s_client` works for the S4 spike and for
+# debugging a certificate problem inside the Pod). It stays root-only because
+# XDP attach, veth creation and the bpffs mount are all privileged work.
+#
+# A second CLI ships in the same image (design D3): /usr/local/bin/xtask, which
+# `e10-check.sh` runs from the Pod's `load` container as
+# `xtask send --iface veth1b --count 100 --only accept`.
+#
+# The test frames are copied as well, at the *compile-time* path
+# `testkit::frames_dir()` resolves to: probe/testkit/src/lib.rs bakes
+# env!("CARGO_MANIFEST_DIR") (/src/testkit) at build time and appends
+# `probe/tests/fixtures/frames`, so in the image that is
+# /src/probe/tests/fixtures/frames. Without them `xtask send` has no default
+# `--frames` directory and fails with "no frame matched" on the first run.
+#
+# Build the glibc smoke target (required by .github/workflows/agent-image.yml):
+#   docker build -f Dockerfile.agent --target check -t probe-agent:check .
+#
+# Build the runnable image used by the Pod:
+#   docker build -f Dockerfile.agent -t probe-agent:dev .
+#
+# Both stages are copied from/targeted after the same toolchain stage as
+# Dockerfile.ci, so a normal image build warms the caches this one reuses.
+# Machine-specific mirrors are build args with upstream defaults, matching
+# Dockerfile.ci and .env.template; a CI checkout has no .env, so pass them
+# explicitly there:
+#   docker build -f Dockerfile.agent --target check \
+#     --build-arg UBUNTU_BOOTSTRAP_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu \
+#     --build-arg UBUNTU_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/ubuntu \
+#     --build-arg LLVM_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/llvm-apt \
+#     --build-arg RUSTUP_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/rustup \
+#     --build-arg CARGO_REGISTRY_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/ \
+#     -t probe-agent:check .
+#
+# Run it (the Pod manifest is the supported way; for a manual smoke):
+#   docker run --rm --privileged probe-agent:dev --help
+
+ARG BASE_IMAGE=ubuntu:24.04
+
+# Base for the final image. It must supply a libc at least as new as
+# BASE_IMAGE's, because the binaries are dynamically linked against that glibc.
+ARG RUNTIME_BASE=ubuntu:24.04
+
+# ---------------------------------------------------------------------------
+# Stage 1: toolchain. Kept byte-identical in intent to Dockerfile.ci's
+# toolchain stage (same args, same defaults, same layers), because building
+# `probe-agent` needs the very same LLVM + bpf-linker + dual Rust channel: the
+# `probe` crate it links pulls in the eBPF object through its build script.
+# Docker has no cross-file stage reuse, so this is a deliberate copy; change
+# both stages together when the toolchain changes.
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS toolchain
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG DEBIAN_FRONTEND=noninteractive
+
+# Same mirror knobs and defaults as Dockerfile.ci. Do not append a trailing
+# slash.
+ARG UBUNTU_BOOTSTRAP_MIRROR=http://archive.ubuntu.com/ubuntu
+ARG UBUNTU_MIRROR=https://archive.ubuntu.com/ubuntu
+ARG LLVM_MIRROR=https://apt.llvm.org
+ARG LLVM_GPG_KEY_URL=https://apt.llvm.org/llvm-snapshot.gpg.key
+ARG RUSTUP_MIRROR=https://static.rust-lang.org
+
+# Optional crates.io replacement (sparse index URL). Empty means upstream
+# crates.io is used.
+ARG CARGO_REGISTRY_MIRROR=
+
+# Toolchain versions. LLVM_VERSION drives both the apt packages and the
+# bpf-linker cargo feature, so they cannot drift.
+ARG LLVM_VERSION=23
+ARG RUST_VERSION=stable
+ARG RUST_NIGHTLY=nightly
+ARG BPF_LINKER_VERSION=0.12.0
+
+ENV LLVM_PREFIX=/usr/lib/llvm-${LLVM_VERSION}
+ENV PATH="/usr/local/cargo/bin:${LLVM_PREFIX}/bin:${PATH}"
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_DIST_SERVER=${RUSTUP_MIRROR} \
+    RUSTUP_UPDATE_ROOT=${RUSTUP_MIRROR}/rustup
+
+RUN printf '%s\n' \
+        'Types: deb' \
+        "URIs: ${UBUNTU_BOOTSTRAP_MIRROR}" \
+        'Suites: noble noble-updates noble-backports noble-security' \
+        'Components: main restricted universe multiverse' \
+        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+        > /etc/apt/sources.list.d/ubuntu.sources \
+    && rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gnupg \
+    && sed -i "s|^URIs: .*|URIs: ${UBUNTU_MIRROR}|" \
+        /etc/apt/sources.list.d/ubuntu.sources \
+    && install -d -m 0755 /etc/apt/keyrings \
+    && curl -fsSL "${LLVM_GPG_KEY_URL}" \
+        | gpg --dearmor --yes -o /etc/apt/keyrings/llvm.gpg \
+    && . /etc/os-release \
+    && echo "deb [signed-by=/etc/apt/keyrings/llvm.gpg] ${LLVM_MIRROR}/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VERSION} main" \
+        > /etc/apt/sources.list.d/llvm.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        pkg-config \
+        clang-${LLVM_VERSION} \
+        llvm-${LLVM_VERSION} \
+        llvm-${LLVM_VERSION}-dev \
+        libclang-${LLVM_VERSION}-dev \
+        libpolly-${LLVM_VERSION}-dev \
+        libzstd-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# rustup-init is architecture-specific; the image stays usable on amd64 and
+# arm64 CI runners.
+RUN case "$(dpkg --print-architecture)" in \
+        amd64) RUSTUP_HOST=x86_64-unknown-linux-gnu ;; \
+        arm64) RUSTUP_HOST=aarch64-unknown-linux-gnu ;; \
+        *) echo "Unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac \
+    && curl --proto '=https' --tlsv1.2 -fsSL \
+        --retry 5 --retry-all-errors --retry-delay 2 \
+        "${RUSTUP_DIST_SERVER}/rustup/dist/${RUSTUP_HOST}/rustup-init" \
+        -o /tmp/rustup-init \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal \
+        --default-toolchain "${RUST_VERSION}" \
+    && rustup toolchain install "${RUST_NIGHTLY}" --profile minimal --component rust-src \
+    && rustup default "${RUST_VERSION}" \
+    && rm -f /tmp/rustup-init
+
+RUN if [ -n "${CARGO_REGISTRY_MIRROR}" ]; then \
+        install -d -m 0755 "${CARGO_HOME}" \
+        && printf '%s\n' \
+            '[source.crates-io]' \
+            'replace-with = "mirror"' \
+            '[source.mirror]' \
+            "registry = \"sparse+${CARGO_REGISTRY_MIRROR}\"" \
+            > "${CARGO_HOME}/config.toml"; \
+    fi
+
+RUN cargo install bpf-linker \
+        --version "${BPF_LINKER_VERSION}" \
+        --locked \
+        --no-default-features \
+        --features "llvm-${LLVM_VERSION}"
+
+# ---------------------------------------------------------------------------
+# Stage 2: builder. Same cache-mount layout as Dockerfile.ci so the two images
+# share a warmed dependency cache; the binaries are copied out of the cache
+# mount to /out in the same RUN because cache mounts are invisible to later
+# stages.
+#
+# `--package` is required on top of the documented `--bin probe-agent --bin
+# xtask`: the workspace's default-members are only probe/probe-common
+# (Cargo.toml:13), so a bare `cargo build --bin probe-agent` fails with
+# "no bin target named `probe-agent` in default-run packages". Naming the
+# packages explicitly keeps the build to the two shipped binaries instead of
+# also compiling the mock control plane.
+# ---------------------------------------------------------------------------
+FROM toolchain AS builder
+
+WORKDIR /src
+COPY . .
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked \
+        --package agent --bin probe-agent \
+        --package xtask --bin xtask \
+    && strip --strip-unneeded /src/target/release/probe-agent \
+    && strip --strip-unneeded /src/target/release/xtask \
+    && install -D -m 0755 /src/target/release/probe-agent /out/probe-agent \
+    && install -D -m 0755 /src/target/release/xtask /out/xtask
+
+# ---------------------------------------------------------------------------
+# Stage 3: runtime. The two binaries plus the packages the Pod needs before and
+# around them. The apt bootstrap mirrors Dockerfile.ci: plain HTTP first (the
+# base image has no CA store yet), then the HTTPS mirror for the rest.
+#
+# No tini/dumb-init: probe-agent handles SIGTERM itself
+# (terminationGracePeriodSeconds: 20 in the Pod spec).
+# ---------------------------------------------------------------------------
+FROM ${RUNTIME_BASE} AS runtime
+
+ARG UBUNTU_BOOTSTRAP_MIRROR=http://archive.ubuntu.com/ubuntu
+ARG UBUNTU_MIRROR=https://archive.ubuntu.com/ubuntu
+ARG DEBIAN_FRONTEND=noninteractive
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# iproute2: `ip link` in the netns initContainer, `ip -s link` when debugging.
+# openssl: the S4 TLS spike (`openssl s_client -connect cc-control...:9090`).
+# ca-certificates: rustls uses the bundled webpki roots, but openssl and any
+# future curl need the store.
+# `mount`/`mountpoint` (netns initContainer) come from the ubuntu:24.04 base
+# image, so they are not installed explicitly.
+RUN printf '%s\n' \
+        'Types: deb' \
+        "URIs: ${UBUNTU_BOOTSTRAP_MIRROR}" \
+        'Suites: noble noble-updates noble-backports noble-security' \
+        'Components: main restricted universe multiverse' \
+        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+        > /etc/apt/sources.list.d/ubuntu.sources \
+    && rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && sed -i "s|^URIs: .*|URIs: ${UBUNTU_MIRROR}|" \
+        /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        iproute2 \
+        openssl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/probe-agent /usr/local/bin/probe-agent
+COPY --from=builder /out/xtask /usr/local/bin/xtask
+
+# testkit::frames_dir() is a compile-time path (see the header): keeping the
+# fixture matrix at the same absolute path makes
+# `xtask send --iface veth1b ...` work from the `load` container with no flags.
+COPY --from=builder /src/probe/tests/fixtures/frames /src/probe/tests/fixtures/frames
+
+WORKDIR /workspace
+
+ENTRYPOINT ["/usr/local/bin/probe-agent"]
+
+# ---------------------------------------------------------------------------
+# Stage 4: check. Fails the build if either binary cannot start on RUNTIME_BASE
+# (for example GLIBC_2.xx not found). `--version`/`--help` need no privileges
+# and no TLS files.
+# ---------------------------------------------------------------------------
+FROM runtime AS check
+
+RUN ["/usr/local/bin/probe-agent", "--version"]
+RUN ["/usr/local/bin/xtask", "--help"]
+
+# ---------------------------------------------------------------------------
+# Stage 5: final. The image `probe-agent:dev` in 80-agent-pod.yaml; explicit so
+# `--target final` works in .github/workflows/agent-image.yml while `check`
+# stays the glibc gate.
+# ---------------------------------------------------------------------------
+FROM runtime AS final

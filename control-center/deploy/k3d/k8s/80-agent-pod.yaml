@@ -1,0 +1,130 @@
+# E10 privileged probe-agent Pod (design B + C-1, decisions D2/D4/D6).
+#
+# This file is intentionally NOT listed in kustomization.yaml: `k3d-up.sh` ends
+# with `kubectl apply -k deploy/k3d/k8s`, and at that point `probe-agent:dev` has
+# not been built or imported into the cluster yet -- a Pod referencing a missing
+# image would sit in ImagePullBackOff and make the base stack look broken.
+# control-center/scripts/env-up.sh applies this manifest explicitly (after
+# `k3d image import probe-agent:dev`) when it is run with `--agent`.
+#
+# Layout (C-1, same netns): the `netns` initContainer creates a veth pair
+# veth1a<->veth1b in the Pod's network namespace; the agent attaches XDP to
+# veth1a and the `load` container replays the e2e fixture frames into veth1b.
+# Traffic never leaves the Pod, so 75-agent-netpol.yaml needs no change: the
+# agent's only egress is cluster DNS + cc-control:9090, which that policy
+# already allows (and the Pod publishes no ports, so the wholesale ingress deny
+# stays intact).
+#
+# Window parameters: the design draft said window-ms=200 / flush-ms=100 /
+# scan-ms=50, but probe-agent rejects that window. Its validation
+# (agent/src/bin/probe-agent.rs:51-53, :177-189) requires
+# `1000 <= window_ms <= 60000` and `grace_ms <= window_ms`, while the default
+# grace is 2000ms. 1000ms is therefore the smallest legal window, and the
+# bootstrap grace is lowered to 200ms so it stays inside it. These are only the
+# bootstrap values: the first control-plane document replaces them.
+#
+# bpffs note: an emptyDir at /sys/fs/bpf makes that path writable in every
+# container of the Pod (the image is root/privileged on purpose). Kubernetes
+# gives each container its own mount namespace, so the initContainer's
+# `mount -t bpf bpf /sys/fs/bpf` is visible only inside that initContainer --
+# it exists so the S1 spike can prove the mount is permitted in this Pod.
+# `probe-agent` itself pins nothing (no `pin`/bpffs use in probe/src or
+# agent/src), so XDP attach and reporting do not need a mounted bpffs; if map
+# pinning is ever added, mount bpffs in the agent container too (a shell wrapper
+# around the entrypoint) instead of relying on this volume.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe-agent
+  namespace: cc-agents
+  labels:
+    app: probe-agent
+    cc-train0.io/plane: agents
+spec:
+  restartPolicy: Always
+  terminationGracePeriodSeconds: 20
+  # The Pod never talks to the API server; kubectl exec still works through the
+  # user's credentials.
+  automountServiceAccountToken: false
+  initContainers:
+    # Creates the veth pair once per Pod sandbox. A sandbox restart gets a fresh
+    # netns, so this runs again on its own and needs no cleanup.
+    - name: netns
+      image: probe-agent:dev
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      command:
+        - /bin/sh
+        - -c
+        - set -eux; ip link add veth1a type veth peer name veth1b; ip link set veth1a up; ip link set veth1b up; mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
+      volumeMounts:
+        - name: bpffs
+          mountPath: /sys/fs/bpf
+  containers:
+    - name: agent
+      image: probe-agent:dev
+      imagePullPolicy: IfNotPresent
+      # XDP attach needs CAP_NET_ADMIN + CAP_BPF; veth/bpffs work needs
+      # CAP_SYS_ADMIN. k3d allows privileged Pods, so take the simple form here
+      # and revisit per-capability only if a cluster forbids it.
+      securityContext:
+        privileged: true
+      env:
+        - name: PROBE_AGENT_IFACE
+          value: veth1a
+        - name: PROBE_AGENT_CONTROL_ENDPOINT
+          value: https://cc-control.cc-train0.svc.cluster.local:9090
+        # agent-tls keys as created by scripts/k3d-certs.sh:68-72.
+        - name: PROBE_AGENT_CA
+          value: /tls/ca.crt
+        - name: PROBE_AGENT_CERT
+          value: /tls/client.crt
+        - name: PROBE_AGENT_KEY
+          value: /tls/client.key
+        # Fixed identity, not the Pod name (D6): the Pod is recreated by
+        # `kubectl apply` and by node restarts, and a per-restart machine id
+        # would grow control.agent and break the e10-check queries.
+        - name: PROBE_AGENT_MACHINE_ID
+          value: probe-agent
+        - name: PROBE_AGENT_STATE_DIR
+          value: /var/lib/probe-agent
+        - name: PROBE_AGENT_WINDOW_MS
+          value: "1000"
+        - name: PROBE_AGENT_GRACE_MS
+          value: "200"
+        - name: PROBE_AGENT_FLUSH_MS
+          value: "100"
+        - name: PROBE_AGENT_SCAN_MS
+          value: "50"
+      volumeMounts:
+        - name: agent-tls
+          mountPath: /tls
+          readOnly: true
+        - name: state
+          mountPath: /var/lib/probe-agent
+        - name: bpffs
+          mountPath: /sys/fs/bpf
+      # No liveness/readiness probe: ingress is denied wholesale
+      # (75-agent-netpol.yaml:9-15), so an HTTP probe cannot pass, and Data
+      # availability is asserted by e10-check.sh polling the control.* tables
+      # instead.
+    # Traffic generator for e10-check.sh: shares the Pod netns, so
+    #   kubectl -n cc-agents exec probe-agent -c load -- \
+    #     /usr/local/bin/xtask send --iface veth1b --count 100 --only accept
+    # sends into veth1a through the agent's XDP program. Idle forever between
+    # runs; restartPolicy Always keeps it around.
+    - name: load
+      image: probe-agent:dev
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      command: ["/bin/sh", "-c", "sleep infinity"]
+  volumes:
+    - name: agent-tls
+      secret:
+        secretName: agent-tls
+    - name: state
+      emptyDir: {}
+    - name: bpffs
+      emptyDir: {}
