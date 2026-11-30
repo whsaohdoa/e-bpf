@@ -13,12 +13,16 @@
 use anyhow::Result;
 #[rustfmt::skip]
 use log::{debug, info, warn};
-use probe_common::{AggKey, ProbeConfig, SampleEvent};
+use probe_common::{ACTION_BLOCK, AggKey, ProbeConfig, SampleEvent};
 
 use crate::{
-    aggregate::{AggRecord, AggTable, Clock, SampleDedup, SampleIngest, closed_window_watermark},
+    aggregate::{
+        AggRecord, AggTable, Clock, SampleDedup, SampleIngest, closed_window_watermark,
+        window_start_ns,
+    },
+    keyhash,
     ports::{AggStore, Poll, SampleSource, TimeSource},
-    sink::{AggSink, Event, Sink, decode_sample},
+    sink::{AggSink, Event, ReportSample, SampleSink, Sink, decode_sample, format_five_tuple},
 };
 
 /// Upper bound per periodic drain; keeps the loop responsive when a large
@@ -106,6 +110,9 @@ pub struct Session {
     samples: Box<dyn SampleSource + Send>,
     sink: Box<dyn Sink + Send>,
     agg_sink: Box<dyn AggSink + Send>,
+    /// Report port of the samples; the aggregate report rows piggyback on
+    /// [`AggSink`], and the two are written in the same step (samples first).
+    sample_sink: Box<dyn SampleSink + Send>,
     config: ProbeConfig,
     clock: Clock,
     table: AggTable,
@@ -121,6 +128,7 @@ impl Session {
         samples: Box<dyn SampleSource + Send>,
         sink: Box<dyn Sink + Send>,
         agg_sink: Box<dyn AggSink + Send>,
+        sample_sink: Box<dyn SampleSink + Send>,
         config: ProbeConfig,
         clock: Clock,
     ) -> Self {
@@ -129,6 +137,7 @@ impl Session {
             samples,
             sink,
             agg_sink,
+            sample_sink,
             config,
             clock,
             table: AggTable::new(),
@@ -231,14 +240,24 @@ impl Session {
         if closed_samples.is_empty() && rows.is_empty() {
             return Ok(());
         }
-        write_aggs(self.agg_sink.as_mut(), &rows, &mut self.stats)?;
+        // Samples go out before the aggregate rows: the report side joins them
+        // while it builds a window, and the CSV side must never see an aggregate
+        // row whose samples are still queued.
         write_samples(
             self.sink.as_mut(),
             &closed_samples,
             self.clock,
             &mut self.stats,
         )?;
+        write_report_samples(
+            self.sample_sink.as_mut(),
+            &closed_samples,
+            &self.config,
+            self.clock,
+        )?;
+        write_aggs(self.agg_sink.as_mut(), &rows, &mut self.stats)?;
         self.sink.flush()?;
+        self.sample_sink.flush()?;
         self.agg_sink.flush()?;
         Ok(())
     }
@@ -277,10 +296,10 @@ impl Session {
         // scan (the periodic scan reports the complete ones).
         self.scan_agg(None);
         let open = self.table.take_pending();
-        write_aggs(self.agg_sink.as_mut(), &open, &mut self.stats)?;
 
         // Every pending sample (one row per key), including the samples of
-        // windows that never closed.
+        // windows that never closed.  They are written before the aggregate
+        // rows for the same reason as in `report_closed`.
         let pending_samples = self.dedup.take_all();
         write_samples(
             self.sink.as_mut(),
@@ -288,10 +307,18 @@ impl Session {
             self.clock,
             &mut self.stats,
         )?;
+        write_report_samples(
+            self.sample_sink.as_mut(),
+            &pending_samples,
+            &self.config,
+            self.clock,
+        )?;
+        write_aggs(self.agg_sink.as_mut(), &open, &mut self.stats)?;
 
         // Flush both files before the caller moves on; nothing may be lost if
         // the probe is reconfigured or detached right after this.
         self.sink.flush()?;
+        self.sample_sink.flush()?;
         self.agg_sink.flush()?;
         Ok(())
     }
@@ -436,6 +463,49 @@ fn write_samples(
     sink.write_batch(&batch)?;
     stats.sample_rows += written;
     Ok(())
+}
+
+/// Writes the report samples of the window(s) being reported.
+///
+/// One [`ReportSample`] per de-duplicated sample.  The aggregation key is
+/// rebuilt with [`AggKey::from_sample`], exactly as when the sample was ingested
+/// ([`Session::ingest_record`]), so `key_hash` is the same digest as the
+/// aggregate row of that key -- that shared digest is how the control plane
+/// links a sample to its aggregate (§5.5).
+///
+/// The port is asked whether it wants samples at all: the standalone `probe`
+/// reports nothing, and skipping here keeps the digest and the five-tuple
+/// formatting off its hot path.
+fn write_report_samples(
+    sink: &mut dyn SampleSink,
+    records: &[SampleEvent],
+    config: &ProbeConfig,
+    clock: Clock,
+) -> Result<()> {
+    if records.is_empty() || !sink.wants_samples() {
+        return Ok(());
+    }
+    let mut batch: Vec<ReportSample> = Vec::with_capacity(records.len());
+    for raw in records {
+        // The address family was validated on ingest, so this cannot fail here;
+        // a record that still cannot be rendered is skipped, never guessed.
+        let Some(event) = Event::from_abi(raw, clock.unix_ms(raw.ts_ns)) else {
+            continue;
+        };
+        let key = AggKey::from_sample(raw, config);
+        let window_start = window_start_ns(raw.window_id, config.window_ns);
+        batch.push(ReportSample {
+            window_id: raw.window_id,
+            key_hash: keyhash::key_hash(&key),
+            ts_offset_ns: raw.ts_ns.saturating_sub(window_start),
+            five_tuple: format_five_tuple(&event),
+            block: key.action == ACTION_BLOCK,
+        });
+    }
+    if batch.is_empty() {
+        return Ok(());
+    }
+    sink.write_report_samples(&batch)
 }
 
 /// Writes aggregate rows and accounts for them.

@@ -13,7 +13,10 @@ use agent::{
     pb,
     report::ReportSink,
 };
-use probe::{aggregate::AggRecord, sink::AggSink};
+use probe::{
+    aggregate::AggRecord,
+    sink::{AggSink, ReportSample, SampleSink},
+};
 use probe_common::AggKey;
 
 const WINDOW_NS: u64 = 1_000_000_000;
@@ -34,6 +37,17 @@ fn row(window_id: u64, dst_port: u16) -> AggRecord {
         sample_dropped: false,
         degraded: false,
         window_complete: true,
+    }
+}
+
+/// The de-duplicated sample of `row`, as the pipeline ports it (§5.5).
+fn sample_of(row: &AggRecord, five_tuple: &str) -> ReportSample {
+    ReportSample {
+        window_id: row.window_id,
+        key_hash: probe::keyhash::key_hash(&row.key),
+        ts_offset_ns: 10,
+        five_tuple: five_tuple.to_owned(),
+        block: false,
     }
 }
 
@@ -87,6 +101,15 @@ impl Harness {
         self.sink.write_rows(rows).expect("queue rows");
     }
 
+    /// Writes the samples first, then the rows, exactly like the pipeline's
+    /// `report_closed` does (§4.1, E8-1).
+    fn write_with_samples(&mut self, rows: &[AggRecord], samples: &[ReportSample]) {
+        self.sink
+            .write_report_samples(samples)
+            .expect("queue report samples");
+        self.sink.write_rows(rows).expect("queue rows");
+    }
+
     async fn stop(mut self) -> anyhow::Result<()> {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
@@ -133,7 +156,11 @@ async fn applies_the_published_config_and_reports_it_in_the_heartbeat() -> anyho
 
     // §5.5: two windows go out, and the response cursor advances so the next
     // batch only carries what the control plane has not seen.
-    harness.write(&[row(1, 1000), row(1, 1001), row(2, 1000), row(2, 1001)]);
+    let rows = [row(1, 1000), row(1, 1001), row(2, 1000), row(2, 1001)];
+    harness.write_with_samples(
+        &rows,
+        &[sample_of(&rows[0], "10.9.0.1:1000 -> 10.9.0.2:80 tcp")],
+    );
     wait_for(Duration::from_secs(5), || {
         harness.mock.shared().cursor() == Some(2)
     })
@@ -144,6 +171,19 @@ async fn applies_the_published_config_and_reports_it_in_the_heartbeat() -> anyho
     assert!(
         first[0].windows.iter().all(|w| w.aggregates.len() == 2),
         "each window keeps its two keys"
+    );
+    assert_eq!(
+        first[0].windows[0].samples,
+        vec![pb::Sample {
+            key_hash: probe::keyhash::key_hash(&rows[0].key).to_vec(),
+            five_tuple: "10.9.0.1:1000 -> 10.9.0.2:80 tcp".to_owned(),
+            ts_offset_ns: 10,
+        }],
+        "the sample rides in the window of its aggregate row"
+    );
+    assert!(
+        first[0].windows[1].samples.is_empty(),
+        "a window without samples keeps an empty list"
     );
 
     harness.write(&[row(3, 1000)]);

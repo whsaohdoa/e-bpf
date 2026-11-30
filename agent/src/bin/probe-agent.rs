@@ -40,7 +40,7 @@ use clap::Parser;
 use probe::{
     aggregate::{Clock, NANOS_PER_MS},
     driver::{ProbeOptions, wall_clock},
-    sink::{AggSink, NullSink, Sink, SinkKind},
+    sink::{AggSink, NullSink, SampleSink, Sink, SinkKind, TeeAggSink},
 };
 use probe_common::{ACTION_PASS, CONFIG_VERSION, ProbeConfig};
 use sha2::{Digest, Sha256};
@@ -289,7 +289,8 @@ async fn run(opt: Opt) -> Result<()> {
     let report_clock = ClockOffset::sample().context("sample the clock offset for reports")?;
 
     let options = settings.probe_options(clock);
-    let (sink, agg_sink, reports) = build_sinks(&settings, &options, &report_clock, clock)?;
+    let (sink, agg_sink, sample_sink, reports) =
+        build_sinks(&settings, &options, &report_clock, clock)?;
 
     log::info!(
         "attaching the XDP program to '{}' with the bootstrap configuration \
@@ -298,13 +299,15 @@ async fn run(opt: Opt) -> Result<()> {
         settings.window_ns,
         settings.grace_ns
     );
-    let attached = AttachedProbe::attach(&options, config, sink, agg_sink).map_err(|failure| {
-        anyhow!(
-            "attach the data path failed ({}): {}",
-            failure.code.as_str(),
-            failure.detail
-        )
-    })?;
+    let attached = AttachedProbe::attach(&options, config, sink, agg_sink, sample_sink).map_err(
+        |failure| {
+            anyhow!(
+                "attach the data path failed ({}): {}",
+                failure.code.as_str(),
+                failure.detail
+            )
+        },
+    )?;
 
     // The previous run's record is informative only: seeding the version from
     // it would let a stale configuration skip the first `GetConfig` (and leave
@@ -364,20 +367,31 @@ async fn run(opt: Opt) -> Result<()> {
     result.map_err(|error| anyhow!("agent loop stopped: {error}"))
 }
 
-/// The sample sink, the aggregate sink and the queue the loop drains.
-type Sinks = (Box<dyn Sink + Send>, Box<dyn AggSink + Send>, ReportQueue);
+/// The sample sink, the aggregate sink, the report-sample sink and the queue the
+/// loop drains.
+type Sinks = (
+    Box<dyn Sink + Send>,
+    Box<dyn AggSink + Send>,
+    Box<dyn SampleSink + Send>,
+    ReportQueue,
+);
 
-/// Builds the sample and aggregate sinks plus the report queue the loop drains.
+/// Builds the sinks and the report queue the loop drains.
 ///
-/// `--csv-dir` keeps the probe's CSV behaviour (7/16 columns, append mode) and
-/// reports nothing; without it the samples are discarded and aggregate windows
-/// become `ReportWindows` entries.
+/// The report sink is always built: without `--csv-dir` it is the aggregate
+/// sink, with `--csv-dir` the CSV aggregate writer and the report sink both
+/// receive every window (a [`TeeAggSink`]), and the report sink additionally
+/// receives the samples through the sample port (§5.5, D9).  The CSV sample sink
+/// is only created when `--csv-dir` is set; otherwise samples are discarded.
 fn build_sinks(
     settings: &Settings,
     options: &ProbeOptions,
     report_clock: &ClockOffset,
     clock: Clock,
 ) -> Result<Sinks> {
+    let report = ReportSink::new(*report_clock, settings.window_ns);
+    let queue = report.queue();
+    let samples: Box<dyn SampleSink + Send> = Box::new(report.clone());
     match &settings.csv_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)
@@ -385,20 +399,24 @@ fn build_sinks(
             let sink = options.create_sink()?;
             let agg_sink = options.create_agg_sink(settings.bootstrap_config(), clock)?;
             log::info!(
-                "writing samples to {} and aggregates to {} (append=true)",
+                "writing samples to {} and aggregates to {}, and reporting windows to '{}'",
                 options.out.display(),
-                options.agg_out.display()
+                options.agg_out.display(),
+                settings.endpoint
             );
-            Ok((sink, agg_sink, ReportQueue::default()))
+            Ok((
+                sink,
+                Box::new(TeeAggSink::new(vec![agg_sink, Box::new(report)])),
+                samples,
+                queue,
+            ))
         }
         None => {
-            let report = ReportSink::new(*report_clock, settings.window_ns);
-            let queue = report.queue();
             log::info!(
                 "discarding samples and reporting aggregate windows to '{}'",
                 settings.endpoint
             );
-            Ok((Box::new(NullSink), Box::new(report), queue))
+            Ok((Box::new(NullSink), Box::new(report), samples, queue))
         }
     }
 }

@@ -42,7 +42,7 @@ use crate::{
     driver::{Probe, ProbeOptions, wall_clock},
     pipeline::Summary,
     ports::mono_now_ns,
-    sink::SinkKind,
+    sink::{NullSampleSink, SampleSink, SinkKind},
 };
 
 /// Period of the `info!` metrics line.  The machine-readable `stats:` line is
@@ -168,8 +168,12 @@ async fn run(opt: &Opt, requested: ProbeConfig) -> Result<Summary> {
     // kernel reads back exactly these values.
     let sink = options.create_sink()?;
     let agg_sink = options.create_agg_sink(requested, clock)?;
+    // The standalone probe reports nothing to a control plane; the null port
+    // also keeps the per-sample digest and five-tuple formatting off the hot
+    // path.
+    let sample_sink: Box<dyn SampleSink + Send> = Box::new(NullSampleSink);
 
-    let mut probe = Probe::attach(&options, requested, sink, agg_sink)?;
+    let mut probe = Probe::attach(&options, requested, sink, agg_sink, sample_sink)?;
     info!(
         "writing samples to {} and aggregates to {} (append={})",
         opt.out.display(),

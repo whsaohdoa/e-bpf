@@ -32,6 +32,8 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
+# The contract `key_hash` of every aggregate/sample row (crate::keyhash).
+sha2 = { workspace = true }
 [build-dependencies]
 anyhow = { workspace = true }
 aya-build = { workspace = true }

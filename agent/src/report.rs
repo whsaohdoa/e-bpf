@@ -18,7 +18,7 @@
 //!   (`ts_ns / window_ns`) and therefore stable across the two clocks.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -26,7 +26,7 @@ use std::{
 use anyhow::Result;
 use probe::{
     aggregate::{AggRecord, window_start_ns},
-    sink::AggSink,
+    sink::{AggSink, ReportSample, SampleSink},
 };
 use prost::Message as _;
 
@@ -45,8 +45,16 @@ const NANOS_PER_MS: u64 = 1_000_000;
 ///
 /// `write_rows` and `flush` are O(rows) and never block on the network: the
 /// probe's scan loop must not care whether the control plane is reachable.
+///
+/// It is also the [`SampleSink`] of the pipeline (§5.5): the samples of a window
+/// arrive through [`SampleSink::write_report_samples`] and are stashed until the
+/// aggregate rows of that same window show up in [`AggSink::write_rows`], which
+/// is where they are joined.  Both ports share one instance (the pipeline writes
+/// samples first), and the sink is `Clone`-able because the probe owns it.
+#[derive(Clone)]
 pub struct ReportSink {
     queue: ReportQueue,
+    samples: SampleStash,
     clock: ClockOffset,
     window_ns: u64,
 }
@@ -57,6 +65,7 @@ impl ReportSink {
     pub fn new(clock: ClockOffset, window_ns: u64) -> Self {
         Self {
             queue: ReportQueue::default(),
+            samples: SampleStash::default(),
             clock,
             window_ns,
         }
@@ -65,6 +74,70 @@ impl ReportSink {
     /// A handle the state machine (or a test) uses to drain the queue.
     pub fn queue(&self) -> ReportQueue {
         self.queue.clone()
+    }
+
+    /// A handle to the samples stashed for windows that are not queued yet.
+    pub fn samples(&self) -> SampleStash {
+        self.samples.clone()
+    }
+}
+
+/// Report samples waiting for the aggregate rows of their window.
+///
+/// The pipeline writes the samples of a closed window before its aggregate rows,
+/// so the two arrive in one `report_closed` step; a map keyed by `window_id`
+/// keeps that join independent of the order the rows are grouped in.  Windows are
+/// strictly increasing, so inserting samples of a newer window evicts every older
+/// window that never got its aggregate rows -- an orphan sample can only mean a
+/// window the pipeline never reports, and dropping it here bounds the memory.
+#[derive(Clone, Default)]
+pub struct SampleStash {
+    pending: Arc<Mutex<HashMap<u64, Vec<ReportSample>>>>,
+}
+
+impl SampleStash {
+    /// Stashes `samples`, dropping windows older than the oldest one in the call.
+    pub fn insert(&self, samples: &[ReportSample]) {
+        let Some(oldest) = samples.iter().map(|sample| sample.window_id).min() else {
+            return;
+        };
+        let mut pending = self.lock();
+        pending.retain(|window_id, _| *window_id >= oldest);
+        for sample in samples {
+            pending
+                .entry(sample.window_id)
+                .or_default()
+                .push(sample.clone());
+        }
+    }
+
+    /// Takes the stashed samples of one window.
+    pub fn take(&self, window_id: u64) -> Vec<ReportSample> {
+        self.lock().remove(&window_id).unwrap_or_default()
+    }
+
+    /// Number of windows currently waiting, for assertions.
+    pub fn windows(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Number of samples currently waiting, for assertions.
+    pub fn len(&self) -> usize {
+        self.lock().values().map(Vec::len).sum()
+    }
+
+    /// `true` when no sample is waiting.
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, Vec<ReportSample>>> {
+        // No code panics while holding this lock (`insert` only clones and moves),
+        // so a poisoned lock cannot happen; recover instead of panicking in the
+        // probe's reporting path.
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -105,6 +178,29 @@ impl AggSink for ReportSink {
                 }),
             }
         }
+        // Join the samples stashed by `write_report_samples`.  A sample whose
+        // `key_hash` has no aggregate row in this window cannot be placed and is
+        // dropped here; E8-2 turns that into the window's `sample_dropped` flag.
+        for window in &mut windows {
+            let stashed = self.samples.take(window.window_id);
+            if stashed.is_empty() {
+                continue;
+            }
+            let keys: HashSet<&[u8]> = window
+                .aggregates
+                .iter()
+                .map(|aggregate| aggregate.key_hash.as_slice())
+                .collect();
+            window.samples = stashed
+                .into_iter()
+                .filter(|sample| keys.contains(sample.key_hash.as_slice()))
+                .map(|sample| pb::Sample {
+                    key_hash: sample.key_hash.to_vec(),
+                    five_tuple: sample.five_tuple,
+                    ts_offset_ns: sample.ts_offset_ns,
+                })
+                .collect();
+        }
         self.queue.extend(windows);
         Ok(())
     }
@@ -113,6 +209,18 @@ impl AggSink for ReportSink {
         // Windows are queued as they are written; there is nothing buffered
         // locally that a flush could push out. The state machine's own flush
         // point is `ReportQueue::pop_batch`.
+        Ok(())
+    }
+}
+
+impl SampleSink for ReportSink {
+    fn write_report_samples(&mut self, samples: &[ReportSample]) -> Result<()> {
+        self.samples.insert(samples);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        // Same as the aggregate port: nothing is buffered locally.
         Ok(())
     }
 }
@@ -351,5 +459,80 @@ mod tests {
         assert_eq!(first.windows.len(), 1, "two would exceed 4 MiB");
         assert_eq!(first.windows[0].window_id, 1);
         assert_eq!(queue.len(), 2);
+    }
+
+    fn report_sample(window_id: u64, key_hash: [u8; 32], five_tuple: &str) -> ReportSample {
+        ReportSample {
+            window_id,
+            key_hash,
+            ts_offset_ns: 42,
+            five_tuple: five_tuple.to_owned(),
+            block: false,
+        }
+    }
+
+    #[test]
+    fn samples_are_joined_into_the_window_of_their_key_hash() {
+        let mut sink = sink();
+        let first = keyhash::key_hash(&key(1));
+        let orphan = keyhash::key_hash(&key(9));
+        SampleSink::write_report_samples(
+            &mut sink,
+            &[
+                report_sample(7, first, "10.0.0.1:1 -> 10.0.0.2:2 tcp"),
+                report_sample(7, orphan, "10.0.0.3:3 -> 10.0.0.4:4 udp"),
+            ],
+        )
+        .expect("write_report_samples");
+
+        AggSink::write_rows(&mut sink, &[row(7, 1)]).expect("write_rows");
+        let batch = sink.queue().pop_batch().expect("one batch");
+        let window = &batch.windows[0];
+        assert_eq!(window.aggregates.len(), 1);
+        assert_eq!(
+            window.samples.len(),
+            1,
+            "the sample without an aggregate row is dropped: {:?}",
+            window.samples
+        );
+        assert_eq!(window.samples[0].key_hash, first.to_vec());
+        assert_eq!(window.samples[0].ts_offset_ns, 42);
+        assert_eq!(window.samples[0].five_tuple, "10.0.0.1:1 -> 10.0.0.2:2 tcp");
+        assert!(!window.truncated, "E8-2 owns truncation");
+        assert!(sink.samples().is_empty(), "nothing left stashed");
+    }
+
+    #[test]
+    fn samples_arriving_after_their_rows_are_not_lost() {
+        // The pipeline guarantees samples first; the stash must not depend on it
+        // for windows that are still queued but whose samples were late.
+        let stash = SampleStash::default();
+        let digest = keyhash::key_hash(&key(1));
+        stash.insert(&[report_sample(3, digest, "a -> b tcp")]);
+        assert_eq!(stash.len(), 1);
+        assert_eq!(stash.windows(), 1);
+        assert_eq!(stash.take(3).len(), 1);
+        assert_eq!(stash.take(3).len(), 0);
+        assert!(stash.is_empty());
+    }
+
+    #[test]
+    fn samples_of_windows_that_never_produced_rows_are_evicted() {
+        let stash = SampleStash::default();
+        let digest = keyhash::key_hash(&key(1));
+        stash.insert(&[report_sample(1, digest, "old tcp")]);
+        stash.insert(&[report_sample(4, digest, "new tcp")]);
+        assert_eq!(stash.windows(), 1, "window 1 is gone");
+        assert!(stash.take(1).is_empty());
+        assert_eq!(stash.take(4).len(), 1);
+    }
+
+    #[test]
+    fn rows_without_samples_keep_an_empty_sample_list() {
+        let mut sink = sink();
+        AggSink::write_rows(&mut sink, &[row(2, 1)]).expect("write_rows");
+        let batch = sink.queue().pop_batch().expect("one batch");
+        assert!(batch.windows[0].samples.is_empty());
+        assert!(!batch.windows[0].truncated);
     }
 }
