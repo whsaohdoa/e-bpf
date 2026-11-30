@@ -188,8 +188,51 @@ bash control-center/Makefile             # make up/smoke/p95/audit-check/migrate
 - 宿主没有 `make`，Windows 下用 Git Bash 直接调 `scripts/*.sh`。
 - 该目录有自己的 workflow `.github/workflows/control-center.yml`：只改 `control-center/**` 时跑
   `mvn -B -ntp -DskipTests package`、`npm ci && npm run build`、`docker compose config -q`、
-  `kubectl kustomize deploy/k3d/k8s` 与 `bash -n scripts/*.sh`；四个镜像的 `docker build` 与
-  k3d 起集群**不在** CI 里跑，仍在本地 `scripts/*.sh`。
+  `kubectl kustomize deploy/k3d/k8s` 与 `bash -n scripts/*.sh`；E10 起另有两个档位见
+  `.github/workflows/e10.yml`（L2 compose 冒烟 PR 阻断、L3 k3d 真机链路 nightly 非阻断）。
+
+### 6.1 E10 一键环境：`env-up` / `env-check` / `env-down` / `e10-check`（命令唯一来源）
+
+本小节是这四个命令的**唯一来源**；`control-center/Makefile` 只是同名薄别名（如
+`make env-up PROFILE=dev`），别处不再复制命令细节。脚本是 bash，Windows 下用 Git Bash 或
+WSL 执行。
+
+前置条件：Docker Desktop + Compose v2；`--profile train0` 另需 k3d v5.9.0、kubectl、
+本机 8G 以上空闲内存（k3d 节点 + 四个镜像）；首次 dev 构建要拉 Maven/npm 缓存，时间明显更长。
+
+```bash
+bash control-center/scripts/env-up.sh   --profile dev|train0 [--agent] [--host-network] [--build] [--wipe] [--new-certs]
+bash control-center/scripts/env-check.sh --profile dev|train0     # 只读自检；非 0 退出即失败
+bash control-center/scripts/env-down.sh  --profile dev|train0 [--wipe] [--new-certs]
+bash control-center/scripts/e10-check.sh                          # 仅 train0 --agent 之后：造流 + 三表断言（可选 --timeout 30 --count 100）
+```
+
+- `--profile dev`（默认）：`docker compose` 起 cc-pg/cc-mgmt/cc-control/cc-web，等 readiness；
+  `--profile train0`：先 `down.sh` 再 `k3d-up.sh` 起 k3d 全栈，`--agent` 额外构建/导入
+  `probe-agent` 镜像并 apply `deploy/k3d/k8s/80-agent-pod.yaml`、等 Pod Ready。
+- agent 默认不跑（D10/A-3）：`--profile dev` 下 `--agent` 只打印一行说明并跳过（compose 栈
+  里没有特权 agent 服务）；只有 `--profile train0 --agent` 才构建/导入 `probe-agent` 镜像并
+  apply Pod。`--host-network` 是 A-1 逃生口（dev 里跑特权 agent 需宿主机 Linux docker +
+  host netns），需与 `--agent` 同时给出才起 host-network 容器；`--iface` 指定 A-1 容器的抓包
+  网卡（默认 `lo`）。A-2（放宽 9090 绑定）明确不做。
+- **准入是 env-up 的职责**：`--profile train0 --agent` 与 dev 的 `--agent --host-network`（A-1）
+  都会在启动 agent 前自动写 `control.agent`
+  （`agent_id`=证书 CN、`cert_fingerprint`=证书 DER 的 sha256、`status='active'`，幂等 upsert），
+  因为控制面还没有准入 API；`--new-certs` 轮换后重跑即重钉指纹。没有这一步 `probe-agent` 首启会
+  `agent.identity_mismatch` 退出（见 `docs/design/E10-review.md` 偏差 5）。
+- `--wipe` 只清数据卷（dev 的 compose volume；train0 拆集群本身即清 PVC），`--new-certs` 才轮换
+  PKI；两者分开，**不提供**合并的 `--reset`，避免误删 agent 证书（D9）。`--build` 强制重建镜像。
+- 幂等：`env-up.sh` 重复执行不报错（已存在的资源跳过/更新）；`env-check.sh` 只读；`env-down.sh`
+  后 `docker ps` 无 `cc-*` 容器、`k3d cluster list` 无 `cc-train0`。
+- `e10-check.sh` 只在 `train0 --agent` 环境有意义：先 `kubectl exec -c load -- xtask send` 造流，
+  再 30s 内轮询 `control.report_window/report/report_sample` 三表并做引用完整性断言，失败落
+  `out/ci/e10/<ts>/`（`e10-faildump.sh`）。它不替代 `smoke.sh`（后者验 API/双角色/审计）。
+
+agent 镜像可单独本地构建与冒烟（不进 `image.yml` 的产物推送）：
+
+```bash
+docker build -f Dockerfile.agent --target check .
+```
 
 ## 7. 文档索引
 
@@ -207,7 +250,7 @@ bash control-center/Makefile             # make up/smoke/p95/audit-check/migrate
 | 架构决策记录 | `docs/adr/` |
 | 一次性/运维操作手册 | `docs/runbooks/` |
 | Train 0 计划 | `docs/Train0-Plan-6x1.md` |
-| CI 与工具链 | `.github/workflows/ci.yml`、`control-center.yml`、`image.yml`、`scripts/ci/*.sh` |
+| CI 与工具链 | `.github/workflows/ci.yml`、`control-center.yml`、`image.yml`、`e10.yml`、`agent-image.yml`、`scripts/ci/*.sh` |
 
 文档只保留单一来源，不要在工作区外层或其它目录复制一份。
 
