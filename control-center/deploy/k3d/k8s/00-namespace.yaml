@@ -4,3 +4,6 @@ metadata:
   name: cc-train0
   labels:
     app.kubernetes.io/part-of: cc-train0
+    # Namespace selector used by 75-agent-netpol.yaml: agent egress may reach
+    # ports in this namespace (and only the 9090 hole declared there).
+    cc-train0.io/plane: control

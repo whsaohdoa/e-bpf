@@ -884,13 +884,16 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 
 | 项 | 状态 |
 | --- | --- |
-| `deploy/k3d/k8s/70-netpol.yaml` 新增 `allow-control-grpc-from-agents`（control 的 9090 ingress；8080 的 `allow-control-from-mgmt-only` 未放宽） | 本分支已完成 |
+| `deploy/k3d/k8s/70-netpol.yaml` 新增 `allow-control-grpc-from-agents`（control 的 9090 ingress 只放行 `cc-agents` 命名空间；8080 的 `allow-control-from-mgmt-only` 未放宽） | 已完成（E8） |
+| `deploy/k3d/k8s/05-agents-namespace.yaml` + `75-agent-netpol.yaml` + `scripts/k3d-certs.sh`：`cc-agents` 命名空间、`control-plane-tls`/`agent-tls` secret、agent 只能出向 9090 | 已完成（E8） |
 | `compose.yaml` 的 cc-control 发布 `127.0.0.1:${CC_CONTROL_GRPC_PORT:-9090}`；`deploy/k3d/k8s/40-control.yaml` 的 Service/容器加 `grpc/9090` | 本分支已完成 |
 | readiness：`grpc-services` 自带的 gRPC health，或沿用现有 HTTP health | 下一分支待做（Train 0 沿用 HTTP，少一处变更） |
 
 端口最初是**预留**；截至 2026-11-18，`control` 角色已在 9090 提供 `control.agent.v1.AgentControl`
 （六个方法，`Watch` 仍 `UNIMPLEMENTED`，mTLS `clientAuth=REQUIRE`），见 `control-center/README.md` §6。
-两端尚未端到端接线（E8），逐项状态以 `docs/STATUS.md` 为准。
+两端在 k3d 侧已接线（E8）：`cc-agents` 命名空间的 agent 客户端可用 mTLS 连上 9090，反向与
+8080 均被 netpol 拒绝，验收脚本 `control-center/scripts/k3d-agent-check.sh`；特权 agent 容器
+与真机上报属 E10，逐项状态以 `docs/STATUS.md` 为准。
 
 ---
 

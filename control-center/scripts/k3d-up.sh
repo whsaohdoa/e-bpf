@@ -2,7 +2,9 @@
 # Build the three images, create the k3d cluster, import the images and roll out the stack.
 # The compose stack must be down first: both publish host port 8080.
 set -euo pipefail
-source "$(dirname "$0")/lib.sh"
+# lib.sh cds into control-center, so capture the script directory first.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib.sh"
 
 CLUSTER="${CC_K3D_CLUSTER:-cc-train0}"
 
@@ -19,6 +21,9 @@ else
     log "creating cluster $CLUSTER"
     k3d cluster create --config deploy/k3d/cluster.yaml
 fi
+
+log "generating the control-plane and agent TLS secrets"
+bash "$SCRIPT_DIR/k3d-certs.sh"
 
 log "importing images into $CLUSTER"
 k3d image import -c "$CLUSTER" cc-pg:17 cc-java:dev cc-web:dev

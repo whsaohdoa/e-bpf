@@ -64,10 +64,12 @@ spec:
                 secretKeyRef:
                   name: cc-secrets
                   key: migrator-password
-            # PEM material for the gRPC server (mTLS). The secret is created out of
-            # band with `kubectl create secret generic control-plane-tls
-            # --from-file=server.crt --from-file=server.key --from-file=ca.crt` and is
-            # mounted read-only; these paths match the application defaults.
+            # PEM material for the gRPC server (mTLS). The secret is created by
+            # scripts/k3d-certs.sh from scripts/dev-certs.sh output (E8; a fresh
+            # k3d-up.sh runs both), mounted read-only; these paths match the
+            # application defaults. The server certificate carries the in-cluster
+            # SAN `cc-control.cc-train0.svc.cluster.local` that an agent in the
+            # cc-agents namespace dials.
             - name: CC_TLS_CERT
               value: /etc/cc/tls/server.crt
             - name: CC_TLS_KEY

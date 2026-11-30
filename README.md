@@ -7,7 +7,7 @@
 | `probe/` 数据面 | Rust（aya）+ eBPF（`bpfel-unknown-none`） | 本文件 | 可用：窗口聚合 + 两份 CSV，L0–L3 测试 |
 | `control-center/` 控制面 | Spring Boot 4.1.2 / Java 21 + Postgres 17 + Vite/React + compose/k3d | [`control-center/README.md`](control-center/README.md) | `control.agent.v1.AgentControl` gRPC 服务端已实现六个方法（`Watch` 仍 `UNIMPLEMENTED`），管理面 API 尚未实现 |
 
-两者**尚未接线**：Rust 侧已经有会说 gRPC 的 agent（`probe-agent`，见「控制面通信（Train 0）」），`control-center/` 里也已有 gRPC 服务端（六个方法，`Watch` 未实现），但两端还没有端到端打通（E8），agent 现在只连得上进程内假控制面 `control-mock`；CSV 仍然只由 `probe` 二进制写。逐项当前状态的唯一权威是 [`docs/STATUS.md`](docs/STATUS.md)。
+两者**通道已接线、真机容器还差一段**：Rust 侧已经有会说 gRPC 的 agent（`probe-agent`，见「控制面通信（Train 0）」），`control-center/` 里也已有 gRPC 服务端（六个方法，`Watch` 未实现）；k3d 侧的控制面通道已由 E8 接线并验收（`control-center/scripts/k3d-agent-check.sh`：mTLS 握手校验通过，8080/9090 跨命名空间被拒），但真正跑 eBPF 的 agent 需要特权容器（E10），所以 agent 真机上报仍未打通，`control-mock` 仍是本地联调默认对端；CSV 仍然只由 `probe` 二进制写。逐项当前状态的唯一权威是 [`docs/STATUS.md`](docs/STATUS.md)。
 改代码看 `CONTRIBUTING.md`（构建、测试分层、门禁、真机验证），硬性约定与禁区看 `AGENTS.md`。
 
 本文其余部分只讲 `probe/`。
@@ -507,7 +507,8 @@ agent 只对**收到的字节**求哈希，**不重新序列化**：字节由控
 | `Watch` | 服务端流：有新版本就推，省掉一次心跳延迟 | agent 实现；真控制面 `UNIMPLEMENTED` |
 
 真控制面（Spring）已实现上表六个方法（`Register`/`Heartbeat`/`GetConfig`/`AckConfig`/`ReportWindows`/`GetCursor`），
-`Watch` 仍返回 `UNIMPLEMENTED`；两端尚未端到端接线（E8），所以 `control-mock` 仍是本地联调与 L4 用例的默认对端
+`Watch` 仍返回 `UNIMPLEMENTED`；k3d 侧通道已由 E8 接线并验收（`control-center/scripts/k3d-agent-check.sh`），
+但特权 agent 容器属 E10，所以 `control-mock` 仍是本地联调与 L4 用例的默认对端
 ——它是给人和脚本手工戳 agent 用的，不是生产控制面。
 
 ### 已知限制
@@ -540,9 +541,9 @@ ack，并把 `rules` 放进 `degraded_features`，让控制面和 Web 能看见�
 ## 已知限制
 
 - **无规则匹配（E6 未实现）**：`action` 恒为 `pass`、`rule_id = 0`、`reason = 0`，
-  不读 `default_action`，不做丢弃。E8 两端各自已实现：`probe-agent` 能连控制面拉配置、回 ack
-  （见上节），`control-center/` 也已有 `AgentControl` 六个方法（`Watch` 未实现），但**尚未端到端接线**；
-  `probe` 二进制本身仍然只写本地 CSV、不上报。
+  不读 `default_action`，不做丢弃。E8 两端各自已实现且 k3d 通道已接线：`probe-agent` 能连控制面
+  拉配置、回 ack（见上节），`control-center/` 也已有 `AgentControl` 六个方法（`Watch` 未实现）；
+  但特权 agent 容器（E10）尚未落地，**真机上报仍未打通**，`probe` 二进制本身仍然只写本地 CSV、不上报。
 - **IPv6 扩展头不遍历**：`protocol` 取 base header 的 Next Header；遇到
   Hop-by-Hop(0)/Routing(43)/Fragment(44)/DestOpts(60)/AH(51) 时该列可能不是最终 L4
   协议（例如 MLDv2 显示 `0`），此时端口为 0。
