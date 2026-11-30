@@ -1088,6 +1088,7 @@ dependencies = [
  "log",
  "probe-common",
  "probe-testkit",
+ "sha2",
  "tokio",
 ]
 

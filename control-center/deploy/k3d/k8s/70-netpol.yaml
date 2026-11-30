@@ -97,10 +97,10 @@ spec:
 
 ---
 # The agent control plane listens on 9090 (gRPC + mTLS, cc.role=control only).
-# `allow-control-from-mgmt-only` above stays the only rule for 8080 — do not widen it. Agents
-# run outside the cluster (the host's `probe-agent`), so no pod selector can name them: the
-# empty `from` admits any source and the client certificate carries the identity. Train 0 only
-# verifies this channel in compose; wiring the agent namespace in k3d is E8 work.
+# `allow-control-from-mgmt-only` above stays the only rule for 8080 — do not widen it.
+# E8 wiring: the only admitted source is the cc-agents namespace (created by
+# 05-agents-namespace.yaml); within it the client certificate still carries the
+# identity, and 75-agent-netpol.yaml limits where an agent pod may dial.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -113,7 +113,10 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    - from: []
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              cc-train0.io/plane: agents
       ports:
         - port: 9090
           protocol: TCP

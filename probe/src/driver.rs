@@ -34,7 +34,7 @@ use crate::{
     aggregate::Clock,
     pipeline::{KernelCounters, Session, Summary},
     ports::{RingSampleSource, TimeSource, mono_now_ns},
-    sink::{AggSink, Sink, SinkKind, create_agg_sink, create_sink},
+    sink::{AggSink, SampleSink, Sink, SinkKind, create_agg_sink, create_sink},
 };
 
 /// Per-CPU aggregation map (`AGG`): one `(window_id, key)` slot per CPU.
@@ -131,6 +131,7 @@ impl Probe {
         requested: ProbeConfig,
         sink: Box<dyn Sink + Send>,
         agg_sink: Box<dyn AggSink + Send>,
+        sample_sink: Box<dyn SampleSink + Send>,
     ) -> Result<Self> {
         // Older kernels need the memlock bump before the maps are created; newer
         // ones ignore it, so a failure is only a debug event.
@@ -164,6 +165,7 @@ impl Probe {
             Box::new(RingSampleSource::new(samples)),
             sink,
             agg_sink,
+            sample_sink,
             config,
             clock,
         );

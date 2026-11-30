@@ -26,7 +26,7 @@ use probe::{
     aggregate::{AggRecord, Clock, NANOS_PER_MS},
     pipeline::{KernelCounters, Session, Summary},
     ports::{AggStore, Poll, SampleSource, TimeSource},
-    sink::{AggSink, Event, Sink},
+    sink::{AggSink, Event, ReportSample, SampleSink, Sink},
 };
 use probe_common::{
     ACTION_PASS, AggKey, AggValue, CONFIG_VERSION, DIRECTION_INGRESS, FAMILY_IPV4, FAMILY_IPV6,
@@ -236,20 +236,35 @@ impl SampleSource for ScriptedSource {
     }
 }
 
-/// Both CSV sinks, in memory.  `fail_write`/`fail_flush` make the exit path take
-/// its error branch, which must still name the file.
+/// All three sinks, in memory.  `fail_write`/`fail_flush` make the exit path
+/// take its error branch, which must still name the file.
 ///
 /// The state sits behind `Arc<Mutex<…>>` for two reasons: the session owns its
 /// sinks since S-C (`Box<dyn Sink + Send>`), and the assertions run after the
 /// session has been dropped while the rows must survive it.
+///
+/// `order` is an optional shared log of the port writes.  The report side joins
+/// the samples of a window while it builds that window, so the pipeline has to
+/// write the samples *before* the aggregate rows; the log is how a test proves
+/// the order instead of trusting the source.
 #[derive(Default)]
 struct SinkState {
     events: Vec<Event>,
     rows: Vec<AggRecord>,
+    report_samples: Vec<ReportSample>,
     flushes: u32,
     fail_write: bool,
     fail_flush: bool,
     path: String,
+    order: Option<Arc<Mutex<Vec<&'static str>>>>,
+}
+
+impl SinkState {
+    fn note(&mut self, port: &'static str) {
+        if let Some(order) = &self.order {
+            order.lock().unwrap().push(port);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -264,12 +279,24 @@ impl MemSink {
         })))
     }
 
+    /// A sink that records every port write in `order`.
+    fn logged(order: Arc<Mutex<Vec<&'static str>>>) -> Self {
+        Self(Arc::new(Mutex::new(SinkState {
+            order: Some(order),
+            ..SinkState::default()
+        })))
+    }
+
     fn events(&self) -> Vec<Event> {
         lock(&self.0).events.clone()
     }
 
     fn rows(&self) -> Vec<AggRecord> {
         lock(&self.0).rows.clone()
+    }
+
+    fn report_samples(&self) -> Vec<ReportSample> {
+        lock(&self.0).report_samples.clone()
     }
 
     fn flushes(&self) -> u32 {
@@ -280,6 +307,7 @@ impl MemSink {
 impl Sink for MemSink {
     fn write_batch(&mut self, events: &[Event]) -> Result<()> {
         let mut state = lock(&self.0);
+        state.note("csv-samples");
         if state.fail_write {
             bail!("write sample CSV row to {}: simulated failure", state.path);
         }
@@ -300,6 +328,7 @@ impl Sink for MemSink {
 impl AggSink for MemSink {
     fn write_rows(&mut self, rows: &[AggRecord]) -> Result<()> {
         let mut state = lock(&self.0);
+        state.note("aggregates");
         if state.fail_write {
             bail!(
                 "write aggregate CSV row to {}: simulated failure",
@@ -314,6 +343,27 @@ impl AggSink for MemSink {
         let mut state = lock(&self.0);
         if state.fail_flush {
             bail!("flush aggregate CSV file {}: simulated failure", state.path);
+        }
+        state.flushes += 1;
+        Ok(())
+    }
+}
+
+impl SampleSink for MemSink {
+    fn write_report_samples(&mut self, samples: &[ReportSample]) -> Result<()> {
+        let mut state = lock(&self.0);
+        state.note("report-samples");
+        if state.fail_write {
+            bail!("write report samples for {}: simulated failure", state.path);
+        }
+        state.report_samples.extend_from_slice(samples);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let mut state = lock(&self.0);
+        if state.fail_flush {
+            bail!("flush report samples for {}: simulated failure", state.path);
         }
         state.flushes += 1;
         Ok(())
@@ -337,6 +387,9 @@ struct Harness {
     source: ScriptedSource,
     sink: MemSink,
     agg_sink: MemSink,
+    sample_sink: MemSink,
+    /// Shared by the three sinks; see [`SinkState::order`].
+    order: Arc<Mutex<Vec<&'static str>>>,
 }
 
 /// What a finished run produced.
@@ -345,6 +398,7 @@ struct Finished {
     summary: Summary,
     samples: Vec<Event>,
     aggs: Vec<AggRecord>,
+    report_samples: Vec<ReportSample>,
     /// Copied from the harness so rows can be rendered after the session is gone.
     clock: Clock,
     window_ns: u64,
@@ -356,13 +410,16 @@ impl Harness {
     }
 
     fn with_clock(config: ProbeConfig, clock: Clock) -> Self {
+        let order = Arc::new(Mutex::new(Vec::new()));
         Self {
             config,
             clock,
             kernel: KernelHandle::default(),
             source: ScriptedSource::default(),
-            sink: MemSink::default(),
-            agg_sink: MemSink::default(),
+            sink: MemSink::logged(order.clone()),
+            agg_sink: MemSink::logged(order.clone()),
+            sample_sink: MemSink::logged(order.clone()),
+            order,
         }
     }
 
@@ -378,6 +435,7 @@ impl Harness {
             Box::new(self.source.clone()),
             Box::new(self.sink.clone()),
             Box::new(self.agg_sink.clone()),
+            Box::new(self.sample_sink.clone()),
             self.config,
             self.clock,
         )
@@ -462,6 +520,7 @@ impl Harness {
             summary,
             samples: self.sink.events(),
             aggs: self.agg_sink.rows(),
+            report_samples: self.sample_sink.report_samples(),
             clock: self.clock,
             window_ns: self.config.window_ns,
         }
@@ -473,6 +532,14 @@ impl Harness {
 
     fn samples(&self) -> Vec<Event> {
         self.sink.events()
+    }
+
+    fn report_samples(&self) -> Vec<ReportSample> {
+        self.sample_sink.report_samples()
+    }
+
+    fn order(&self) -> Vec<&'static str> {
+        lock(&self.order).clone()
     }
 }
 
@@ -768,6 +835,7 @@ fn p08_failed_reservation_is_counted() -> Result<()> {
         summary,
         samples: harness.samples().to_vec(),
         aggs: harness.aggs().to_vec(),
+        report_samples: harness.report_samples(),
         clock: harness.clock,
         window_ns: harness.config.window_ns,
     };
@@ -1233,5 +1301,108 @@ fn flush_pending_writes_open_windows_once() -> Result<()> {
     );
     assert_eq!(summary.stats.agg_records, 1);
     assert_eq!(summary.stats.sample_rows, 1);
+    Ok(())
+}
+
+/// E8-1: a report sample of a closed window carries the window id, the same
+/// `key_hash` as the aggregate row of its key, the offset inside the window and
+/// the rendered five-tuple.
+#[test]
+fn e8_1_report_sample_matches_its_aggregate_key() -> Result<()> {
+    let mut harness = Harness::new(config(10, 1));
+    let cfg = harness.config;
+    harness.sample(ms(15)); // window 1
+    let finished = harness.finish_after(|session| {
+        session.drain_ring();
+        // `now = 25ms` with a 10ms window and 1ms grace closes window 1.
+        session.report_closed(ms(25))?;
+        Ok(())
+    })?;
+
+    let samples = finished.report_samples;
+    assert_eq!(samples.len(), 1, "one de-duplicated sample: {samples:?}");
+    let report = &samples[0];
+    assert_eq!(report.window_id, 1);
+    assert_eq!(report.ts_offset_ns, ms(5), "15ms inside a 10ms window");
+    assert_eq!(report.five_tuple, "10.99.0.2:0 -> 10.99.0.1:443 tcp");
+    assert!(!report.block, "ACTION_PASS is not a block");
+
+    let raw = sample(
+        ms(15),
+        cfg.window_ns,
+        ipv4(10, 99, 0, 2),
+        ipv4(10, 99, 0, 1),
+        443,
+        6,
+    );
+    assert_eq!(
+        report.key_hash,
+        probe::keyhash::key_hash(&AggKey::from_sample(&raw, &cfg)),
+        "the sample and its aggregate row share one digest"
+    );
+    Ok(())
+}
+
+/// E8-1: the samples are handed to the report port before the aggregate rows of
+/// the same window, so a report sink can join them while it builds the window.
+#[test]
+fn e8_1_report_samples_are_written_before_the_aggregate_rows() -> Result<()> {
+    let mut harness = Harness::new(config(10, 1));
+    harness.sample(ms(5)).slot(ms(5), slot(1, ms(5), ms(5)));
+    let finished = harness.finish_after(|session| {
+        session.drain_ring();
+        session.report_closed(ms(11))?;
+        Ok(())
+    })?;
+
+    assert_eq!(finished.aggs.len(), 1);
+    assert_eq!(finished.report_samples.len(), 1);
+    assert_eq!(
+        harness.order(),
+        vec!["csv-samples", "report-samples", "aggregates"],
+        "the report samples of a window must precede its aggregate rows"
+    );
+    Ok(())
+}
+
+/// E8-1: a port that does not want samples keeps the digest and the five-tuple
+/// formatting off the hot path -- nothing reaches it.
+#[test]
+fn e8_1_disabled_sample_port_receives_nothing() -> Result<()> {
+    struct DeafSink(Arc<Mutex<Vec<ReportSample>>>);
+    impl SampleSink for DeafSink {
+        fn wants_samples(&self) -> bool {
+            false
+        }
+
+        fn write_report_samples(&mut self, samples: &[ReportSample]) -> Result<()> {
+            self.0.lock().unwrap().extend_from_slice(samples);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut harness = Harness::new(config(10, 1));
+    harness.sample(ms(5));
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let csv = MemSink::default();
+    let (kernel, source) = harness.handles();
+    let mut session = Session::new(
+        Box::new(kernel),
+        Box::new(source),
+        Box::new(csv.clone()),
+        Box::new(MemSink::default()),
+        Box::new(DeafSink(written.clone())),
+        harness.config,
+        harness.clock,
+    );
+    session.drain_ring();
+    session.report_closed(ms(11))?;
+
+    assert!(written.lock().unwrap().is_empty());
+    assert_eq!(csv.events().len(), 1, "the CSV sample is still written");
     Ok(())
 }

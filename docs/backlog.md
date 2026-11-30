@@ -5,41 +5,31 @@
 计划与状态分离：**计划**在 `docs/Train0-Plan-6x1.md` 与 `control-center/docs/plan-control-plane-impl.md`，
 **状态**在 `docs/STATUS.md`，本文件是二者之间的台账——只记录“某个计划项今天走到哪了、证据在哪”。
 
-- 任务 ID 沿用计划编号（`T0.1–T4.2`、`E1–E10`、`S1-x`），不另造一套。
+- 任务 ID 沿用计划编号（`T0.1–T4.2`、`E1–E10`、`S1-x`、`S2-x`），不另造一套。
 - 状态只允许五种：`已完成`（必须带证据）、`进行中`、`未开始`、`阻塞`、`待核实`。
 - 本台账**不代替 Issue**；GitHub Issues 启用后按 `.github/ISSUE_TEMPLATE/` 建条目，并在此回链 issue 号。
-- 事实以 2026-11-18 的仓库内容为准；shell 不可用，凡涉及“跑过没有/绿不绿”一律写 `待核实`。
+- 已完成任务统一归档在 `docs/backlog-archive.md`（2026-12-01 起）；本文件只保留未完成候选。
+- 事实核对时间：2026-11-18 文档基线；2026-12-01 补“批量发包 → 数据库查包记录”链路核对（证据行内标注）。
 
-## 1. 已完成（有仓库内证据）
+## 1. 已完成（已归档）
 
-| ID | 来源文件:行 | 一句话内容 | 状态 | 证据 | 备注 |
-|---|---|---|---|---|---|
-| T0.1–T0.3 | `control-center/docs/plan-control-plane-impl.md:59` | gRPC/protobuf 依赖、proto 副本、proto 同源门 | 已完成 | `control-center/scripts/proto-check.sh` 存在；`control-center/README.md:115-116` 9090 有 gRPC 服务端 | 门禁通过性待核实 |
-| T1.1–T1.2 | 同上 :60 | 字节向量测试与 `ConfigDocument` validator | 已完成 | `control-center/app/src/test/java/dev/train0/cc/control/` 下 `ProtoVectorTest.java`、`ConfigDocumentValidatorTest.java` | 用例数与计划期望值是否一致待核实 |
-| T2.1–T2.3 | 同上 :61 | control-006…010、结构校验、`ConfigPublisher` | 已完成 | `control-center/README.md:129-131`；`control-center/scripts/db-verify.sql`；`control-center/app/src/test/java/dev/train0/cc/control/ConfigPublisherTest.java` | 迁移在空库/既有库的差异见计划 §7 |
-| T3.1–T3.5 | 同上 :62 | 装配与 TLS、两个拦截器、六 RPC、TLS 负向、上报 RPC | 已完成 | `control-center/README.md:126-129`；`control-center/app/src/test/java/dev/train0/cc/control/` 下 `AgentIdentityTest.java`、`MutualTlsTest.java`、`AgentControlHappyPathTest.java` | `Watch` 仍 `UNIMPLEMENTED`，是有意范围（`Control-Agent-API-v1.md:929`） |
-| T4.1–T4.2 | 同上 :63 | compose/k8s 清单、smoke 9090 角色门、G1 P95 测试 | 已完成 | `control-center/scripts/smoke.sh:96-106`；`control-center/app/src/test/java/dev/train0/cc/control/PollingLatencyTest.java:96-99`（打印 `g1_p95_ms`） | 实测 P95 数值与 CI 去 skip 待核实 |
-| E8（Rust 半） | `docs/Control-Agent-API-v1.md:860-870` | agent 客户端、配置校验、状态机、演示脚本 | 已完成 | `verification/REPORT-control-plane.md`、`verification/run_control_demo.sh` | 控制面半未接线，见 §2 第 1 行 |
-| S1–S4（测试迁移） | `verification/TEST-PLAN.md:382-388` | L0–L3 分层、`cargo xtask`、Rust e2e | 已完成 | `verification/REPORT-layered-tests.md`、`REPORT-parser.md`、`REPORT-e2e.md` | S5 未开工（同一段原文） |
-| E5（审计底座） | `control-center/README.md:103-107` | 审计只追加、双库物理隔离 | 已完成 | `control-center/scripts/audit-check.sh` 断言 UPDATE/DELETE/TRUNCATE 三条 | E6 拒绝审计的底座 |
-| 文档基线 P0/P1 | 本分支 `docs/process-baseline`（基于 `97ea0d8`） | STATUS、PROCESS、backlog、ADR 0001–0011、runbooks、PR/ISSUE 模板、CHANGELOG、文档单入口 | 已完成（待合并） | `docs/STATUS.md`、`docs/PROCESS.md`、`docs/backlog.md`、`docs/adr/`、`docs/runbooks/`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/`、`CHANGELOG.md` | 合并进 main 后才算生效 |
+已完成任务连同证据列归档在 `docs/backlog-archive.md`，本表不再保留已完成行。
+新完成任务先补“证据”列，再移入归档文件（见 §4）。
 
 ## 2. W3 候选（8–12 条，未经 Planning 不承诺）
 
 | ID | 来源文件:行 | 一句话内容 | 状态 | 证据 | 备注 |
 |---|---|---|---|---|---|
-| E8 | `docs/Train0-Plan-6x1.md:59`；`control-center/README.md:157-163` | k3d agent 命名空间、`control-plane-tls` secret、netpol 接线 | 未开始 | 仅有 compose 下的 `dev-certs.sh` | 完成后“上报→Web 可见”才成立 |
 | E6 | `docs/Train0-Plan-6x1.md:57`；`probe/README.md:541` | eBPF 规则数组匹配、优先级、默认策略 | 未开始 | `action` 恒 `pass`、`rule_id=0` | 规则形状已冻结，只差执行 |
-| S1-3 | `docs/Train0-Plan-6x1.md:429` | 登录/会话/JWT、RBAC3、SoD | 未开始 | `control-center/README.md:120` | W2 计划项，已滑到 W3 |
+| S1-3 | `docs/Train0-Plan-6x1.md:429` | 登录/会话/JWT、RBAC3、SoD | 未开始 | `control-center/README.md:120` | W2 计划项，已滑到 W3；report 查询出口不在这里，见 S2-6/S2-7 行 |
 | E1/E3/E5 | `control-center/README.md:133`；`docs/Train0-Plan-6x1.md:36` | 6 个负向用例自动化 | 未开始 | 仅有 `/api/machines` 一条形状断言 | 依赖 S1-3 |
-| T4.2 复跑 | `control-center/docs/plan-control-plane-impl.md:340` | `smoke.sh` + `PollingLatencyTest` 实测并记录 P95 | 待核实 | 脚本与测试都在 | 需要 compose 环境 |
-| E10 | `control-center/README.md:154-156` | Docker 环境 CI（四镜像 build + compose up + smoke） | 未开始 | CI 只做不装 Docker 的校验 | 建议先加 compose 档 |
+| T4.2 复跑 | `control-center/docs/plan-control-plane-impl.md:340` | 对已归档的 T4.1–T4.2 做实机复跑并记录 P95 | 待核实 | `control-center/scripts/smoke.sh:96-106`；`control-center/app/src/test/java/dev/train0/cc/control/PollingLatencyTest.java:96-99` | 原 T4.1–T4.2 行已归档；需要 compose 环境，数值回填 `docs/STATUS.md` §3/§6 |
+| E8（样本上报缺口） | `docs/Control-Agent-API-v1.md:932`；`agent/proto/control.proto:254,272-279`；`docs/Train0-Plan-6x1.md:241-249` | `ReportSink` 填 `WindowReport.samples`，把逐包样本经 `ReportWindows` 上报，使 `control.report_sample` 有真实数据 | 进行中（E8-1 已完成，E8-2…E8-6 未开始） | E8-1（分支 `feat/e8-1-sample-reporting`，提交 `e92c4c1`，未合并）：`probe/src/sink.rs:160-232` 新增 `ReportSample`/`SampleSink`（另 `format_five_tuple`、`NullSampleSink`、`TeeAggSink`）；`probe/src/pipeline.rs:479` 窗口关闭点先写样本再写聚合，`key_hash` 与控制面同源（`probe/src/keyhash.rs`）；`agent/src/report.rs:94-220` `ReportSink` 实现 `SampleSink`，`SampleStash` 按窗合入样本、丢弃不在本窗聚合集合的 key；`agent/src/bin/probe-agent.rs:386-407` `--csv-dir` 下 `TeeAggSink` 同时写 CSV 与上报窗；门禁：`cargo xtask test --layer all` 248 passed、fmt（nightly）、`clippy … -D warnings` 全绿；控制面 intake 已就绪：`control-center/app/src/main/java/dev/train0/cc/control/AgentControlService.java:302-306`、`control-center/app/src/main/java/dev/train0/cc/control/repo/ReportRepository.java:102-112`、`control-center/app/src/test/java/dev/train0/cc/control/ReportIdempotencyTest.java:82` 已断言 insert | 剩余 E8-2…E8-6（每窗 1000 样本上限与 block 优先截断、`truncated`/`sample_dropped` 语义、spool/墓碑、错误矩阵、控制面样本测试 + E10 脚本、文档收尾）见 `.tmp/E8-sample-reporting-plan.md:264-276`；当前 `truncated` 仍恒 `false`（`agent/src/report.rs:176`），`pop_batch` 单窗超 4 MiB 仍整窗丢弃；验收：Rust 单测构造样本 → `WindowReport.samples` 非空（E8-1 已达成）；E10 真机链路后 `select count(*) from control.report_sample` > 0，且 `key_hash/ts_offset_ns` 与 `control.report` 行对上 |
+| E10 | `docs/Train0-Plan-6x1.md:61`；`control-center/README.md:166-176` | 环境与设计：特权 agent 容器、veth、造流、四镜像 CI（build + compose up + smoke），达到“一键起环境” | 未开始 | `control-center/README.md:169-176`：特权 agent 容器未落地、`ReportWindows` 无真机证据；`:166-168`：CI 只做不装 Docker 的校验 | E8 样本上报的真机验证依赖本项；CI 建议先加 compose 档；计划里的“4 份设计”是否已交待核实 |
 | — | `probe/README.md:518` | fail-open 决策：接受并写明，还是排期改 fail-closed | 阻塞 | 数据面恒 `XDP_PASS` | 需 PO + 安全一起拍 |
-| DoD-12.5 | `docs/Train0-Plan-6x1.md:695` | ADR 四份（主体模型、RBAC3、配置下发、聚合上报） | 已完成 | `docs/adr/0001`、`0003`、`0004`、`0005`（后两份状态为“提议”，待 D4/D5 拍板） | 可与实现并行补 |
 | — | 仓库根（0 tag） | 首个 tag（CHANGELOG 已补） | 未开始 | `CHANGELOG.md` 已建；`git tag` 仍为空 | 建议 M4 验收后从 `v0.2-w2` 起，按 `docs/PROCESS.md` §5 |
 | — | `.github/`（仅 3 个 workflow） | CODEOWNERS、main 分支保护 | 未开始 | PR/ISSUE 模板已补（本分支）；无 CODEOWNERS、无保护规则 | 按 `docs/runbooks/repo-hardening.md` 执行 |
-| — | `probe/README.md:8,10,509,543` | 修订 5 处过时表述（见 `docs/README.md` §3） | 已完成 | 本分支已改 `README.md` 与契约 `:891` | 留档见 `docs/README.md` §3 |
-| — | `docs/README.md` 开场 | 外层 `docs/` 清理与迁移收尾 | 已完成 | 外层 `docs/`、`verification/` 已于 2026-11-18 删除 | 备份 `.tmp/backup-20261118/`；记录见 `docs/runbooks/outer-workspace-cleanup.md` §9 |
+| S2-6/S2-7 | `docs/Train0-Plan-6x1.md:548-549`；`control-center/README.md:125-146`；`docs/adr/0005-report-tables-and-key-hash.md:41-42` | report 三表查询出口：S2-6 控制面 ingest+查询（机器/组/时间窗/TopN），S2-7 Web 流量页（样本详情）；先只读脚本/视图，再 API/面板 | 未开始 | 现状只有 `/api/health`、`/api/machines`；无 report 查询 API/页面，只能 `control-center/scripts/psql.sh control` 手工查；`control-center/scripts/db-verify.sql` 只断言结构 | 待决：查询用 mgmt 还是 control 角色（两库物理隔离，`control.report` 与 `mgmt.machine` 跨库展示需应用层拼装或视图）、分页/保留策略、Web 只读范围；设计先出文档（字段口径：`packets`、`first/last_seen_offset_ns`、`sample_dropped`、`degraded`），API/Web 契约随 S2-6/S2-7 再落 |
 
 ## 3. 待拍板（D2–D10）
 
@@ -61,6 +51,7 @@
 
 ## 4. 维护规则
 
-- 任务从本表第 2 节移入第 1 节时，必须补“证据”列（提交/PR/文件行三选一以上）。
+- 任务完成时：先在“证据”列补提交/PR/文件行，再移入 `docs/backlog-archive.md`；本文件 §1 只留归档指针。
+- 合并重复任务时保留计划 ID（如 `E8`、`S2-6/S2-7`），删掉重复行，并在“备注”回链被并入的来源；不新造 ID。
 - 每周 Planning 后把第 2 节重排；未进入 Sprint 的候选不得写成承诺。
 - 发现计划本身写错，改计划文档并在“来源文件:行”回链，不改本表结论。

@@ -1,0 +1,48 @@
+# The agent namespace is a leaf: agents dial out, nothing dials in. Ingress is
+# denied wholesale; egress is limited to cluster DNS and the control plane's gRPC
+# port, so a compromised agent cannot reach Postgres, the management API, other
+# agents or the internet. Together with `allow-control-grpc-from-agents` in
+# 70-netpol.yaml this is the E8 wiring: traffic is only possible in the one
+# direction the reporting contract needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: cc-agents
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-egress
+  namespace: cc-agents
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    # Cluster DNS. Without this a pod cannot resolve cc-control.cc-train0.svc.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # The agent control plane only: the same Service/port the TLS client
+    # certificate is issued for. 8080 (management) is intentionally absent.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              cc-train0.io/plane: control
+          podSelector:
+            matchLabels:
+              app: cc-control
+      ports:
+        - port: 9090
+          protocol: TCP

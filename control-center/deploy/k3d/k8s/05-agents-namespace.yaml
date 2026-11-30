@@ -1,0 +1,14 @@
+# Agents get their own namespace so NetworkPolicy can name them by namespace
+# instead of "any source" (`from: []`). The namespace is deliberately empty:
+# the privileged probe-agent workload (veth + XDP) is E10; E8 turns on the
+# boundary around it -- namespace, client certificate secret and the two
+# network policies in 75-agent-netpol.yaml.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cc-agents
+  labels:
+    app.kubernetes.io/part-of: cc-train0
+    # Namespace selector used by 70-netpol.yaml (control accepts 9090 from here)
+    # and by 75-agent-netpol.yaml (agents may only call the control plane).
+    cc-train0.io/plane: agents

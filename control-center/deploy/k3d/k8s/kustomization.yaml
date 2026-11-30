@@ -1,8 +1,13 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: cc-train0
+# No `namespace:` transformer: the stack now spans two namespaces (cc-train0 for
+# the control plane, cc-agents for the E8 agent boundary), and a global
+# transformer would rewrite the agent resources into cc-train0 -- and collide on
+# the two Namespace objects. Every namespaced document therefore carries its own
+# `metadata.namespace` explicitly.
 resources:
   - 00-namespace.yaml
+  - 05-agents-namespace.yaml
   - 10-secret.yaml
   - 20-pg.yaml
   - 30-mgmt.yaml
@@ -10,3 +15,4 @@ resources:
   - 50-web.yaml
   - 60-ingress.yaml
   - 70-netpol.yaml
+  - 75-agent-netpol.yaml

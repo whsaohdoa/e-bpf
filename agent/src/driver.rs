@@ -18,7 +18,7 @@ use anyhow::Result;
 use probe::{
     driver::{Probe, ProbeOptions},
     pipeline::Summary,
-    sink::{AggSink, Sink},
+    sink::{AggSink, SampleSink, Sink},
 };
 use probe_common::ProbeConfig;
 
@@ -88,8 +88,9 @@ impl AttachedProbe {
         requested: ProbeConfig,
         sink: Box<dyn Sink + Send>,
         agg_sink: Box<dyn AggSink + Send>,
+        sample_sink: Box<dyn SampleSink + Send>,
     ) -> Result<Self, ApplyFailure> {
-        Probe::attach(opt, requested, sink, agg_sink)
+        Probe::attach(opt, requested, sink, agg_sink, sample_sink)
             .map(Self::new)
             .map_err(|error| ApplyFailure::attach_failed(format!("{error:#}")))
     }

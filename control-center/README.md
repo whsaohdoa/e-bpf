@@ -47,12 +47,14 @@ k3d 下同样的名字走 Traefik Ingress，`/api` → `cc-mgmt`，`/` → `cc-w
 **`/internal/` 与 `/agent/` 不在 Ingress 里**，8080 上控制面只接受 `app=cc-mgmt` 的入站流量
 （`deploy/k3d/k8s/70-netpol.yaml`），对应验收步骤 15「bob 不能直连控制中心」。
 
-9090 走独立策略 `allow-control-grpc-from-agents`：agent 在集群外（宿主上的 `probe-agent`），
-没有 pod 标签可选中，所以那条策略放行任意来源、由客户端证书认证；**8080 那条没有放宽**。
-compose 下 cc-control 发布 `127.0.0.1:${CC_CONTROL_GRPC_PORT:-9090}`、k3d 的 Service 有
-`grpc/9090` 端口；`cc.role=control` 在该端口上提供原生 gRPC（mTLS，`clientAuth=REQUIRE`），
-`cc.role=mgmt` 不注册任何 `BindableService`，所以不监听 9090 —— `scripts/smoke.sh` 的两条断言
-分别盯这两个事实。k3d 里把 agent 命名空间真正接线是 E8 的事，Train 0 只在 compose 验证这条通道。
+9090 走独立策略 `allow-control-grpc-from-agents`：k3d 下只放行 `cc-agents` 命名空间
+（标签 `cc-train0.io/plane=agents`）里的 agent pod，其余来源一律拒绝，客户端证书仍是第二道门
+（mTLS，`clientAuth=REQUIRE`）；**8080 那条没有放宽**。compose 下 cc-control 发布
+`127.0.0.1:${CC_CONTROL_GRPC_PORT:-9090}`、k3d 的 Service 有 `grpc/9090` 端口；`cc.role=control`
+在该端口上提供原生 gRPC，`cc.role=mgmt` 不注册任何 `BindableService`，所以不监听 9090 ——
+`scripts/smoke.sh` 的两条断言分别盯这两个事实。k3d 侧的 agent 命名空间、TLS secret 与 netpol
+接线已由 E8 落地（`scripts/k3d-certs.sh`，清单见 `deploy/k3d/k8s/05-agents-namespace.yaml`、
+`75-agent-netpol.yaml`），特权 agent 容器本身仍属 E10。
 
 ## 3. 快速开始（compose）
 
@@ -72,14 +74,22 @@ bash scripts/down.sh --wipe   # 停栈并删数据卷（重跑 initdb 的唯一�
 ## 4. k3d
 
 ```bash
-bash scripts/down.sh          # 两个栈都占 8080，先停 compose
-bash scripts/k3d-up.sh        # 建集群 + 导入镜像 + apply + 等 rollout
+bash scripts/down.sh              # 两个栈都占 8080，先停 compose
+bash scripts/k3d-up.sh            # 建集群 + 发布 TLS secret + 导入镜像 + apply + 等 rollout
+bash scripts/k3d-agent-check.sh   # E8 验收：mTLS 握手、8080/9090 跨命名空间拒绝
 bash scripts/k3d-down.sh
 ```
 
 集群名 `cc-train0`，`deploy/k3d/cluster.yaml` 把 8080/8443 映射到 Traefik。
 选 k3d 而不是 kind 的原因：k3s 自带 NetworkPolicy 控制器，kind 默认 CNI 不实现 netpol，
 而"拒绝 bob 直连控制中心"这条验收必须真的能拒绝。
+
+`k3d-up.sh` 现在会先跑 `k3d-certs.sh`：它把 `dev-certs.sh` 生成的 PKI 发布成两个 secret
+（`cc-train0/control-plane-tls` 给服务端、`cc-agents/agent-tls` 给 agent 客户端），证书含
+集群内 SAN `cc-control.cc-train0.svc.cluster.local`；旧证书缺这个 SAN 时会自动轮换。
+`cc-agents` 命名空间与单向 netpol 在 `deploy/k3d/k8s/05-agents-namespace.yaml`、
+`75-agent-netpol.yaml` 里（agent 只能出向 9090，别的都拒）。k3d 下的 agent 容器本身
+（特权、挂载 `agent-tls`）还没做，属 E10。
 
 ## 5. 数据库与迁移
 
@@ -115,7 +125,8 @@ bash scripts/k3d-down.sh
 已有：两个角色共用一个 jar（`CC_ROLE=mgmt|control`）、健康/就绪探针、SPA 只读视图、
 种子数据（admin/aud/alice/bob/carol、g1/g2、m1/m2）、审计只追加、outbox 表结构、
 两库物理隔离、compose + k3d 两套部署、全程 UTC、`control.agent.v1.AgentControl` gRPC
-服务端（9090，mTLS `clientAuth=REQUIRE`；Watch 仍 `UNIMPLEMENTED`）。
+服务端（9090，mTLS `clientAuth=REQUIRE`；Watch 仍 `UNIMPLEMENTED`）、k3d 的 `cc-agents`
+命名空间 + 两个 TLS secret + 9090 单向放行（E8，`scripts/k3d-agent-check.sh` 验收）。
 
 还没有（对应计划后续切片，不假装完成）：
 
@@ -141,8 +152,8 @@ app/                     Maven 单模块 cc-service（Boot 4.1.2 / Java 21）
   src/main/resources/db/{mgmt,control}/changelog.sql   Liquibase formatted SQL
 web/                     Vite + React SPA（dev 代理 /api → 127.0.0.1:8081）
 deploy/images/           四个镜像的 Dockerfile + cc-pg initdb + nginx.conf
-deploy/k3d/              cluster.yaml + k8s/ 清单（kustomize）
-scripts/                 up/down/smoke/p95/audit-check/migrate/psql/k3d-up/k3d-down
+deploy/k3d/              cluster.yaml + k8s/ 清单（kustomize；含 05-agents-namespace.yaml、75-agent-netpol.yaml）
+scripts/                 up/down/smoke/p95/audit-check/migrate/psql/k3d-up/k3d-down/k3d-certs/k3d-agent-check
 compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(profile tools)
 ```
 
@@ -155,10 +166,11 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
 - **CI 只覆盖「不装 Docker 的校验」**：`.github/workflows/control-center.yml` 跑 `mvn package`、
   `npm ci && npm run build`、compose/kustomize 清单与脚本语法；四个镜像的 `docker build`、
   k3d 起集群、smoke 仍只在本地 `scripts/*.sh`，所以 CI 绿不等于栈能起。
-- 未与 Rust 侧接线：`probe-agent` 已经会说 gRPC（见 `probe/README.md` 的「控制面通信」），
-  这里的 `AgentControl` 服务端也已就绪，但两端还没在真实集群里对接：agent 侧证书由
-  `scripts/dev-certs.sh` 在 compose 下生成，k3d 侧要手工 `kubectl create secret generic
-  control-plane-tls`（不入库，见 `deploy/k3d/k8s/40-control.yaml`），agent 命名空间的网络
-  接线按计划是 E8 的工作；在那之前 agent 调用会因连不上或证书不匹配失败，控制面也不会收到
-  任何 `ReportWindows`，所以「agent 上报 → Web 可见」这条链路仍不成立。`Watch` 方法仍是
-  `UNIMPLEMENTED`（流式订阅留到后续迭代）。
+- **E8 接线已完成，特权 agent 容器未落地**：`probe-agent` 已经会说 gRPC（见
+  `probe/README.md` 的「控制面通信」），这里的 `AgentControl` 服务端也已就绪，k3d 侧现在有
+  `cc-agents` 命名空间（`deploy/k3d/k8s/05-agents-namespace.yaml`）、两个 TLS secret
+  （`scripts/k3d-certs.sh` 把 `dev-certs.sh` 的 PKI 发布为 `cc-train0/control-plane-tls` 与
+  `cc-agents/agent-tls`，含集群内 SAN）和单向 netpol（`deploy/k3d/k8s/75-agent-netpol.yaml`），
+  `scripts/k3d-agent-check.sh` 逐条验收（mTLS 握手成功、8080 与 9090 跨命名空间均被拒）。
+  但真正跑 eBPF 的 agent 需要特权容器（E10），所以「agent 上报 → Web 可见」仍没有真机证据，
+  `ReportWindows` 目前只会来自测试流量。`Watch` 方法仍是 `UNIMPLEMENTED`（流式订阅留到后续迭代）。

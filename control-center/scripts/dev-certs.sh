@@ -47,11 +47,16 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
   -subj "/CN=cc-train0-dev-ca" -keyout ca.key -out ca.crt >/dev/null 2>&1
 
 # --- server certificate: SAN must match the agent endpoint ----------------------
+# `cc-control` covers compose; the `.svc[.cluster.local]` names cover an agent in
+# the k3d cc-agents namespace (E8), which cannot use the short name of another
+# namespace. A certificate generated before E8 lacks those SANs; k3d-certs.sh
+# detects that and rotates instead of publishing a certificate the agent would
+# reject.
 cat > server.ext <<EOF
 basicConstraints = CA:FALSE
 keyUsage = digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:localhost, DNS:cc-control, IP:127.0.0.1
+subjectAltName = DNS:localhost, DNS:cc-control, DNS:cc-control.cc-train0.svc, DNS:cc-control.cc-train0.svc.cluster.local, IP:127.0.0.1
 EOF
 openssl req -newkey rsa:2048 -nodes -subj "/CN=cc-control" \
   -keyout server.key -out server.csr >/dev/null 2>&1

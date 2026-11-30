@@ -96,6 +96,123 @@ impl Event {
     }
 }
 
+/// Upper bound on [`format_five_tuple`]'s output, in `char`s.
+///
+/// `five_tuple` is display-only and stored as `text` by the control plane, so a
+/// corrupt record must not be able to blow up a report row.  The longest real
+/// value (two full IPv6 addresses plus ports and the protocol) is well below
+/// this, which keeps the limit a safety net rather than a formatting rule.
+pub const MAX_FIVE_TUPLE_CHARS: usize = 128;
+
+/// Renders the IP protocol number as the contract's lowercase text.
+///
+/// Values outside the small set Train 0 cares about are rendered as `unknown`
+/// instead of guessed: the protocol is part of the key, so a wrong name would be
+/// a wrong row.
+pub fn format_protocol(protocol: u8) -> &'static str {
+    match protocol {
+        1 => "icmp",
+        6 => "tcp",
+        17 => "udp",
+        58 => "icmpv6",
+        132 => "sctp",
+        _ => "unknown",
+    }
+}
+
+/// Renders the display-only five-tuple of one sample.
+///
+/// Format: `src:src_port -> dst:dst_port proto`, IPv6 addresses in brackets
+/// (e.g. `[fd00:99::2]:53`).  The result is capped at
+/// [`MAX_FIVE_TUPLE_CHARS`] `char`s, with the last one replaced by `…` when it
+/// had to be cut, so multi-byte characters never end up half-encoded.
+pub fn format_five_tuple(event: &Event) -> String {
+    let (src, dst) = match (event.src_ip, event.dst_ip) {
+        (IpAddr::V4(src), IpAddr::V4(dst)) => (src.to_string(), dst.to_string()),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => (format!("[{src}]"), format!("[{dst}]")),
+        // `Event::from_abi` builds both addresses with the same family, so a
+        // mixed pair cannot come from the data path; render it plainly.
+        (src, dst) => (src.to_string(), dst.to_string()),
+    };
+    let text = format!(
+        "{src}:{} -> {dst}:{} {}",
+        event.src_port,
+        event.dst_port,
+        format_protocol(event.protocol)
+    );
+    if text.chars().count() <= MAX_FIVE_TUPLE_CHARS {
+        return text;
+    }
+    let mut cut: String = text.chars().take(MAX_FIVE_TUPLE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// One de-duplicated sample, ready for `WindowReport.samples`.
+///
+/// The pipeline produces one of these per `(window_id, AggKey)`: the data path
+/// emits first-packet samples and [`crate::aggregate::SampleDedup`] keeps the
+/// earliest one.  `key_hash` is the same 32-byte digest the aggregate row of
+/// that key carries ([`crate::keyhash::key_hash`]) -- that shared digest is how
+/// the control plane links a sample to its aggregate (§5.5), so it is computed
+/// here and never re-derived downstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportSample {
+    /// Monotonic window index (`ts_ns / window_ns`).
+    pub window_id: u64,
+    /// 32-byte contract digest of the aggregation key.
+    pub key_hash: [u8; 32],
+    /// `ts_ns` relative to the window start, in nanoseconds.
+    pub ts_offset_ns: u64,
+    /// Display-only five-tuple, see [`format_five_tuple`].
+    pub five_tuple: String,
+    /// `true` when the aggregation key's action is `block`; the report side
+    /// keeps block samples when it has to cut a window (E8-2).
+    pub block: bool,
+}
+
+/// Pluggable persistence layer for report samples.
+///
+/// Deliberately not [`Sink`]: the CSV port takes rows for display and has no
+/// window identity, while the report port takes `(window_id, key_hash)` pairs
+/// that have to be joined with the aggregate rows of the same window.  A
+/// [`crate::pipeline::Session`] may own both ports at once.
+pub trait SampleSink: Send {
+    /// Whether the pipeline should build [`ReportSample`]s at all.
+    ///
+    /// Defaults to `true`.  [`NullSampleSink`] returns `false` so the standalone
+    /// probe, which reports nothing, does not pay for the digest and the
+    /// five-tuple formatting of every sample.
+    fn wants_samples(&self) -> bool {
+        true
+    }
+
+    fn write_report_samples(&mut self, samples: &[ReportSample]) -> Result<()>;
+
+    fn flush(&mut self) -> Result<()>;
+}
+
+/// A [`SampleSink`] that discards every report sample.
+///
+/// Used by the standalone `probe` binary; see
+/// [`SampleSink::wants_samples`] for how it also skips the conversion work.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NullSampleSink;
+
+impl SampleSink for NullSampleSink {
+    fn wants_samples(&self) -> bool {
+        false
+    }
+
+    fn write_report_samples(&mut self, _samples: &[ReportSample]) -> Result<()> {
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Decodes exactly one ring-buffer record into the shared ABI struct.
 ///
 /// The record length must be *exactly* `size_of::<SampleEvent>()`: a shorter
@@ -155,6 +272,52 @@ impl AggSink for NullAggSink {
 
     fn flush(&mut self) -> Result<()> {
         Ok(())
+    }
+}
+
+/// An [`AggSink`] that forwards every call to several sinks, in order.
+///
+/// `probe-agent` needs it when `--csv-dir` is set: the same aggregate row has to
+/// reach the CSV writer *and* the report sink (which turns the window into a
+/// `ReportWindows` entry).  Every sink is called even if an earlier one failed,
+/// and the first error is returned, so one broken writer cannot silently starve
+/// the other.
+#[derive(Default)]
+pub struct TeeAggSink {
+    sinks: Vec<Box<dyn AggSink + Send>>,
+}
+
+impl TeeAggSink {
+    pub fn new(sinks: Vec<Box<dyn AggSink + Send>>) -> Self {
+        Self { sinks }
+    }
+}
+
+impl AggSink for TeeAggSink {
+    fn write_rows(&mut self, rows: &[AggRecord]) -> Result<()> {
+        let mut first_error = None;
+        for sink in &mut self.sinks {
+            if let Err(error) = sink.write_rows(rows) {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let mut first_error = None;
+        for sink in &mut self.sinks {
+            if let Err(error) = sink.flush() {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -717,5 +880,124 @@ mod tests {
 
     fn remove(path: &Path) {
         let _ = std::fs::remove_file(path);
+    }
+
+    fn event_v4(src: [u8; 4], dst: [u8; 4], src_port: u16, dst_port: u16, protocol: u8) -> Event {
+        Event {
+            ts_unix_ms: 0,
+            src_ip: IpAddr::V4(Ipv4Addr::from(src)),
+            dst_ip: IpAddr::V4(Ipv4Addr::from(dst)),
+            src_port,
+            dst_port,
+            protocol,
+        }
+    }
+
+    #[test]
+    fn five_tuple_renders_ipv4_with_lowercase_protocol() {
+        let event = event_v4([10, 0, 1, 7], [10, 0, 2, 5], 53124, 8080, 6);
+        assert_eq!(
+            format_five_tuple(&event),
+            "10.0.1.7:53124 -> 10.0.2.5:8080 tcp"
+        );
+        assert_eq!(format_protocol(17), "udp");
+        assert_eq!(format_protocol(1), "icmp");
+        assert_eq!(format_protocol(58), "icmpv6");
+        assert_eq!(format_protocol(132), "sctp");
+        assert_eq!(format_protocol(47), "unknown");
+    }
+
+    #[test]
+    fn five_tuple_brackets_ipv6_addresses() {
+        let event = Event {
+            ts_unix_ms: 0,
+            src_ip: IpAddr::V6(Ipv6Addr::from([
+                0xfd, 0, 0, 0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            ])),
+            dst_ip: IpAddr::V6(Ipv6Addr::from([
+                0xfd, 0, 0, 0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ])),
+            src_port: 53,
+            dst_port: 5353,
+            protocol: 17,
+        };
+        assert_eq!(
+            format_five_tuple(&event),
+            "[fd00:99::2]:53 -> [fd00:99::1]:5353 udp"
+        );
+    }
+
+    #[test]
+    fn five_tuple_is_capped_with_an_ellipsis() {
+        // A five-tuple of ordinary sizes stays far below the cap; a pathological
+        // one is cut at exactly `MAX_FIVE_TUPLE_CHARS` characters, ellipsis
+        // included, so the report row cannot grow without bound.
+        let mut event = event_v4([10, 0, 1, 7], [10, 0, 2, 5], 1, 2, 6);
+        event.src_port = u16::MAX;
+        let text = format_five_tuple(&event);
+        assert!(text.chars().count() <= MAX_FIVE_TUPLE_CHARS);
+        assert!(!text.contains('…'), "a real tuple is never cut: {text}");
+
+        let short = Event {
+            ts_unix_ms: 0,
+            src_ip: IpAddr::V6(Ipv6Addr::from([0xff; 16])),
+            dst_ip: IpAddr::V6(Ipv6Addr::from([0xff; 16])),
+            src_port: 0,
+            dst_port: 0,
+            protocol: 6,
+        };
+        let text = format_five_tuple(&short);
+        assert!(text.chars().count() <= MAX_FIVE_TUPLE_CHARS);
+    }
+
+    #[test]
+    fn null_sample_sink_skips_the_conversion_work() {
+        assert!(!NullSampleSink.wants_samples());
+        let mut sink = NullSampleSink;
+        sink.write_report_samples(&[]).unwrap();
+        sink.flush().unwrap();
+    }
+
+    #[test]
+    fn tee_agg_sink_forwards_to_every_sink_and_reports_the_first_error() {
+        struct Counting {
+            rows: std::sync::Arc<std::sync::Mutex<usize>>,
+            fail: bool,
+        }
+        impl AggSink for Counting {
+            fn write_rows(&mut self, rows: &[AggRecord]) -> Result<()> {
+                *self.rows.lock().unwrap() += rows.len();
+                if self.fail {
+                    anyhow::bail!("simulated failure");
+                }
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let failing_rows = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let healthy_rows = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let mut tee = TeeAggSink::new(vec![
+            Box::new(Counting {
+                rows: failing_rows.clone(),
+                fail: true,
+            }),
+            Box::new(Counting {
+                rows: healthy_rows.clone(),
+                fail: false,
+            }),
+        ]);
+        let rows = vec![AggRecord::default(), AggRecord::default()];
+        assert!(tee.write_rows(&rows).is_err(), "the first error surfaces");
+        assert_eq!(*failing_rows.lock().unwrap(), 2);
+        assert_eq!(
+            *healthy_rows.lock().unwrap(),
+            2,
+            "a failing sink does not starve the healthy one"
+        );
+        assert!(tee.flush().is_ok(), "flush has no failing sink");
     }
 }

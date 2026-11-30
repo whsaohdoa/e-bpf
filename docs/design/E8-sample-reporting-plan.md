@@ -1,0 +1,298 @@
+# E8 样本上报（ReportSink 填 WindowReport.samples）实现方案
+
+- 状态：v0.3（2026-12-01 从外层 `.tmp/` 移入 `docs/design/`；E8-1 已完成并提交 `e92c4c1`；待拍板项见 §10）
+- 依据：`docs/backlog.md:27`、`docs/Train0-Plan-6x1.md:236-250`、`docs/Control-Agent-API-v1.md` §2.5/§2.6/§2.7/§5.5、`docs/adr/0005-report-tables-and-key-hash.md`、`agent/proto/control.proto:237-294`
+- 代码基线（已核对）：`agent/src/report.rs`、`agent/src/agent_loop.rs`、`agent/src/bin/probe-agent.rs`、`probe/src/{sink,pipeline,aggregate,driver}.rs`、`control-center/app/src/main/java/dev/train0/cc/control/...`
+
+## 0. 结论摘要
+
+1. **样本来源**：不做额外抽样。沿用已冻结口径 `Train0-Plan-6x1.md:241`「每 key 每窗口最多 1 条完整五元组样本」，由现有 `SampleDedup` 保证；每窗口硬上限取 ADR-0005 的 1000 条（`adr/0005:9`），超限按优先级截断并置 `truncated=true`。
+2. **通道**：在 probe crate 增加第三个 sink 端口 `SampleSink`（不复用 CSV 的 `Sink`），在 `pipeline.rs` 把样本与聚合在**同一窗口关闭点**送出，`ReportSink` 落盘后由 agent 的上报循环经 `ReportWindows` 发送。proto 不改。
+3. **本地缓冲从「内存 VecDeque」改为「有界磁盘 spool」**（`ReportQueue` 目前是 `Arc<Mutex<VecDeque>>`，`report.rs:120-126`，进程重启即丢）。没有磁盘缓冲就无法给出「无控制面」和「磁盘满」两个场景的可执行语义。
+4. **游标语义保持控制面权威**（`API:557-561`）：只有 `ReportWindowsResponse.last_window_id` 推进删除位点；`GetCursor` 用于启动/重连对账；rejected 窗口逐窗删除，不阻塞后续窗口。
+5. **两个必须回答的异常**：
+   - **无控制面 / 明确拒绝**：数据面继续 pump，窗口持续 spool；上报按契约 1/2/4s→30s 退避单飞重试；认证类/格式类失败不无限重试，分别「停机保留 spool」与「隔离到 deadletter 并继续」。
+   - **磁盘满且最旧记录未上报**：**永不删除最旧未上报聚合**。先丢样本（新窗口优先、pass 优先），仍不够则把**新窗口降级为「缺口墓碑」**（空 `WindowReport` + `truncated=true`，几十字节）；恢复后按序补发，控制面能区分「没流量」与「agent 丢数据」。见 §6.3。
+
+## 1. 范围
+
+**做**
+
+- `WindowReport.samples` 非空，字段满足契约：`key_hash` 32B（Q5，agent 侧算，`API:932`）、`five_tuple`（仅展示）、`ts_offset_ns` 相对窗口起点（`proto:272-279`）。
+- 样本选取/截断策略、`truncated` 语义（backlog 要求先定，`backlog:27`）。
+- 有界本地 spool + 离线/磁盘满/重启恢复。
+- 上报错误分类与游标对账、监控计数。
+- Rust 单测（L0）、agent 集成测试（mock）、control-center 样本落库测试、E10 验收脚本补充。
+
+**不做（明确排除）**
+
+- proto/表结构变更（`report_sample` 表已在 `changelog.sql:158-165`）。
+- 控制面查询 API/页面（S2-6/S2-7）。
+- `report_sample` 的保留/清理任务（必要但独立，见 §10 D7）。
+- 采样率、动态采样、样本回放。
+- `report` 行的更正路径（服务端是 `on conflict do nothing`，`ReportRepository.java:88-100`）。
+- CSV 7 列格式变更。
+
+## 2. 现状与差距
+
+| 环节 | 现状（证据） | 差距 |
+|---|---|---|
+| 样本出口 | `pipeline.rs:414-439` 只把 `SampleEvent` 转成 CSV `Event`（丢 `window_id`/`AggKey`）；`ReportSink` 只实现 `AggSink` | 需要样本专用端口，携带 `window_id` + `key_hash` + `ts_offset_ns` + `five_tuple` |
+| 窗口组装 | `report.rs:72-110` 组 window 时 `samples: Vec::new()`（:104）、`truncated: false`（:103） | 合并样本、实现截断 |
+| 写顺序 | `pipeline.rs:234-240` 先写聚合后写样本；`flush_pending` 同样是先 agg 后 sample（:280-290） | 必须先样本后聚合，`ReportSink` 才能在窗关闭时一次持久化「聚合+样本」 |
+| 缓冲 | `ReportQueue` 内存 `VecDeque` 无上限（`report.rs:120-126`），`>> 4MiB` 的单窗口直接整窗丢弃（`report.rs:187-195`） | 改磁盘有界 spool；单窗超限改截断 |
+| 上报循环 | `agent_loop.rs:739-740` 在 `main_loop` 内 `send_batch().await`，重试期间不 pump（离线时 ringbuf 溢出） | 上报与数据面解耦（独立 task 或 select） |
+| 游标 | 内存 `last_window_id`，`GetCursor` 初始化（`agent_loop.rs:441-457`、:864） | 加 spool 删除、rejected 逐窗处理、对账 |
+| 关闭 | `final_report` 在 `attached.shutdown()` 之前（`probe-agent.rs:329-362`），之后 `flush_pending` 写出的窗口永远不会发 | 调整顺序：先 `flush_pending`，再 final report |
+| 控制面 | 已接收 samples 并入库（`AgentControlService.java:291-313`、`ReportRepository.java:102-112`） | 无字段校验/保留策略；`truncated` 存库但无语义校验 |
+| 验收 | `ReportIdempotencyTest.java:60-84` 只断言 1 条 sample | 需补 samples 断言与重放 |
+
+## 3. 设计决策（建议冻结）
+
+| ID | 决策 | 建议值/行为 | 理由 |
+|---|---|---|---|
+| D1 | 样本选取 | 不做概率抽样；每 `(window_id, AggKey)` 1 条，保留窗口内首包；窗口上限 `MAX_SAMPLES_PER_WINDOW=1000`（ADR-0005:9）；超出按「block 优先、再按 key_hash 升序」截断 | 与已冻结计划一致；确定性便于测试与复算 |
+| D2 | 截断 | 单窗口线上字节预算 `MAX_WINDOW_WIRE_BYTES=3.5 MiB`（4 MiB 上限留余量）；窗口内先保聚合再配样本；任何行被略去 → `WindowReport.truncated=true`；聚合被略去的 key 其样本一并丢弃，保证 key 不自相矛盾 | `truncated` 已定义为「为塞进批上限截断」（`proto:252-253`），需在契约里写明「聚合或样本任一被略去」 |
+| D3 | `sample_dropped` / `degraded` | **`sample_dropped` = 该 key 的样本缺失（任何原因：ringbuf 满、userspace 丢、spool 淘汰、批截断）**；`degraded` 只表示分类降级，不用于样本丢失 | 计划 `Train0:243` 让背压丢 pass 样本置 `degraded`，与 `proto:268-269` 和 kernel `AggValue` 语义冲突；统一到 `sample_dropped` 更可解释 |
+| D4 | spool | 磁盘、有界、每窗口两文件（`.agg` 元数据+聚合，`.smp` 样本）；`.smp` 可单独淘汰（O(1) unlink）；提交点 = `.agg` 的 tmp+rename+目录 fsync | 磁盘满时样本淘汰不能重写整个窗口；崩溃安全 |
+| D5 | 溢出策略 | 默认「保护最旧未上报」：满时**新窗口降级为墓碑**，绝不删最旧聚合；可选 `--spool-overflow=drop-oldest` 显式选择牺牲旧数据 | 删头会让游标跳变且服务端 `window_too_old` 使旧数据永不可补；删尾只丢最新，保留连续可补发前缀 |
+| D6 | 游标 | 控制面权威；启动/重连先 `GetCursor`；响应 `last_window_id` 推进删除；`rejected_windows` 逐窗删除并记缺口；`accepted+duplicates+rejected != n` 记告警但不越权删除 | `API:547,561`、`ReportRepository.java:114-141` |
+| D7 | 上报与数据面解耦 | 独立 `Reporter` task（own client handle + spool handle），主循环继续 heartbeat/config/pump；或 `main_loop` 内 select 发送 future 与 pump 定时器 | 现有 `send_batch().await` 离线重试时阻塞 pump（30s 退避一次） |
+| D8 | `INTERNAL` 可重试性 | 视为可重试（1/2/4/8…30s，上限 N 次后继续 spool），并提议契约 §12 增补 `INTERNAL` 或服务端返回 `x-retry-after-ms` | 服务端 DB 故障映射 `INTERNAL/server.error`（`AgentErrorHandler.java:29-53`）；按现契约直接 deadletter 会把 DB 重启变成数据丢失 |
+| D9 | boot epoch | **必须在 E8 决策**：见 §6.4-2。推荐 E8 内实现 `window_id = boot_epoch*2^24 + mono_window`（epoch 持久化于 spool 目录，单调递增），否则宿主重启后窗口号回零，`window_too_old` 会让该次开机几乎全部被拒 | 契约自己写明「留到 E8 与控制面表结构一起改」（`API:549-555`） |
+
+## 4. 文件级改动
+
+### 4.1 probe crate（数据面）
+
+| 文件 | 改动 |
+|---|---|
+| `probe/src/sink.rs` | 新增 `pub struct ReportSample { window_id: u64, key_hash: [u8;32], ts_offset_ns: u64, five_tuple: String, block: bool }`；新增 `pub trait SampleSink { fn write_report_samples(&mut self, samples: &[ReportSample]) -> Result<()>; }`；新增 `format_protocol(u8)->&'static str` 与 `format_five_tuple(&Event)->String`（IPv4 `a.b.c.d:p`，IPv6 `[..]:p`，`->` 连接，协议小写，长度上限 128，超长截断加 `…`） |
+| `probe/src/pipeline.rs` | `Session::new` 增加 `Option<Box<dyn SampleSink + Send>>`；`write_samples` 在 `Event::from_abi` 后计算 `AggKey::from_sample(raw, config)`（`:404` 同源）与 `key_hash`、`ts_offset_ns = raw.ts_ns - window_start_ns(raw.window_id, config.window_ns)`（`aggregate.rs:347-349`），喂给 `SampleSink`；**把 `write_samples` 调到 `write_aggs` 之前**（`:234-240`、`:280-290`） |
+| `probe/src/driver.rs` | `Probe::attach` 增加 sample sink 参数并透传 `Session`（`:129-169`）；`probe/src/bin/probe.rs` 与 `tests` 传 `None` |
+| `probe/src/aggregate.rs` | 不改语义；`SampleDedup::take_closed/take_all`（`:291-317`）保留，`ReportSample` 由 `raw.window_id` 恢复窗口号 |
+
+说明：样本通道不复用 `Sink`，避免 CSV 与上报互相绑定；`--csv-dir` 与上报可同时启用（两个端口各自收数据）。
+
+### 4.2 agent crate（控制面客户端）
+
+| 文件 | 改动 |
+|---|---|
+| `agent/src/report.rs` | `ReportSink`：持有 `Arc<Mutex<SampleStash>>`（窗口→样本，仅存活到同窗口聚合到达）；`impl SampleSink`（handle 版）把样本放进 stash；`impl AggSink::write_rows` 组装 window 时从 stash 取样本、套用 D1/D2 的选取与截断、置 `truncated`/`sample_dropped`，把窗口写入 spool；删除 `pop_batch` 的「整窗丢弃」逻辑（`:187-195`），改为截断；`flush()` 落 spool 的 fsync |
+| `agent/src/spool.rs`（新） | `Spool`：窗口文件布局、原子写、目录 fsync、配额、样本淘汰、墓碑、启动扫描/恢复、`delete_through(cursor)`、`oldest_batch(MAX_WINDOWS, MAX_BYTES)`、`stats()`；`MemorySpool` 供单测/无盘模式 |
+| `agent/src/agent_loop.rs` | 新增 `Reporter`（或改造 `main_loop`）：从 spool 取批 → 发送 → 按响应删除/清 rejected → 错误分类与退避；`send_batch` 的账户核对（`:845-856`）保留；去掉 `send_batch().await` 对 pump 的阻塞（`:739-740`）；`GetCursor` 后 `spool.drop_through`；关闭顺序改为 flush→final report→spool 保留 |
+| `agent/src/client/*` | `ReportWindows` 错误分类器：`Retryable` / `BatchTooLarge` / `Malformed` / `AuthFatal` / `Internal` / `Unknown`；保留 `x-retry-after-ms`（`tonic.rs`/`backoff.rs` 现成） |
+| `agent/src/bin/probe-agent.rs` | `build_sinks`（`:375-404`）改为「始终构造 ReportSink + SampleSink；`--csv-dir` 只是额外 CSV sink」；新参数见 §4.4；`state-dir` 默认 `/var/lib/probe-agent`（`:104-110`）下建 `spool/` |
+| `agent/src/clock.rs` | 不改；窗口对齐仍用 monotonic（`window_id`） |
+
+### 4.3 control-center（最小改动，E8 验收需要）
+
+- `ReportRepository.java`/`changelog.sql`：给 `report_sample.key_hash` 补 `CHECK (octet_length=32)`（与 `report` 一致，`changelog.sql:143-157`），`five_tuple` 长度上限由 agent 保证；新增/补充样本行为测试。
+- 新增 `ReportSamplesTest`：samples 随窗口入库；重放不新增行；`truncated`/`sample_dropped` 回读；空窗口（墓碑）写 `report_window` 且 `row_count=0`（`ReportCursorTest.java:83-97` 已覆盖空窗游标）。
+- `report_sample` 保留策略：独立任务（§10 D7）。
+- 契约文档补 `truncated`/`sample_dropped` 语义（`API` §5.5、`proto` 注释）。
+
+### 4.4 新参数（默认值可按部署调）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--report-samples=on\|off` | on | off = 退化为只报聚合（现行为） |
+| `--spool-dir` | `<state-dir>/spool` | 磁盘 spool |
+| `--spool-max-bytes` | 256 MiB | 窗口文件总配额 |
+| `--spool-max-windows` | 8640（24h@10s） | 窗口数上限；同时受字节配额约束 |
+| `--spool-reserve-bytes` | 64 MiB | 卷剩余空间低于此值进入压力模式；含墓碑预留（~0.4 MiB/24h） |
+| `--spool-overflow=drop-newest\|drop-oldest` | drop-newest | 见 D5 |
+| `--max-samples-per-window` | 1000 | D1 |
+| `--report-max-window-bytes` | 3_500_000 | D2 |
+
+## 5. 数据流与状态机
+
+```
+eBPF ringbuf ──> pipeline::ingest(去重/首包)
+                     │ window 关闭 (report_closed)
+                     ├─> write_samples ──> SampleSink ──> ReportSink(sample stash)
+                     └─> write_aggs    ──> ReportSink(AggSink) ──> 合并+截断 ──> spool
+                                                                  │
+                            Reporter task: oldest_batch ──> ReportWindows ──> resp
+                                                                  │
+                                     last_window_id ──> spool.delete_through ──> 空间释放
+```
+
+| 状态 | 进入条件 | 行为 | 退出 |
+|---|---|---|---|
+| `Live` | 正常发送 | 每窗落盘后立即上报；成功即删 | 发送连续失败 → `Offline` |
+| `Offline` | `UNAVAILABLE`/`DEADLINE_EXCEEDED` 等 | 退避 1/2/4s…30s 单飞重试；数据面不停；spool 增长 | 成功 → `Recovering`；认证类 → `Halted` |
+| `Pressure` | `statvfs` 剩余 < reserve | 先淘汰样本（新→旧、pass→block），窗口照常落盘 | 空间恢复 → `Live` |
+| `Full` | 聚合也写不下 | 新窗口写墓碑（`truncated=true`，无行）；不删最旧；上报恢复即退出 | ack 删除后空间释放 → `Recovering` |
+| `Recovering` | 从 Offline/Full 恢复 | 按窗口序补发；每成功一批删一批 | backlog 清空 → `Live` |
+| `Halted` | 认证/吊销/身份不符 | 停止上报，保留 spool，数据面照常，非 0 退出（契约 §5.3） | 需人工/重启 |
+
+## 6. 异常行为（核心）
+
+### 6.1 异常一：没有网络可达的控制面
+
+**触发**：TCP/TLS 连接失败、`UNAVAILABLE`、`DEADLINE_EXCEEDED`（netpol、控制面 Pod 未起、DNS）。
+
+**行为**
+
+1. 数据面不受影响：`pump()` 继续按 200ms 节奏 drain ringbuf；窗口照常关闭、样本照常去重、`ReportSink` 照常落盘。上报在独立 task，不占用 pump。
+2. 上报单飞 + 契约退避（`API:103`：1/2/4s，上限 30s，无最大次数）；`x-retry-after-ms` 取 max。**不 panic、不退出、不丢 spool**。
+3. 游标不前进（本来也没有 ack）；spool 成为唯一进度来源。`pending_reports`（`proto:129-134`）由 spool 窗口数填充。
+4. **容量**：默认 8640 窗/256 MiB；按「每窗 1k key + 1k sample ≈ 150 KB」估算，字节配额约约束到 ~1700 窗（≈4.7h@10s），窗口配额 24h。哪个先到用哪个。
+5. 恢复：`GetCursor` 对账（服务端可能已有一部分，重复是安全的）→ `drop_through(cursor)` → 旧→新按 1000 窗/4 MiB 合批补发。24h backlog ≈ 9 个满批，即使每批 10s deadline 也在分钟级追平。
+6. 无数据丢失（在配额内）；超出配额的窗口按 §6.3 降级为墓碑，**可显式看到缺口**。
+
+**不重试/不同路径的失败**
+
+- `UNAUTHENTICATED`/`PERMISSION_DENIED`/`FAILED_PRECONDITION(agent.revoked)`：不停机重试（避免日志风暴与无效连接），进入 `Halted`：保留 spool、数据面继续、非 0 退出（`API:516`）。证书轮换需重启。
+- `INTERNAL/server.error`：按 D8 有限重试（上限后继续 spool），不丢数据、不 deadletter。
+- 连接成功但协议错（`UNIMPLEMENTED` for ReportWindows）：视为版本不匹配，`Halted` + CRIT 日志。
+
+**观测**：`report_retries_total{class}`、`spool_windows`、`spool_bytes`、`oldest_window_id`、`last_ack_window_id`；日志限速（每状态变化 1 条 + 每 60s 1 条汇总）。
+
+### 6.2 异常一附：控制面明确拒绝
+
+| 控制面响应 | 分类 | agent 行为 | 数据影响 |
+|---|---|---|---|
+| `RESOURCE_EXHAUSTED` + `report.batch_too_large`（>1000 窗/4 MiB，`AgentControlService.java:223-227`） | 拆批重试 | 对半拆批（先按窗口数，再按字节）；尊重 retry-after | 无（正常防呆，不应发生） |
+| `RESOURCE_EXHAUSTED` + `request.too_large`（codec 4 MiB） | 拆批重试 | 同上；并检查单窗是否超 D2 预算 | 无 |
+| `INVALID_ARGUMENT` + `report.malformed`（窗口不严格递增/`window_id=0`/`window_ms=0`，`AgentControlService.java:279-289`） | 不可重试 | 整批送 `deadletter/`（有界，默认 32 MiB），继续下一批；CRIT + 计数器；不阻塞后续窗口 | 该批窗口数据丢失（本地保留可人工捞） |
+| `rejected_windows[] = report.window_too_old`（`window_id+1000<cursor`，`ReportRepository.java:73-76`） | 逐窗跳过 | 只删这些窗口，游标照 `last_window_id` 前进，记 `gap_windows_total` | 该窗口永久缺失（记日志/计数） |
+| `FAILED_PRECONDITION(agent.revoked)` / `PERMISSION_DENIED(agent.identity_mismatch)` | 致命 | `Halted`：停止上报、保留 spool、非 0 退出 | 不丢，待人工 |
+| `UNAUTHENTICATED`（证书过期/缺失） | 致命（需重启） | 同上 | 不丢 |
+| `DEADLINE_EXCEEDED` | 可重试 | 退避重试；服务端可能已提交 → 重放是 duplicates | 无 |
+| `INTERNAL/server.error` | 有限可重试（D8） | 见 §6.1 | 无 |
+| 任一响应但 `accepted+duplicates+rejected != 提交窗口数` | 协议异常 | WARN + `response_mismatch_total`；只按 `last_window_id` 删除；剩余下一轮重发（幂等） | 无 |
+| per-window 未知 `error_code` | 未知 | 不删、不无限重试：最多重试 3 次后 `deadletter/` | 该窗口丢失 |
+
+### 6.3 异常二：本地空间不足，且保有的最旧记录尚未上报
+
+这是必须钉死语义的场景。**不变量**：
+
+- **I1**：`window_id <= 已 ack 游标` 的文件可以删；**大于游标的聚合文件永不因空间不足被删除**。
+- **I2**：样本是可丢的辅助数据；聚合/窗口元数据是主数据。
+- **I3**：每一次丢失必须有计数；窗口级丢行必须可被控制面看见（`truncated=true` 墓碑）。
+- **I4**：顺序不变：spool 永远按 `window_id` 升序发送；绝不跳发新窗口（跳发会导致服务端游标前跳，旧窗口 `window_too_old` 永不可补）。
+
+**分级处理（窗口关闭时按顺序尝试）**
+
+```
+admit(window):
+  1. 若 free < reserve 或超配额：
+       evict_samples(newest → oldest, pass → block)   # 只 unlink .smp，O(1)
+       若仍不够 → 2
+  2. 写 .smp 失败/超样本配额：
+       丢本窗样本（先 pass 后 block），在 .agg 中逐 key 置 sample_dropped=1；重试
+  3. 写 .agg 失败（ENOSPC 或超配额）：
+       改写「墓碑」：WindowReport{window_id, window_ms, complete, truncated=true,
+                                  aggregates:[], samples:[]}
+       # 几十字节，从 tombstone 预留区支出
+  4. 连墓碑都写不下（极端）：
+       整窗丢弃 + spool_dropped_unrecorded_total++ + CRIT；控制面将看到 window_id 跳号
+```
+
+**关键行为说明**
+
+1. **最旧未上报的聚合记录保留**：它的 `.agg` 已经落盘，读/发送都不需要额外空间；控制面恢复后按序补发。磁盘再满也不会动它。
+2. **新数据让路**：新窗口要么只保留聚合（丢样本），要么变成墓碑（丢聚合、保留窗口号与 `truncated` 标记），要么在最极端时整窗丢弃并计数。**不会**因为「要写新窗口」去删旧窗口——那会造成无法恢复的头部空洞。
+3. **样本淘汰顺序：新→旧、pass→block**。理由：发送顺序是旧→新，旧窗口的样本最可能在本轮补发中真正抵达控制面；先淘汰新窗口的 pass 样本，最大化「实际送达」的证据量。被淘汰窗口的聚合行在发送时置 `sample_dropped=true`（D3）。
+4. **恢复**：上报成功 → `last_window_id` 前进 → 删除 ≤ 游标的窗口文件（含墓碑）→ 空间释放 → 退出 `Full`，下个窗口按正常路径落盘；墓碑补发让控制面看到缺口，而不是静默缺窗。
+5. **可区分性**：控制面侧 `report_window.truncated=true ∧ row_count=0` = agent 明确告知「此窗口数据被丢」；`row_count=0 ∧ truncated=false` = 真没流量（ADR-0005:25-27 的意图）。
+6. **ENOSPC 的竞态**：预检查（`statvfs`）之后仍可能 ENOSPC（其他进程/日志写入）。写文件用 `tmp + write_all + fsync + rename + fsync(dir)`，任何一步 ENOSPC → 清理 tmp、按上面分级降级、**不删旧文件**；退避 1s 再接受下一个窗口，避免打满日志/syscall。
+7. **CSV 同时失败**：CSV sink 包成 best-effort（错误计数 + WARN，不上抛），否则可选 CSV 的磁盘失败会连带杀死上报管线。
+8. **只读/不可写 spool 目录**：启动时写探测文件失败 → 明确报错退出（默认），或显式 `--spool=memory` 走有界内存队列（声明为易失）。
+
+### 6.4 其他常见异常（假想）
+
+| # | 异常 | 行为 | 数据影响 / 恢复 |
+|---|---|---|---|
+| 1 | **进程被 kill -9 / 崩溃** | 已 rename+fsync 的窗口保留；未提交窗口丢失；启动扫描清 tmp/孤儿 `.smp`，按 boot 检查后补发 | 最多丢当前窗口；重发是 duplicates，安全 |
+| 2 | **宿主重启，`window_id` 回零** | 这是已知高危：新窗口号远小于服务端游标 → `window_too_old` 全拒。**必须 D9 决策**：实现 boot epoch；或临时策略「boot_id 不一致 → 旧 spool 隔离到 `quarantine/` 不发送」，并记录该次开机的上报不可用（blocker：不修则 E10 重启后静默失效） | 隔离 = 上一开机的 spool 丢失（可人工捞）；修 boot epoch = 无丢失 |
+| 3 | **证书过期/被吊销/CN 不符** | `Halted`：停止上报、保留 spool、非 0 退出；数据面继续 | 恢复需换证书重启；spool 在 |
+| 4 | **控制面 DB 故障（INTERNAL）** | 有限重试（D8），不丢 | DB 恢复后补发 |
+| 5 | **响应丢失但服务端已提交**（超时/断连） | 重发 → duplicates；游标从响应/GetCursor 拿 | 无 |
+| 6 | **GetCursor 远大于本地最小窗口**（machine_id 复用、状态丢失、D6） | `spool.drop_through(cursor)`；对 `< cursor-1000` 的直接删并记缺口 | 旧窗口丢失（本来也送不进去） |
+| 7 | **GetCursor 偏小**（DB 回滚/恢复） | 正常补发；控制面按 upsert 幂等处理 | 无 |
+| 8 | **单窗口 > 4 MiB** | 按 D2 截断（保聚合优先、样本从 1000 上限往下减），`truncated=true`；绝不整窗丢弃 | 窗口内部分行丢失但可见 |
+| 9 | **窗口内样本与聚合不一致** | 样本 key 不在本窗聚合集合 → 丢样本；聚合缺样本 → `sample_dropped` | 无脏数据 |
+| 10 | **配置在窗口中途变更（window_ms 变化）** | 旧窗口先 `flush_pending` 再 `set_config`（现有约束，`pipeline.rs:256-265`）；spool 内窗口自带 `window_ms`；顺带修复 `ReportSink.window_ns` 不随配置更新的现存缺陷 | 边界窗口可能 `complete=false`，数据不重开 |
+| 11 | **离线期间 ringbuf 溢出** | pump 不阻塞后由内核置 `sample_dropped=1`；聚合 count 不受影响 | 样本少、聚合全 |
+| 12 | **样本风暴（每窗 >1000 key）** | 按 D1 截断（block 优先 + key_hash 升序），`truncated=true` | 样本有损、聚合完整 |
+| 13 | **同一 machine_id 双实例（D6）** | Register 冲突/`agent.identity_mismatch`；要求显式 `PROBE_AGENT_MACHINE_ID`；拒绝双实例同时 replay spool | 避免两台机互相覆盖游标 |
+| 14 | **spool 文件损坏（位翻转/半写）** | 启动时逐文件 decode 校验；坏文件移入 `deadletter/`（有界，超限删最旧 deadletter）；记缺口 | 该窗口丢失，其余不受阻 |
+| 15 | **优雅关闭（SIGTERM）** | 5s 预算：`flush_pending()`（现顺序有 bug，见 §2）→ 一次 `complete=false` 的最终上报（2s deadline，不重试）→ 退出；未发完的留在 spool | 下次启动补发 |
+| 16 | **客户端时钟跳变/NTP** | 窗口对齐用 mono，不受影响；`window_start` 仅展示可能偏；`server_time` 只做日志 | 无 |
+| 17 | **控制面 4 MiB 收包上限余量** | 单窗 3.5 MiB + 批 4 MiB 双约束；发送前用 `encoded_len` 再核 | 无 |
+| 18 | **deadletter/ 撑满磁盘** | deadletter 独立小配额（32 MiB），超限删最旧；不影响主 spool | 仅影响人工排查 |
+| 19 | **spool 目录被运维清空/换盘** | 启动扫描为空 → 视为无 backlog；GetCursor 对账；记录 WARN | 旧数据丢失（人为） |
+| 20 | **上报 task 崩溃** | `Reporter` 内部 panic 边界：error 返回主循环，重启 task 不退出进程；spool 是真相来源 | 无 |
+
+## 7. 容量与性能
+
+- 单窗口最坏：1000 聚合（~55 B/条）+ 1000 样本（~100 B/条）+ 头 ≈ 160 KB；D2 上限 3.5 MiB 只在极端 key 爆炸时生效。
+- 落盘：每 10s 一次 `.smp`+`.agg` fsync（毫秒级），在 pump（200ms 周期）内可接受；若实测影响 draining，改为「内存交接 + 独立 writer thread」（预留演进点）。
+- 服务端存储：8.64M 样本/天/agent（1k key/window、10s 窗）≈ 1.3 GB/天 + 索引；**上线前必须有保留策略**（§10 D7），否则 E8 一开就是存储风险。
+- 恢复吞吐：1000 窗/批 → 24h backlog ≈ 9 批。
+
+## 8. 测试与验收
+
+**Rust L0（`cargo xtask test --layer l0`，`agent --lib`）**
+
+- `report.rs`：`write_rows` 合并样本后 `samples` 非空；`key_hash` 与 aggregate 一致；`ts_offset_ns` 落在 `[0, window_ns)`；每 key 1 条；超 1000 截断且 `truncated=true`、被丢样本的聚合 `sample_dropped=true`；单窗超字节预算不再整窗丢（替换 `report.rs:310` 用例）。
+- `spool.rs`（tempdir）：原子提交/启动扫描/`delete_through`；字节与窗口配额；样本淘汰顺序（新→旧、pass→block）；ENOSPC 注入（配额设为 0/极小）→ 墓碑；墓碑发送；损坏文件隔离；boot_id 不一致隔离；tmp 清理。
+- `probe` crate：`write_samples` 先于 `write_aggs`，`SampleSink` 收到正确 `(window_id,key_hash,ts_offset,five_tuple)`；CSV 行为不变。
+
+**agent 集成（mock，`cargo test -p agent --tests`）**
+
+- `happy.rs` 增加断言：`reports()[0].windows[*].samples` 非空且与 aggregates 的 key_hash 对上。
+- 新 `offline.rs`：mock 连续返回 `UNAVAILABLE` → 之后成功；断言退避次数、spool 不丢、恢复后顺序正确、duplicates 计数。
+- 新 `reject.rs`：`report.malformed` → deadletter 且下一窗口继续；`window_too_old` → 删该窗、游标前进；`batch_too_large` → 拆批成功。
+- 新 `disk_full.rs`：`--spool-max-bytes` 极小 → 旧窗保留、新窗墓碑、恢复后补发；断言 `report_window.truncated`。
+- 新 `restart.rs`：同一 spool 目录二次启动 → 先 `GetCursor`、再补发、不重复插入。
+
+**control-center**
+
+- `ReportSamplesTest`：samples 入库、重放幂等、`truncated`/`sample_dropped` 回读、空墓碑窗口游标前进。
+- 补 `key_hash` 32B CHECK 迁移测试。
+
+**E10（真机链路）**
+
+- `select count(*) from control.report_sample > 0`；`report_sample.key_hash/ts_offset_ns` 与 `report` 行对上；`report_window.truncated` 在注入丢样本场景为 true；`k3d-agent-check.sh` 加 samples 断言。
+
+**门禁**：`cargo xtask test --layer all`（aya-dev 容器）、agent 全部 tests、control-center `mvn test`（JDK21）。Rust 侧 `report.rs`/`spool.rs` 的 ENOSPC 用配额模拟，不依赖真磁盘满。
+
+## 9. 交付顺序（每步可独立回滚）
+
+| PR | 内容 | 主要文件 | 估时 |
+|---|---|---|---|
+| E8-1 | 样本端口 + `WindowReport.samples` + L0/agent 测试 | `sink.rs`、`pipeline.rs`、`driver.rs`、`report.rs`、`probe-agent.rs` | 2d |
+| E8-2 | 选取/截断/`truncated`/`sample_dropped`，替换整窗丢弃 | `report.rs`、`client/*`、契约注释 | 2d |
+| E8-3 | 磁盘 spool + 原子提交 + 配额 + 恢复 + 墓碑 + `Reporter` 解耦 | 新 `spool.rs`、`agent_loop.rs`、`probe-agent.rs` | 3d |
+| E8-4 | 错误分类矩阵、游标对账、关闭顺序、boot_id/D9 | `agent_loop.rs`、`client/*`、文档 | 2d |
+| E8-5 | 控制面样本测试 + CHECK 迁移 + E10 验收脚本 | `control-center/*`、`k3d-agent-check.sh` | 1d |
+| E8-6 | 文档收尾（契约 §5.5、计划 :243、backlog 证据） | `docs/*` | 0.5d |
+
+**进度**：E8-1 已完成（分支 `feat/e8-1-sample-reporting`，提交 `e92c4c1`；L0/L1/L2/agent 248 测试 + fmt + clippy 通过），E8-2…E8-6 未开始。
+
+## 10. 待拍板
+
+| ID | 问题 | 默认（不拍板按此执行） | 影响 |
+|---|---|---|---|
+| D1 | 每窗 1000 样本上限（ADR-0005:9 vs 「1 样本/key」） | 采用 1000 | 决定截断/容量 |
+| D2 | `truncated` 是否覆盖「聚合或样本任一被略去」 | 是，并更新契约 | 语义一致性 |
+| D3 | `sample_dropped` 是否覆盖 spool 淘汰/批截断 | 是（统一「样本缺失」） | 控制面可解释性 |
+| D4 | spool 溢出默认：保旧 vs 保新 | 保旧（新窗墓碑） | 数据保留语义 |
+| D5 | `INTERNAL` 是否可重试 | 是（有限次） | DB 故障时的数据丢失风险 |
+| D6 | E8 是否含 boot epoch | 建议含（D9），否则 E10 重启失效要写进已知限制 | 真机可用性 |
+| D7 | `report_sample` 保留/清理 | 独立任务：按天/大小删除，上线前完成 | 存储增长 1.3 GB/天/agent |
+| D8 | 生产是否默认开样本上报 | Train0 默认开；生产以 D7 完成 + 容量评估为门禁 | 风险可控 |
+| D9 | CSV 与上报同时开启的默认值 | `--csv-dir` 存在时两者都开 | 兼容旧用法 |
+
+## 11. 风险
+
+1. **boot epoch 不落地**：每次宿主重启后 agent 可能静默无法上报（`window_too_old`），E10 真机验收会暴露。必须 D6 决策。
+2. **服务端无样本保留策略**：E8 开启即放大存储，需与 D7 同时上线。
+3. **`truncated`/`sample_dropped` 语义变更**：需同步 `API` §5.5、`proto` 注释与 ADR，否则两侧对「坏数据」解释不一致。
+4. **盘写延迟进入数据面 pump**：若实测 ringbuf 溢出增多，按 §7 演进为独立 writer。
+5. **`report` 行无更正路径**：截断后无法补报（服务端 `do nothing`）；只能靠 `truncated` 标记与后续窗口。
+6. **D6 machine_id/双实例**：双实例会破坏游标语义，必须在 E8 接线前落实显式 machine id（`backlog:44` 建议时点）。
