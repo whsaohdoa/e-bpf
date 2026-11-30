@@ -6,7 +6,6 @@
 ## 1. 口径仲裁
 | 争议 | 冲突双方 | 裁决 |
 |---|---|---|
-| gRPC 服务端是否已实现 | `README.md:8,509`（原文）：七个方法都还没写 ↔ `control-center/README.md:126-131`：六个方法已实现，仅 Watch `UNIMPLEMENTED` | 以 `control-center/README.md` §6 为准；`probe/README.md` 与契约的过时表述已在本分支修正（见 `docs/README.md` §3） |
 | E6/E8 是否完成 | `probe/README.md:541-546`：E6 未实现、E8 两端各自实现 ↔ `control-center/README.md` §8：k3d 接线与验收脚本已落地 | E8 两半均已完成（Rust 侧 + k3d 接线，门禁见 `control-center/scripts/k3d-agent-check.sh`）；E6 未实现；以控制面 README 为准 |
 | 计划文档能否当进度看 | Train0 全文 0 个复选框；`TEST-PLAN.md:382-392` 进度是带日期的散段，§10 仅 1/6 勾选 | Train0 保持计划性质不改写；TEST-PLAN §10 只作 DoD；进度只看本文件 |
 
@@ -32,7 +31,7 @@
 - Docker 环境 CI：四镜像 build、k3d、smoke 仍只在本地（`control-center/README.md:154-156`）。
 
 ## 5. 下周（W3）候选
-- 首选三条：E10 特权 agent 容器、E6 规则匹配、6 个负向用例；完整 12 条见 `docs/backlog.md`——**未经 Planning 不承诺**。
+- 首选三条：E10 特权 agent 容器、E6 规则匹配、6 个负向用例；完整候选见 `docs/backlog.md` §2（已完成任务归档在 `docs/backlog-archive.md`）——**未经 Planning 不承诺**。
 
 ## 6. 最近门禁
 `ci.yml` / `control-center.yml` / `image.yml` 三个工作流；最近一次结论**未核实**（shell 不可用，需恢复后查 Actions 记录）。
