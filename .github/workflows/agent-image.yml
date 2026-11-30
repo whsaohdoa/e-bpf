@@ -1,0 +1,100 @@
+name: probe-agent 镜像
+
+# E10 agent image pipeline: builds probe/Dockerfile.agent. There are no registry
+# credentials in this repository, so both targets are built and smoke-tested but
+# nothing is pushed -- the k3d stack gets the image via `k3d image import`.
+#
+#   `--target check`  runs /usr/local/bin/probe-agent --version and
+#                     /usr/local/bin/xtask --help on RUNTIME_BASE, which is the
+#                     glibc-drift gate (same idea as image.yml's `probe --help`).
+#   `--target final`  is the image the Pod uses as probe-agent:dev.
+#
+# Deliberately separate from image.yml: image.yml only builds the `probe`
+# binary, and adding an agent crate there would change its runtime/layer
+# contract (design D5 / plan W2). Trigger paths are image.yml's set plus the
+# crates/inputs this image adds -- `agent/**` (the workspace member being
+# shipped), `testkit/**` (xtask links it) and this file. A `probe/**`,
+# `probe-common/**` or `probe-ebpf/**` change invalidates both images, which is
+# why they are repeated here.
+#
+# The build budget is the plan's 20 minutes (docs/design/
+# E10-implementation-plan.md §3.1). The two targets share the remote-less
+# builder layer cache, so the second build only repacks the runtime stage.
+#   gh workflow run agent-image.yml --ref main
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - Dockerfile.agent
+      - Dockerfile.ci
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain*
+      - .cargo/**
+      - probe/**
+      - probe-common/**
+      - probe-ebpf/**
+      - testkit/**
+      - xtask/**
+      - agent/**
+      - scripts/ci/**
+      - .github/workflows/agent-image.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-agent-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image-check:
+    name: agent 镜像 check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      # LLVM dev packages plus bpf-linker's build tree need more room than a
+      # stock runner leaves free; these preinstalled SDKs are not used here.
+      # Same step as image.yml.
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: 构建 check 目标
+        env:
+          # archive.ubuntu.com does not resolve on these runners, so the
+          # Dockerfile must be pointed at a reachable mirror. The bootstrap URL
+          # stays plain HTTP because the base image has no CA store yet; it is
+          # switched to HTTPS right after ca-certificates is installed.
+          UBUNTU_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/ubuntu
+          UBUNTU_BOOTSTRAP_MIRROR: http://mirrors.tuna.tsinghua.edu.cn/ubuntu
+        run: |
+          DOCKER_BUILDKIT=1 docker build --target check -f Dockerfile.agent \
+            --build-arg UBUNTU_BOOTSTRAP_MIRROR \
+            --build-arg UBUNTU_MIRROR \
+            -t probe-agent-check:ci .
+
+      - name: 构建 final 目标
+        env:
+          UBUNTU_MIRROR: https://mirrors.tuna.tsinghua.edu.cn/ubuntu
+          UBUNTU_BOOTSTRAP_MIRROR: http://mirrors.tuna.tsinghua.edu.cn/ubuntu
+        run: |
+          DOCKER_BUILDKIT=1 docker build --target final -f Dockerfile.agent \
+            --build-arg UBUNTU_BOOTSTRAP_MIRROR \
+            --build-arg UBUNTU_MIRROR \
+            -t probe-agent:dev .
+
+      # The Pod manifest's initContainer and the e10 traffic generator both need
+      # packages the runtime stage installs; assert them instead of trusting the
+      # build log.
+      - name: 冒烟运行期工具
+        run: |
+          docker run --rm --entrypoint /bin/sh probe-agent:dev -c \
+            'ip -V && openssl version && test -f /src/probe/tests/fixtures/frames/index.tsv'

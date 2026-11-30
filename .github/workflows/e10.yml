@@ -1,0 +1,177 @@
+name: e10
+
+# E10 的 CI 档位（设计 D5，决策记录见 docs/adr/0015-ci-tiering.md）。
+#
+#   L2（PR，阻断）：四镜像 `docker compose build` + compose 起栈 + `smoke.sh` + `audit-check.sh`。
+#       路径过滤命中 `control-center/**`、`probe/**`、本文件才跑；这是 CI 第一次真的
+#       `docker build` 四个镜像并把栈起起来（`control-center.yml` 只做不装 Docker 的校验）。
+#   L3（nightly + 手动，报告态）：k3d 全栈 + 特权 agent Pod + “造流 → XDP → 上报 → 三表”
+#       端到端断言（`e10-check.sh`）。`continue-on-error: true`：k3d-in-CI 有 flaky 风险，
+#       先观察 2 周再决定是否升级为阻断（D5）；失败/成功都上传 `out/ci/e10/` 证据。
+#
+# 为什么 L2 不用 workflow 级 `paths:` 过滤：ADR-0011 已定——被跳过的 job 不会上报状态，
+# 分支保护里把它设成 required 就会永远 pending。这里沿用仓库现有写法：`changes` 用
+# dorny/paths-filter 判断改动，`gate` 恒执行并把 skipped 翻译成绿色，分支保护只需要
+# required 一个 `gate`。L3 不参与 gate（非阻断）。
+#
+# 推行顺序（实现计划 §3.3）：先让 L2 在 PR 上稳定变绿，再开 L3，避免同时引入两处失败源。
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # nightly：UTC 18:00 = Asia/Shanghai 次日 02:00。
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # dorny/paths-filter 通过 REST API 读 PR 的改动文件列表。
+  pull-requests: read
+
+concurrency:
+  group: e10-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      e10: ${{ steps.filter.outputs.e10 }}
+    steps:
+      # 拉全历史：push 事件下过滤器要本地 diff 一次提交区间。
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 判断改到了哪些路径
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            e10:
+              - 'control-center/**'
+              - 'probe/**'
+              - '.github/workflows/e10.yml'
+
+  l2:
+    name: L2 compose 冒烟（阻断）
+    needs: changes
+    # schedule 只跑 L3；push/dispatch 视为“全部改过”；PR 按 paths-filter 决定。
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.e10 == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      # 四个镜像（Java/Node 构建）与 Postgres 数据目录需要比 runner 剩余空间更多。
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # 单独 build 一次，失败时能一眼区分“镜像构建挂”还是“栈起不来”。
+      # compose 文件在 control-center/ 下，构建上下文相对它解析。
+      - name: 构建四个镜像
+        run: docker compose -f control-center/compose.yaml build
+
+      - name: 起 compose 栈并等就绪
+        run: bash control-center/scripts/up.sh
+
+      - name: 冒烟（代理、双角色、种子数据）
+        run: bash control-center/scripts/smoke.sh
+
+      - name: 审计表 append-only
+        run: bash control-center/scripts/audit-check.sh
+
+      # 失败时把四个容器的日志打到最后 200 行，日志会跟 job 一起保留。
+      - name: 失败时输出容器日志
+        if: failure()
+        run: |
+          docker compose -f control-center/compose.yaml ps || true
+          docker compose -f control-center/compose.yaml logs --no-color --tail 200 || true
+
+      # 无论成败都拆栈：runner 是一次性的，但 `-v` 清数据卷能保证下一次跑
+      # 重新走 initdb，而不是带着上一次的库。
+      - name: 拆除 compose 栈
+        if: always()
+        run: bash control-center/scripts/down.sh --wipe || true
+
+  l3:
+    name: L3 k3d 真机链路（报告态，非阻断）
+    # L3 只在 nightly 与手动触发时跑，不进 PR 门（D5）。
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    # D5：k3d/k3s 容器在 runner 上有 flaky 风险，先当报告态；观察 2 周无 flaky 再评估是否阻断。
+    continue-on-error: true
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      # 固定版本而不是 `install.sh | bash` 的 latest：本地 k3d 是 v5.9.0，
+      # CI 与本地同版本才能让“本地能起、CI 不能起”的差异可复现。
+      - name: 安装固定版本 k3d v5.9.0
+        run: |
+          K3D_VERSION=v5.9.0
+          curl -fsSL "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64" -o /tmp/k3d
+          sudo install -m 0755 /tmp/k3d /usr/local/bin/k3d
+          k3d --version
+          kubectl version --client
+
+      # 一条命令：停 compose（两栈都占 8080）→ 建集群 → 发布 TLS secret →
+      # 构建/导入 agent 镜像 → apply 特权 Pod → 等 Ready。
+      - name: 起 k3d 全栈 + 特权 agent
+        run: bash control-center/scripts/env-up.sh --profile train0 --agent
+
+      # 端到端断言：等 Pod Ready → 在 load 容器里 `xtask send` 造流 →
+      # 轮询三表计数 → 引用完整性 → 幂等。失败自动落 e10-faildump。
+      - name: 端到端断言（造流 → XDP → 上报 → 三表）
+        run: bash control-center/scripts/e10-check.sh
+
+      # 成功也上传：G5 要的是“至少 1 次 green 记录 + out/ci/e10/ 证据”。
+      # 两个候选路径都收：脚本以 control-center 为工作目录时是 control-center/out/ci/e10/，
+      # 以仓库根为工作目录时是 out/ci/e10/；不存在的路径靠 if-no-files-found: ignore 放过。
+      - name: 上传 E10 证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e10-evidence-${{ github.run_id }}
+          path: |
+            out/ci/e10/
+            control-center/out/ci/e10/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # 无论成败都拆集群，失败时保留证据已由上一 step 完成。
+      - name: 拆除 train0
+        if: always()
+        run: bash control-center/scripts/env-down.sh --profile train0 || true
+
+  gate:
+    name: gate
+    if: always()
+    needs: [changes, l2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 汇总 L2 结果
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          L2: ${{ needs.l2.result }}
+        run: |
+          echo "changes=$CHANGES l2=$L2"
+          status=0
+          if [ "$CHANGES" != "success" ]; then
+            echo "::error::changes 没有成功（$CHANGES），路径过滤不可信"
+            status=1
+          fi
+          if [ "$L2" != "success" ] && [ "$L2" != "skipped" ]; then
+            echo "::error::L2 没有成功（$L2）"
+            status=1
+          fi
+          exit "$status"
