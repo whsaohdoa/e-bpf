@@ -7,10 +7,12 @@ license.workspace = true
 
 [features]
 default = []
-# Propagates to `probe-ebpf` (and, through `build.rs`, to the nested BPF build):
-# the data path shrinks AGG to 1024 entries so the e2e suite can drive the
-# overflow counter without manufacturing >131k distinct keys.
-small-maps = ["probe-ebpf/small-maps"]
+# Propagates to the nested BPF build through `build.rs`, which forwards it as
+# `small-maps` to the `probe-ebpf` package it locates via `cargo_metadata`: the
+# data path shrinks AGG to 1024 entries so the e2e suite can drive the overflow
+# counter without manufacturing >131k distinct keys. There is deliberately no
+# `probe-ebpf` dependency edge here, see the build-dependencies note below.
+small-maps = []
 
 [dependencies]
 probe-common = { path = "../probe-common", features = ["user"] }
@@ -34,19 +36,11 @@ clap = { workspace = true, features = ["derive", "help", "usage", "error-context
 anyhow = { workspace = true }
 aya-build = { workspace = true }
 cargo_metadata = { workspace = true }
-# TODO(https://github.com/rust-lang/cargo/issues/12375): this should be an artifact dependency, but
-# it's not possible to tell cargo to use `-Z build-std` to build it. We cargo-in-cargo in the build
-# script to build this, but we want to teach cargo about the dependency so that cache invalidation
-# works properly.
-#
-# Note also that https://github.com/rust-lang/cargo/issues/10593 occurs when `target = ...` is added
-# to an artifact dependency; it seems possible to work around that by setting `resolver = "1"` in
-# Cargo.toml in the workspace root.
-#
-# Finally note that *any* usage of `artifact = ...` in *any* Cargo.toml in the workspace breaks
-# workflows with stable cargo; stable cargo outright refuses to load manifests that use unstable
-# features.
-probe-ebpf = { path = "../probe-ebpf" }
+# `probe-ebpf` is deliberately *not* a dependency: `probe/build.rs` finds it
+# through `cargo_metadata` and builds it with a nested cargo invocation, so a
+# manifest edge would only trigger the `unused dependency` warning. An artifact
+# dependency is still not possible because cargo cannot pass `-Z build-std` to
+# it; see https://github.com/rust-lang/cargo/issues/12375.
 
 [[bin]]
 name = "probe"

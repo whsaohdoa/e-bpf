@@ -32,8 +32,10 @@ sudo -E ./target/release/probe --iface veth0 \
 ```
 
 - `probe/build.rs` 会嵌套构建 `probe-ebpf` 并把对象嵌进二进制：改了 `probe-common`/`probe-ebpf`
-  之后**必须重新 `cargo build`**，不能只替换二进制里的对象。覆盖率场景用
-  `PROBE_EBPF_PREBUILT` 逃生口跳过嵌套构建。
+  之后**必须重新 `cargo build`**，不能只替换二进制里的对象。覆盖率场景由
+  `scripts/ci/coverage.sh` 通过 `PROBE_EBPF_PREBUILT` 逃生口跳过嵌套构建，取值是
+  `cargo xtask bpf` 的契约产物 `target/bpfel-unknown-none/debug/probe`；
+  `target/*/build/probe-*/out/probe` 只是 build script 的副作用，不能当契约路径。
 - 加载 XDP 需要特权，`cargo test`/`cargo run` 不需要。`.cargo/config.toml` 里已无全局
   `runner = "sudo -E"`（它曾让单测也依赖密码提示，并掩盖了“只有加载 eBPF 才需要特权”），
   特权只属于 e2e/attach。

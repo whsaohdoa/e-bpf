@@ -56,7 +56,7 @@ cargo xtask soak --minutes N             # 占位，未实现
 - **端口化**：内核交互只留在 `app.rs`/`ports.rs`；可测逻辑进 `pipeline`/`aggregate`，用假 `AggStore`、脚本化 ringbuf、注入时钟。
 - **unsafe**：eBPF 侧 unsafe 必须有 `// SAFETY:` 说明。
 - **panic handler**：`probe-ebpf` 的 `#[cfg(all(not(test), target_arch = "bpf"))]` 不能删（否则宿主 `cargo check` 报 E0152，见 `CONTRIBUTING.md`）。
-- **对象嵌入**：`probe/build.rs` 嵌套构建 `probe-ebpf` 并嵌入二进制；改 `probe-common`/`probe-ebpf` 必须重新 `cargo build`；覆盖率用 `PROBE_EBPF_PREBUILT` 逃生口。
+- **对象嵌入**：`probe/build.rs` 嵌套构建 `probe-ebpf` 并嵌入二进制；改 `probe-common`/`probe-ebpf` 必须重新 `cargo build`；覆盖率用 `PROBE_EBPF_PREBUILT` 逃生口，指向 `cargo xtask bpf` 的契约产物 `target/bpfel-unknown-none/debug/probe`（`target/*/build/probe-*/out/probe` 只是 build script 的副作用，不是契约路径，不要依赖它）。
 
 ## 5. 不要做
 

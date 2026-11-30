@@ -1087,7 +1087,6 @@ dependencies = [
  "libc",
  "log",
  "probe-common",
- "probe-ebpf",
  "probe-testkit",
  "tokio",
 ]
