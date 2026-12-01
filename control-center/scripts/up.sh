@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Bring up the compose stack and block until both services answer their readiness probe.
 set -euo pipefail
-source "$(dirname "$0")/lib.sh"
+# Resolve the script directory before sourcing lib.sh: lib.sh cds into
+# control-center, so a relative `dirname "$0"` would break afterwards.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/lib.sh"
 
 log "generating development TLS material"
-bash "$(dirname "$0")/dev-certs.sh"
+bash "$SCRIPT_DIR/dev-certs.sh"
 
 log "building images and starting containers"
 docker compose up -d --build

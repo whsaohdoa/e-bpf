@@ -10,9 +10,12 @@
 # unencrypted and world readable on purpose: this is a local-only fixture, never
 # a production PKI. Re-run with --force to rotate.
 set -euo pipefail
-source "$(dirname "$0")/lib.sh"
+# Resolve the script directory before sourcing lib.sh: lib.sh cds into
+# control-center, so a relative `dirname "$0"` would break afterwards.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/lib.sh"
 
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TLS_DIR="${CC_TLS_DIR:-$REPO_DIR/.tmp/tls}"
 # The postgres image ships openssl and is pulled for the database anyway; override for air-gapped runs.
 CERTS_IMAGE="${CC_CERTS_IMAGE:-${CC_PG_BASE:-postgres:17-bookworm}}"
