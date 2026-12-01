@@ -59,7 +59,7 @@
 | 编号 | 问题 | 方法 | 判定 | 证据 |
 |---|---|---|---|---|
 | S1 | Pod 内能否在 veth 上挂 XDP（k3d 节点内核、privileged、bpffs） | 特权 tool pod 内 `ip link add veth` + 直接跑 `probe-agent`，查 `bpftool net` | **可行** | 特权 Pod `s1-xdp`（镜像 `probe:ci`）日志 `attached XDP program to 'lo'`；真机 Pod `probe-agent` 首启即 `[INFO probe::driver] attached XDP program to 'veth1a'`（见 `verification/REPORT-e10.md` §3）。无 pin/bpffs 依赖（agent 不 pin map，bpffs 只对 initContainer 可见）；镜像不含 bpftool，以 probe 自身日志为准（偏差 6）。 |
-| S2 | GitHub runner 能否起 k3d 且 Pod 持有特权 | 跑 L3 工作流（nightly 或 `workflow_dispatch`），看 k3d 起集群与 agent Pod Ready | **未验证（待 CI 首次 L3）** | 本地沙箱无法起 GitHub runner/嵌套容器；`e10.yml` L3 已按非阻断落地，首次 nightly/dispatch 运行结果决定去留（ADR-0015 决策 6 降级口径，观察 2 周）。 |
+| S2 | GitHub runner 能否起 k3d 且 Pod 持有特权 | 跑 L3 工作流（nightly 或 `workflow_dispatch`），看 k3d 起集群与 agent Pod Ready | **未验证（待 CI 首次 L3）** | 本地沙箱无法起 GitHub runner/嵌套容器；`e10.yml` L3 已按非阻断落地，首次 nightly/dispatch 运行结果决定去留（ADR-0015 决策 6 降级口径，观察 2 周）。截至 2026-12-02 核对 `gh run list`：`e10.yml` 5 次运行均为 push/PR，L3 全部 `skipped`，尚无首次运行；同批 L2 自 #15 起在 main 绿（run 46682229662，见 `verification/REPORT-e10.md` §8）。 |
 | S3 | 固定 machine_id 重启后再 register 是否冲突 | 本地 agent 起停两次 + 查 `control.agent` 行数是否保持 1 | **可行（1 行、machine_id 不变）** | 删 Pod → 重新 apply：`control.agent` 仍 1 行（agent_id=agent-m1、machine_id=probe-agent、status=active、registered_at 21:47:35→21:49:14 刷新），agent 日志 `registered as agent-m1 (machine probe-agent, group )` + `resuming after window 9468`，`report_window` 行数 4→7（REPORT §4）。 |
 | S4 | k3d 证书 SAN 与 Pod 内 endpoint 是否对齐 | Pod 内 `openssl s_client -connect cc-control.cc-train0.svc.cluster.local:9090` | **可行（TLS1.3，Verification OK）** | Pod 内实跑 `-verify_return_error`：`CONNECTION ESTABLISHED`、`Protocol version: TLSv1.3`、`Verification: OK`、Peer `CN = cc-control`；server SAN 含 `DNS:cc-control.cc-train0.svc.cluster.local`（REPORT §5）。 |
 | S5 | agent 上报延迟是否满足轮询上限 | 发包后计时到 `report_window` 行出现，与 30s 轮询上限比较 | **满足（实测 ~1.0s ≤ 30s）** | `xtask send --iface veth1b --count 20` 后 999 ms 内 `max(window_id)` 前进；`e10-check.sh` 在 30s 轮询内 PASS（`report_window=3 report=19 report_sample=19`，REPORT §6）。 |
@@ -67,8 +67,8 @@
 <!-- SPIKE-RESULTS-END -->
 
 > 回填说明：S1/S3/S4/S5 于 2026-12-01 在本地 k3d 集群实跑（集群为仓库改名前的 `train0`，
-> k3s v1.35.5-k3s1、kernel 6.6.87 WSL2）；S2 因本地无 GitHub runner 未能验证，保留“待 CI
-> 首次 L3”。完整证据与日志摘录落在 `verification/REPORT-e10.md`。
+> k3s v1.35.5-k3s1、kernel 6.6.87 WSL2）；S2 因 L3 只在 nightly/手动触发且尚未运行，保留“待 CI
+> 首次 L3”（截至 2026-12-02 无 schedule 记录）。完整证据与日志摘录落在 `verification/REPORT-e10.md`。
 ## 3. 与设计/实现计划的偏差记录
 
 1. **窗口参数（设计稿 `window_ms=200` 被代码拒绝）**
