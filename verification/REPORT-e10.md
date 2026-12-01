@@ -13,10 +13,10 @@
 
 | DoD | 结论 | 证据 |
 |---|---|---|
-| G1 一键起环境 | **部分验证**：三脚本 + Makefile 静态与 `--help` 全绿；`docker compose config -q`、`kustomize` 通过；dev 全链路与 `env-down` 残留检查留待 CI L2（本机无法起 Docker/k3d CLI，见 §1） | §1、§7 |
+| G1 一键起环境 | **部分验证**：三脚本 + Makefile 静态与 `--help` 全绿；`docker compose config -q`、`kustomize` 通过；`env-up --profile dev` 与 `env-down` 残留检查尚无实跑记录（本机无法起 Docker/k3d CLI；CI L2 只跑 `up.sh` 轨，未调 env-up，见 §1、§8） | §1、§7 |
 | G2 真机链路入库 | **通过**：`e10-check.sh` PASS（`report_window=3 report=19 report_sample=19`，引用完整性 0 行，幂等二次发送窗口递增） | §2–§6 |
 | G3 ADR + 评审记录 | **通过**：ADR-0012…0015 落盘；`E10-review.md` 的 S1/S3/S4/S5 已回填，S2 保留“待 CI 首次 L3” | 评审 §2/§3 |
-| G4 CI 档位 | **部分验证**：两个 workflow actionlint 0 退；L2/L3 运行期结果需首次 CI（本地无 GitHub runner，S2 未验证） | §8 |
+| G4 CI 档位 | **L2 已通过（main）、L3 尚未运行**：`e10.yml` 最近 main 运行 46682229662 全步骤绿；L3 仅在 schedule/dispatch 触发且至今 0 次，S2 仍待首次 L3；两个 workflow actionlint 0 退 | §8 |
 | G5 文档同步 | **通过**：`CONTRIBUTING.md` §6.1、`control-center/README.md`、`verification/TEST-PLAN.md`、ADR 索引、backlog、本报告 | diff |
 
 ## 1. 环境与方法
@@ -192,15 +192,26 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
 | 镜像内造流 | `docker run --rm --privileged --network none --entrypoint xtask probe-agent:check send --iface lo --count 3` | `sent 27 frame(s) from 9 fixture(s)` |
 | Rust 回归 | `cargo xtask test --layer all`（容器 `aya-dev`） | 见 §9 |
 
-## 8. G4 CI 档位（静态通过，运行期待首次 CI）
+## 8. G4 CI 档位（L2 已绿；L3 未触发）
 
 - `.github/workflows/e10.yml`：L2（compose 四镜像 build + `up.sh` + `smoke.sh` + `audit-check.sh`，
   PR 阻断，`gate` 聚合 skipped）与 L3（k3d + 特权 agent + `e10-check.sh`，schedule/dispatch，
   `continue-on-error: true`，always 上传 `e10-evidence-<run_id>` 并 `env-down`）。
 - `.github/workflows/agent-image.yml`：`check` + `final` 两个 target，不推送，20 min。
 - `actionlint` 对两者 0 告警；job 环境变量/脚本引用与 `control-center/scripts/` 实测对齐。
-- **S2 未验证**：本地无 GitHub runner，无法证明 runner 能起 k3d + 特权 Pod。首次 nightly/dispatch
-  前 L3 保持非阻断；若失败按 ADR-0015 决策 6 降级为“本地门禁 + 证据留档”。
+- **运行记录（2026-12-02 用 `gh run list/view --repo whsaohdoa/e-bpf` 核对）**：
+  - `e10.yml` 共 5 次运行：46522391539（PR `e10-impl`）、46522440727（main #14）、46679685537
+    （PR #15 首跑）失败，均卡在 `构建四个镜像`——cc-java 基础镜像默认指向 ghcr.io；#15（`00a46bf`）
+    把 `MAVEN_IMAGE`/`JRE_IMAGE` 默认改成 `docker.io/library/...` 后，46680941590（PR #15）与
+    46682229662（main）转绿：L2 四步（四镜像 build → `up.sh` → `smoke.sh` → `audit-check.sh`）
+    全过，`gate` 成功。
+  - L3 每次都是 `skipped`：`if: github.event_name == 'schedule' || github.event_name ==
+    'workflow_dispatch'`（`.github/workflows/e10.yml:107`），schedule 仅 `cron '0 18 * * *'`（:24）；
+    核对时 0 次触发。
+  - `agent-image.yml` 46522440362（main）成功：`agent 镜像 check` 5m24s，`check`/`final` target 与
+    运行期冒烟都过。
+- **S2 未验证**：本地无 GitHub runner；L3 尚未实际运行，故 runner 能否起 k3d + 特权 Pod 仍无证据。
+  L3 保持非阻断（ADR-0015 决策 6），首次 nightly/dispatch 后再回填 S2。
 
 ## 9. 回归与预存在故障
 
@@ -224,8 +235,8 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
 （§5.6）、`docs/adr/README.md`、`docs/backlog.md`、`probe/.gitignore`（`out/`）。
 
 未验证 / 待 CI：
-1. S2（runner 特权 + k3d）——首次 L3；
-2. `env-up --profile dev` 的 3 分钟/幂等/`env-down` 残留（本机端口与沙箱限制）——L2；
+1. S2（runner 特权 + k3d）——L3 从未触发（仅 schedule/dispatch，`.github/workflows/e10.yml:107`）；
+2. `env-up --profile dev` 的 3 分钟/幂等/`env-down` 残留——CI L2 只跑 `up.sh` 轨，未覆盖 env-up；
 3. `env-check --profile train0` 的 ingress/smoke 断言（本机 cc-web 预存在故障）；
 4. `--new-certs` 轮换后的重钉指纹（逻辑同 §2 的 upsert，未单独轮换实跑，避免打断现场证据）；
 5. 分支保护 required check（GitHub 侧配置，仓库内无法自证）。
