@@ -174,7 +174,9 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
   `.github/workflows/e10.yml`——L2 在 PR 上**阻断**，跑 `docker compose build` 四镜像 +
   `scripts/up.sh`/`smoke.sh`/`audit-check.sh`；L3 只在 nightly/手动触发、`continue-on-error`
   **非阻断**，起 k3d + 特权 agent 并跑 `e10-check.sh`，把 `out/ci/e10/` 作为 artifact 留档。
-  所以 CI 绿只代表 compose 栈能起；k3d 真机链路仍是报告态（S2 观察期，见 ADR-0015）。
+  所以 CI 绿只代表 compose 栈能起；k3d 真机链路仍是报告态（S2 观察期，见 ADR-0015）。截至
+  2026-12-02 核对：L2 已在 main 绿（run 46682229662，四镜像 build → up → smoke → audit 全过），
+  L3 只在 nightly/手动触发、尚未运行。
 - **E8 接线 + E10 特权 agent 容器**：`probe-agent` 会说 gRPC（见 `probe/README.md` 的
   「控制面通信」），`AgentControl` 服务端已就绪；k3d 侧现在有 `cc-agents` 命名空间
   （`deploy/k3d/k8s/05-agents-namespace.yaml`）、两个 TLS secret（`scripts/k3d-certs.sh` 把
@@ -183,5 +185,5 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
   （`deploy/k3d/k8s/80-agent-pod.yaml`：固定 `machine_id=probe-agent`、`veth1a` 挂 XDP、
   同 Pod 的 `load` 容器从 `veth1b` 造流）；`scripts/env-up.sh --profile train0 --agent` 一条命令
   拉起，`scripts/e10-check.sh` 断言 `report_window`/`report`/`report_sample` 三表入库与引用完整性。
-  **真机证据见 `docs/design/E10-review.md`（S1/S3/S4/S5 已回填，S2 待 CI L3）与
+  **真机证据见 `docs/design/E10-review.md`（S1/S3/S4/S5 已回填，S2 待首次 L3）与
   `verification/REPORT-e10.md`**，`Watch` 方法仍是 `UNIMPLEMENTED`（流式订阅留到后续迭代）。
