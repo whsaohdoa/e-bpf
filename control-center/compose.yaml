@@ -45,6 +45,12 @@ services:
       dockerfile: deploy/images/cc-java/Dockerfile
       args:
         APP_VERSION: ${CC_VERSION:-0.1.0-dev}
+        # Base images default to Docker Hub so CI runners never depend on the
+        # mainland-China mirror docker.1ms.run (it answers 403/not found from
+        # GitHub-hosted runners). Override with CC_MAVEN_IMAGE / CC_JRE_IMAGE to
+        # use a mirror locally.
+        MAVEN_IMAGE: ${CC_MAVEN_IMAGE:-docker.io/library/maven:3.9-eclipse-temurin-21}
+        JRE_IMAGE: ${CC_JRE_IMAGE:-docker.io/library/eclipse-temurin:21-jre}
     image: cc-java:dev
     environment:
       CC_ROLE: mgmt
