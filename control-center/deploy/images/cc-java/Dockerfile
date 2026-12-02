@@ -5,8 +5,10 @@ ARG JRE_IMAGE=docker.1ms.run/library/eclipse-temurin:21-jre
 
 FROM ${MAVEN_IMAGE} AS build
 WORKDIR /build
-# Flaky-network tolerance: retry each artifact three times before failing the build.
-ENV MAVEN_OPTS="-Dmaven.wagon.http.retryHandler.count=3 -Dmaven.wagon.rto=60000"
+# Flaky-network tolerance: Maven Central rate-limits shared CI egress (429 seen on
+# 2026-12-02), so retry each artifact five times -- including requests already sent,
+# because the failing ones are plain artifact GETs.
+ENV MAVEN_OPTS="-Dmaven.wagon.http.retryHandler.count=5 -Dmaven.wagon.http.retryHandler.requestSentEnabled=true -Dmaven.wagon.rto=60000"
 COPY app/ /build/app/
 # Cache mount keeps the Maven repository between builds: changing a .java file no longer
 # re-downloads the dependency tree.
