@@ -86,18 +86,19 @@ jobs:
       # 单独 build 一次，失败时能一眼区分“镜像构建挂”还是“栈起不来”。
       # compose 文件在 control-center/ 下，构建上下文相对它解析。
       # Maven Central 会对共享出口 IP 限流（46907817191 拿到 429），属外部瞬时故障：
-      # 整步重试，已完成的层直接复用，代价很小。
+      # 整步重试，已完成的层直接复用，代价很小。cc-java 的 mvn 有 10 分钟硬超时，
+      # 一次尝试最多约 11 分钟，两次刚好落在本 job 的 30 分钟限额内。
       - name: 构建四个镜像
         run: |
-          for attempt in 1 2 3; do
-            echo "::group::docker compose build (attempt $attempt/3)"
+          for attempt in 1 2; do
+            echo "::group::docker compose build (attempt $attempt/2)"
             if docker compose -f control-center/compose.yaml build; then
               echo "::endgroup::"
               exit 0
             fi
             echo "::endgroup::"
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::镜像构建连续三次失败；若是 Maven Central 429/网络抖动，重跑整个 job 即可，不是代码问题"
+            if [ "$attempt" -eq 2 ]; then
+              echo "::error::镜像构建连续两次失败；若是 Maven Central 429/网络抖动，重跑整个 job 即可，不是代码问题"
               exit 1
             fi
             echo "构建失败，30s 后重试（常见原因：Maven Central 429）"
