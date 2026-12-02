@@ -16,7 +16,7 @@
 | G1 一键起环境 | **部分验证**：三脚本 + Makefile 静态与 `--help` 全绿；`docker compose config -q`、`kustomize` 通过；`env-up --profile dev` 与 `env-down` 残留检查尚无实跑记录（本机无法起 Docker/k3d CLI；CI L2 只跑 `up.sh` 轨，未调 env-up，见 §1、§8） | §1、§7 |
 | G2 真机链路入库 | **通过**：`e10-check.sh` PASS（`report_window=3 report=19 report_sample=19`，引用完整性 0 行，幂等二次发送窗口递增） | §2–§6 |
 | G3 ADR + 评审记录 | **通过**：ADR-0012…0015 落盘；`E10-review.md` 的 S1/S3/S4/S5 已回填，S2 保留“待 CI 首次 L3” | 评审 §2/§3 |
-| G4 CI 档位 | **L2 已通过（main）、L3 尚未运行**：`e10.yml` 最近 main 运行 46682229662 全步骤绿；L3 仅在 schedule/dispatch 触发且至今 0 次，S2 仍待首次 L3；两个 workflow actionlint 0 退 | §8 |
+| G4 CI 档位 | **L2 已通过（main）、L3 已首次 PASS**：`e10.yml` main 46682229662 全步骤绿；L3 经 PR #17 的 dispatch 46924833712 首次实跑成功（`cc-web` 1/1 Running、agent Ready、`e10-check.sh` PASS、`env-down` 无残留），S2 已验证；期间的 Maven 429 与 `mvn` 无超时挂起已在 PR #17 加固；两个 workflow actionlint 0 退 | §8 |
 | G5 文档同步 | **通过**：`CONTRIBUTING.md` §6.1、`control-center/README.md`、`verification/TEST-PLAN.md`、ADR 索引、backlog、本报告 | diff |
 
 ## 1. 环境与方法
@@ -192,7 +192,7 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
 | 镜像内造流 | `docker run --rm --privileged --network none --entrypoint xtask probe-agent:check send --iface lo --count 3` | `sent 27 frame(s) from 9 fixture(s)` |
 | Rust 回归 | `cargo xtask test --layer all`（容器 `aya-dev`） | 见 §9 |
 
-## 8. G4 CI 档位（L2 已绿；L3 未触发）
+## 8. G4 CI 档位（L2 已绿；L3 已首次 PASS）
 
 - `.github/workflows/e10.yml`：L2（compose 四镜像 build + `up.sh` + `smoke.sh` + `audit-check.sh`，
   PR 阻断，`gate` 聚合 skipped）与 L3（k3d + 特权 agent + `e10-check.sh`，schedule/dispatch，
@@ -212,6 +212,13 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
     运行期冒烟都过。
 - **S2 未验证**：本地无 GitHub runner；L3 尚未实际运行，故 runner 能否起 k3d + 特权 Pod 仍无证据。
   L3 保持非阻断（ADR-0015 决策 6），首次 nightly/dispatch 后再回填 S2。
+- **2026-12-02 更新（PR #17，分支 `fix/e10-ci-hardening`）**：schedule 首次触发（46907817191）时 L2 因
+  Maven Central 429 失败、L3 因 `cc-web` 只给了 `NET_BIND_SERVICE` 而在 120 s rollout 超时（官方 nginx
+  以 root 启动还需 `CHOWN`/`SETUID`/`SETGID`）。修复后 dispatch 46924833712：L2 2m16s 绿、L3 首次
+  PASS——`cc-web` 1/1 Running、`probe-agent` Ready、`e10-check.sh` 输出
+  `PASS report_window=3 report=14 report_sample=14`、`env-down` 无残留，**S2 由本次实跑验证通过**。
+  另：被取消的 46918498686 暴露出 cc-java 的 `mvn` 会因网络无超时挂起 29 分钟（`-ntp` 吞掉下载进度），
+  已加 `timeout 600` 并去掉 `-ntp`，让日志能看出卡在哪个 artifact。
 
 ## 9. 回归与预存在故障
 
@@ -222,7 +229,9 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
   nginx `[emerg] chown("/var/cache/nginx/client_temp", 101) failed (1: Operation not permitted)`；
   `k3d-train0-serverlb` 也在重启循环（旧集群 loader 配置损坏）。因此本机未跑 `env-check --profile
   train0` 与 `smoke.sh` 的 HTTP 断言——它们依赖 cc-web 与 8080 ingress。这两项需在 CI 新建的
-  `cc-train0` 上复验，脚本本身已按被 404/非 200 即失败实现。
+  `cc-train0` 上复验，脚本本身已按被 404/非 200 即失败实现。2026-12-02 已在 CI 的 `cc-train0` 上复验
+  （run 46924833712：`deployment "cc-web" successfully rolled out`、Pod 1/1 Running），根因即上面这条
+  `chown` 失败——给 `50-web.yaml` 补 `CHOWN`/`SETUID`/`SETGID` 能力后消失（见 §8 更新）。
 
 ## 10. 交付物与未验证项
 
@@ -235,7 +244,7 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
 （§5.6）、`docs/adr/README.md`、`docs/backlog.md`、`probe/.gitignore`（`out/`）。
 
 未验证 / 待 CI：
-1. S2（runner 特权 + k3d）——L3 从未触发（仅 schedule/dispatch，`.github/workflows/e10.yml:107`）；
+1. S2（runner 特权 + k3d）——**已验证**（46924833712，2026-12-02，见 §8）；
 2. `env-up --profile dev` 的 3 分钟/幂等/`env-down` 残留——CI L2 只跑 `up.sh` 轨，未覆盖 env-up；
 3. `env-check --profile train0` 的 ingress/smoke 断言（本机 cc-web 预存在故障）；
 4. `--new-certs` 轮换后的重钉指纹（逻辑同 §2 的 upsert，未单独轮换实跑，避免打断现场证据）；
