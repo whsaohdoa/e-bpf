@@ -12,8 +12,19 @@ if docker compose ps --quiet cc-web 2>/dev/null | grep -q .; then
     fail "the compose stack is running and holds port 8080; run 'bash scripts/down.sh' first"
 fi
 
+# Maven Central and the npm registry throttle shared CI egress IPs (HTTP 429), which
+# would otherwise fail the whole L3 run before the cluster is even created.
 log "building images"
-docker compose build cc-mgmt cc-pg cc-web
+for attempt in 1 2; do
+    if docker compose build cc-mgmt cc-pg cc-web; then
+        break
+    fi
+    if [ "$attempt" -eq 2 ]; then
+        fail "image build failed after 2 attempts (see the docker output above)"
+    fi
+    log "image build failed (attempt $attempt/2); retrying in 30s"
+    sleep 30
+done
 
 if k3d cluster list --no-headers 2>/dev/null | awk '{print $1}' | grep -qx "$CLUSTER"; then
     log "cluster $CLUSTER already exists"
@@ -31,17 +42,44 @@ k3d image import -c "$CLUSTER" cc-pg:17 cc-java:dev cc-web:dev
 log "applying manifests"
 kubectl apply -k deploy/k3d/k8s
 
+# Best-effort evidence on failure: kubectl only prints the generic
+# "timed out waiting for the condition", which hides the real cause (e.g. a container
+# that cannot start). The CI job keeps out/ci/e10/ for 14 days, so dump into it here
+# too; e10-faildump.sh never changes the caller's exit status by design.
+dump_evidence() {
+    local dir=""
+    dir="$(bash "$SCRIPT_DIR/e10-faildump.sh" 2>/dev/null | tail -n 1)" || true
+    if [ -n "$dir" ]; then
+        log "failure evidence: $dir"
+    else
+        log "e10-faildump.sh produced no evidence; inspect: kubectl -n cc-train0 get pods"
+    fi
+}
+
+# wait_rollout TARGET TIMEOUT
+wait_rollout() {
+    local target=$1 timeout=$2
+    if ! kubectl -n cc-train0 rollout status "$target" --timeout="$timeout"; then
+        dump_evidence
+        fail "rollout of $target did not finish within $timeout; see the evidence above"
+    fi
+}
+
 log "waiting for postgres"
-kubectl -n cc-train0 rollout status statefulset/cc-pg --timeout=180s
+wait_rollout statefulset/cc-pg 180s
 
 log "waiting for the apps"
-kubectl -n cc-train0 rollout status deploy/cc-mgmt --timeout=300s
-kubectl -n cc-train0 rollout status deploy/cc-control --timeout=300s
-kubectl -n cc-train0 rollout status deploy/cc-web --timeout=120s
+wait_rollout deploy/cc-mgmt 300s
+wait_rollout deploy/cc-control 300s
+# 300s like the Java tiers: cc-web is the last image imported on a cold runner and it
+# must reach Ready before the ingress can answer /api/health.
+wait_rollout deploy/cc-web 300s
 
 log "waiting for the ingress"
-wait_http "http://127.0.0.1:8080/api/health" 60 \
-    || fail "ingress not reachable; check: kubectl -n cc-train0 get ingress,pods"
+if ! wait_http "http://127.0.0.1:8080/api/health" 60; then
+    dump_evidence
+    fail "ingress not reachable; check: kubectl -n cc-train0 get ingress,pods"
+fi
 
 ok "k3d stack up: http://127.0.0.1:8080"
 kubectl -n cc-train0 get pods,svc,ingress

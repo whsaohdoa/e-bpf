@@ -24,6 +24,10 @@
 - 评审规则从“需要 GitHub approve”降为“≥1 条实质评审 + 自检清单逐条勾”，`reviewDecision` 允许为空（本 PR，理由见 `docs/PROCESS.md` §4）。
 - PR 大小门定为 `additions ≤ 400` 且 `changedFiles ≤ 20`，超出需写拆分理由（本 PR，依据 #3/#5/#6 的体量）。
 
+### Fixed
+
+- E10 CI 加固：L2 显式排除 `schedule` 触发、镜像构建整步重试 3 次（Maven Central 429 曾打红门禁）、新增 `bash -n` 脚本语法门；L3 的 `cc-web` 补 `CHOWN/SETUID/SETGID` 能力、rollout 超时提到 300s、`k3d-up.sh` 失败自动落 `out/ci/e10/` 证据（本 PR）。
+
 ### Docs
 
 - 状态只写在 issue 与 `docs/STATUS.md`，计划文档（`docs/Train0-Plan-6x1.md`）只保留目标与验收门（本 PR）。

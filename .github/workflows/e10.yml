@@ -61,7 +61,10 @@ jobs:
     name: L2 compose 冒烟（阻断）
     needs: changes
     # schedule 只跑 L3；push/dispatch 视为“全部改过”；PR 按 paths-filter 决定。
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.e10 == 'true'
+    # 显式排除 schedule：该事件的 payload 没有 `before`，dorny/paths-filter 会退化成
+    # “看最后一个 commit”，nightly 照样可能命中 e10=true 而跑起阻断的 L2
+    # （46907817191 就是这样在 Maven Central 429 上变红的）。
+    if: github.event_name != 'schedule' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.e10 == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -74,10 +77,33 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
+      # 脚本语法门：k3d-up.sh / e10-faildump.sh 只在 nightly 的 L3 里执行，PR 上
+      # 没人碰它们，`bash -n` 是最便宜的一道防线（L2 只在 control-center/** 变化时跑，
+      # 正好覆盖这些脚本）。
+      - name: 脚本语法检查
+        run: bash -n control-center/scripts/*.sh
+
       # 单独 build 一次，失败时能一眼区分“镜像构建挂”还是“栈起不来”。
       # compose 文件在 control-center/ 下，构建上下文相对它解析。
+      # Maven Central 会对共享出口 IP 限流（46907817191 拿到 429），属外部瞬时故障：
+      # 整步重试，已完成的层直接复用，代价很小。cc-java 的 mvn 有 10 分钟硬超时，
+      # 一次尝试最多约 11 分钟，两次刚好落在本 job 的 30 分钟限额内。
       - name: 构建四个镜像
-        run: docker compose -f control-center/compose.yaml build
+        run: |
+          for attempt in 1 2; do
+            echo "::group::docker compose build (attempt $attempt/2)"
+            if docker compose -f control-center/compose.yaml build; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            if [ "$attempt" -eq 2 ]; then
+              echo "::error::镜像构建连续两次失败；若是 Maven Central 429/网络抖动，重跑整个 job 即可，不是代码问题"
+              exit 1
+            fi
+            echo "构建失败，30s 后重试（常见原因：Maven Central 429）"
+            sleep 30
+          done
 
       - name: 起 compose 栈并等就绪
         run: bash control-center/scripts/up.sh

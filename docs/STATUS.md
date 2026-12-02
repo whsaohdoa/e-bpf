@@ -19,7 +19,7 @@
 | E10 环境与真机链路 | **已实现并合并 main** | PR #14（`158a267`，25 文件）+ #15（`00a46bf`，修 CI 基础镜像）；证据 `verification/REPORT-e10.md`、`docs/design/E10-review.md`、ADR 0012–0015 |
 
 ## 3. 进行中
-- E10 剩余验证：S2（GitHub runner 能否起 k3d + 特权 Pod）待首次 L3；`env-up --profile dev` 与 `env-down` 残留检查尚无实跑记录（CI L2 只跑 `up.sh` 轨，未调 env-up）。
+- E10 剩余验证：S2 已由 L3 首次实跑 PASS（46924833712，2026-12-02：runner 起 `cc-train0` + 特权 Pod + `e10-check.sh`，`env-down` 残留检查也在尾部实跑 PASS）；`env-up --profile dev` 尚无实跑记录（CI L2 只跑 `up.sh` 轨）。
 - E8 样本上报：E8-1 已合并（#13）；E8-2…E8-6 未开始，见 `docs/backlog.md` §2。
 - M4 部署与验收：`smoke.sh` 已断言 9090 角色门，`PollingLatencyTest` 已打印 `g1_p95_ms`（`control-center/scripts/smoke.sh:96-106`、`control-center/app/src/test/java/dev/train0/cc/control/PollingLatencyTest.java:96-99`）；通过性未核实。
 - 文档基线：本文件、`docs/README.md`、`docs/backlog.md` 与并行的 PROCESS/adr/runbooks 一起落地（入口见 `docs/README.md`）。
@@ -40,13 +40,14 @@
 |---|---|---|
 | `ci.yml` | 46682229375 | success |
 | `control-center.yml` | 46682229208 | success |
-| `e10.yml` | 46682229662 | success（L2 全绿；L3 `skipped`） |
+| `e10.yml` | 46924833712（dispatch @ `fix/e10-ci-hardening`；main 最近 46907817191 rerun 后 success） | success（L2 2m16s + L3 首次 PASS + gate 全绿） |
 | `agent-image.yml`（probe-agent 镜像） | 46522440362 | success（check/final + 运行期冒烟，5m24s） |
 | `image.yml`（probe 镜像） | 46516429874 | success |
 
 - `e10.yml` 的 L2 步骤全过：`构建四个镜像` → `起 compose 栈并等就绪` → `冒烟（代理、双角色、种子数据）` → `审计表 append-only`，`gate` 成功。
 - `e10.yml` 早期失败：46522391539（PR `e10-impl`）与 46522440727（main #14）都卡在 `构建四个镜像`；根因是 cc-java 基础镜像默认指向 ghcr.io——#15（`00a46bf`）把 `MAVEN_IMAGE`/`JRE_IMAGE` 默认改为 `docker.io/library/...` 后，46680941590（PR #15）与 46682229662（main）转绿。46679685537 是 #15 合入前的 PR 首跑（failure）。
-- **L3 至今 0 次运行**：`.github/workflows/e10.yml:107` 的 `if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'`，schedule 仅 `cron '0 18 * * *'`（同文件 :24）；核对时没有 schedule 记录。因此 S2 仍待首次 L3。
+- **L3 已首次实际运行并 PASS**（2026-12-02，PR #17）：schedule 首发 46907817191 里 L3 因 `cc-web` 只给 `NET_BIND_SERVICE` 而 120 s rollout 超时（官方 nginx 以 root 启动还需 `CHOWN`/`SETUID`/`SETGID`）；修复后 dispatch 46924833712 的 L3 全绿（`cc-web` 1/1 Running、`probe-agent` Ready、`e10-check.sh` `PASS report_window=3 report=14 report_sample=14`）。同 run 的 L2 也绿（2m16s）。
+- `e10.yml` 的夜间档固有风险：Maven Central 对共享出口 IP 报 429、`mvn` 曾无超时挂起 29 分钟（`-ntp` 吞进度）；已在 PR #17 加 `timeout 600`、wagon 重试与整步重试，并把 schedule 排除出阻断 L2。
 - 本地门禁（2026-12-01）：`cargo xtask test --layer all` 248 passed、`bash -n control-center/scripts/*.sh` 全绿、actionlint 0 告警、`docker build -f probe/Dockerfile.agent --target check probe/` exit 0（见 `verification/REPORT-e10.md` §7、§9）。
 
 ## 7. 待拍板（最急 3 条；D2–D10 全表与契约 §15 Q1–Q7 见 `docs/backlog.md`）

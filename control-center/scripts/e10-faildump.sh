@@ -18,6 +18,10 @@
 #     load.log               load container logs (the traffic generator)
 #     netns.log              initContainer logs (veth/bpffs failures end up here)
 #     control.log            cc-control logs (registration / gRPC errors)
+#     web.log                cc-web logs (the ingress tier)
+#     web-previous.log       cc-web logs of the previous (restarted) container
+#     mgmt.log               cc-mgmt logs
+#     cc-train0-describe.txt cc-train0 pods describe + recent events
 #     agent-row.txt          control.agent rows bound to machine_id=probe-agent
 #     windows.txt            the most recent control.report_window rows
 #     counts.txt             report_window / report / report_sample counts
@@ -134,7 +138,8 @@ psql_query() {
     printf 'machine_id=%s\n' "$MACHINE_ID"
     printf 'tls dir=%s\n' "${CC_TLS_DIR:-$ROOT/.tmp/tls}"
     printf '\nfiles: describe-pod.txt pod.yaml pods.txt events.txt agent.log load.log'
-    printf ' netns.log control.log agent-row.txt windows.txt counts.txt errors.txt\n'
+    printf ' netns.log control.log web.log web-previous.log mgmt.log cc-train0-describe.txt'
+    printf ' agent-row.txt windows.txt counts.txt errors.txt\n'
 } >"$OUT_DIR/summary.txt" 2>&1 || true
 
 note "describing pod/$AGENT_POD"
@@ -148,6 +153,14 @@ write_to agent.log kubectl -n "$AGENT_NS" logs "$AGENT_POD" -c agent --tail=400 
 write_to load.log kubectl -n "$AGENT_NS" logs "$AGENT_POD" -c load --tail=200 --timestamps
 write_to netns.log kubectl -n "$AGENT_NS" logs "$AGENT_POD" -c netns --tail=200 --timestamps
 write_to control.log kubectl -n "$CONTROL_NS" logs "deploy/$CONTROL_DEPLOY" --tail=400 --timestamps
+
+# cc-train0 app tier: the k3d stack can fail before the agent even starts (e.g. a
+# probe that never turns Ready), and rollout status only says "timed out".
+note "collecting cc-train0 app evidence"
+write_shell cc-train0-describe.txt "kubectl -n $CONTROL_NS describe pods; echo; kubectl -n $CONTROL_NS get events --sort-by=.lastTimestamp 2>&1 | tail -n 60"
+write_to web.log kubectl -n "$CONTROL_NS" logs "deploy/cc-web" --tail=200 --timestamps
+write_to web-previous.log kubectl -n "$CONTROL_NS" logs "deploy/cc-web" --previous --tail=200 --timestamps
+write_to mgmt.log kubectl -n "$CONTROL_NS" logs "deploy/cc-mgmt" --tail=200 --timestamps
 
 note "collecting database state"
 # Resolve agent_id the same way e10-check.sh does: agent_id is the client
@@ -187,7 +200,7 @@ fi
 
 note "filtering error lines"
 {
-    for f in agent.log load.log netns.log control.log; do
+    for f in agent.log load.log netns.log control.log web.log web-previous.log mgmt.log; do
         [ -f "$OUT_DIR/$f" ] || continue
         printf '\n===== %s =====\n' "$f"
         grep -Ei 'error|panic|fail|denied|unavailable|refused|timeout|reject' "$OUT_DIR/$f" | tail -n 60 || true

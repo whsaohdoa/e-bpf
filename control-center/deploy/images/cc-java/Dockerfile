@@ -5,13 +5,17 @@ ARG JRE_IMAGE=docker.1ms.run/library/eclipse-temurin:21-jre
 
 FROM ${MAVEN_IMAGE} AS build
 WORKDIR /build
-# Flaky-network tolerance: retry each artifact three times before failing the build.
-ENV MAVEN_OPTS="-Dmaven.wagon.http.retryHandler.count=3 -Dmaven.wagon.rto=60000"
+# Flaky-network tolerance: Maven Central rate-limits shared CI egress (429 seen on
+# 2026-12-02), and a stalled socket once hung this build for 30+ minutes with no output
+# because `-ntp` hides transfers. Retry each artifact five times, time out a read after
+# 30 s, and cap the whole resolve/compile at 10 minutes so the caller retries instead of
+# hanging; the long `timeout` also bounds the "slow but silent" case.
+ENV MAVEN_OPTS="-Dmaven.wagon.http.retryHandler.count=5 -Dmaven.wagon.http.retryHandler.requestSentEnabled=true -Dmaven.wagon.rto=30000"
 COPY app/ /build/app/
 # Cache mount keeps the Maven repository between builds: changing a .java file no longer
 # re-downloads the dependency tree.
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B -ntp -f /build/app/pom.xml -DskipTests package
+    timeout --signal=KILL 600 mvn -B -f /build/app/pom.xml -DskipTests package
 
 FROM ${JRE_IMAGE}
 
