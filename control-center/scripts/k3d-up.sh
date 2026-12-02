@@ -12,8 +12,19 @@ if docker compose ps --quiet cc-web 2>/dev/null | grep -q .; then
     fail "the compose stack is running and holds port 8080; run 'bash scripts/down.sh' first"
 fi
 
+# Maven Central and the npm registry throttle shared CI egress IPs (HTTP 429), which
+# would otherwise fail the whole L3 run before the cluster is even created.
 log "building images"
-docker compose build cc-mgmt cc-pg cc-web
+for attempt in 1 2 3; do
+    if docker compose build cc-mgmt cc-pg cc-web; then
+        break
+    fi
+    if [ "$attempt" -eq 3 ]; then
+        fail "image build failed after 3 attempts (see the docker output above)"
+    fi
+    log "image build failed (attempt $attempt/3); retrying in 30s"
+    sleep 30
+done
 
 if k3d cluster list --no-headers 2>/dev/null | awk '{print $1}' | grep -qx "$CLUSTER"; then
     log "cluster $CLUSTER already exists"
