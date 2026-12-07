@@ -37,14 +37,14 @@
 
 | 环节 | 现状（证据） | 差距 |
 |---|---|---|
-| 样本出口 | `pipeline.rs:414-439` 只把 `SampleEvent` 转成 CSV `Event`（丢 `window_id`/`AggKey`）；`ReportSink` 只实现 `AggSink` | 需要样本专用端口，携带 `window_id` + `key_hash` + `ts_offset_ns` + `five_tuple` |
-| 窗口组装 | `report.rs:72-110` 组 window 时 `samples: Vec::new()`（:104）、`truncated: false`（:103） | 合并样本、实现截断 |
-| 写顺序 | `pipeline.rs:234-240` 先写聚合后写样本；`flush_pending` 同样是先 agg 后 sample（:280-290） | 必须先样本后聚合，`ReportSink` 才能在窗关闭时一次持久化「聚合+样本」 |
-| 缓冲 | `ReportQueue` 内存 `VecDeque` 无上限（`report.rs:120-126`），`>> 4MiB` 的单窗口直接整窗丢弃（`report.rs:187-195`） | 改磁盘有界 spool；单窗超限改截断 |
+| 样本出口 | 已由 E8-1 关闭：`probe/src/sink.rs` 的 `ReportSample`/`SampleSink`，pipeline 在窗口关闭点（`report_closed`/`flush_pending`）送出样本，`ReportSink` 实现 `SampleSink` | 已关闭（E8-1，`e92c4c1`） |
+| 窗口组装 | `report.rs` 的 `write_rows` 已 join 样本并实现确定性选取/截断，`truncated`/`sample_dropped` 已按 D2/D3 置位（E8-2） | 已关闭（E8-2） |
+| 写顺序 | pipeline 现在先 samples 后 aggs（`report_closed`/`flush_pending`），`ReportSink` 在窗关闭时一次组装「聚合+样本」 | 已关闭（E8-1） |
+| 缓冲 | 单窗 >4 MiB 整窗丢弃已删除（E8-2 改为截断）；`ReportQueue` 仍是内存 `VecDeque` | 内存 `VecDeque` → 有界磁盘 spool 仍待 E8-3 |
 | 上报循环 | `agent_loop.rs:739-740` 在 `main_loop` 内 `send_batch().await`，重试期间不 pump（离线时 ringbuf 溢出） | 上报与数据面解耦（独立 task 或 select） |
 | 游标 | 内存 `last_window_id`，`GetCursor` 初始化（`agent_loop.rs:441-457`、:864） | 加 spool 删除、rejected 逐窗处理、对账 |
 | 关闭 | `final_report` 在 `attached.shutdown()` 之前（`probe-agent.rs:329-362`），之后 `flush_pending` 写出的窗口永远不会发 | 调整顺序：先 `flush_pending`，再 final report |
-| 控制面 | 已接收 samples 并入库（`AgentControlService.java:291-313`、`ReportRepository.java:102-112`） | 无字段校验/保留策略；`truncated` 存库但无语义校验 |
+| 控制面 | 已接收 samples 并入库（`AgentControlService.java:291-313`、`ReportRepository.java:102-112`） | 无字段校验/保留策略；`truncated` 存库但无语义校验；`truncated`/`sample_dropped` 语义已写入 API §5.5 与 proto 注释（E8-2） |
 | 验收 | `ReportIdempotencyTest.java:60-84` 只断言 1 条 sample | 需补 samples 断言与重放 |
 
 ## 3. 设计决策（建议冻结）
@@ -272,7 +272,7 @@ admit(window):
 | E8-5 | 控制面样本测试 + CHECK 迁移 + E10 验收脚本 | `control-center/*`、`k3d-agent-check.sh` | 1d |
 | E8-6 | 文档收尾（契约 §5.5、计划 :243、backlog 证据） | `docs/*` | 0.5d |
 
-**进度**：E8-1 已完成（分支 `feat/e8-1-sample-reporting`，提交 `e92c4c1`；L0/L1/L2/agent 248 测试 + fmt + clippy 通过），E8-2…E8-6 未开始。
+**进度**：E8-1 已完成（提交 `e92c4c1`）；E8-2 已完成并全绿（分支 `feat/e8-2-sample-truncation`，实现单窗样本选取/截断与 `truncated`/`sample_dropped` 语义）；E8-3/E8-4/E8-5/E8-6 未开始。
 
 ## 10. 待拍板
 

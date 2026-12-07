@@ -19,7 +19,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -28,6 +31,7 @@ use probe::{
     aggregate::{AggRecord, window_start_ns},
     sink::{AggSink, ReportSample, SampleSink},
 };
+use probe_common::ACTION_BLOCK;
 use prost::Message as _;
 
 use crate::{clock::ClockOffset, keyhash, pb};
@@ -37,6 +41,22 @@ pub const MAX_WINDOWS_PER_BATCH: usize = 1_000;
 
 /// §2.7: at most 4 MiB per `ReportWindows` call.
 pub const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// ADR-0005 / §4.3: at most 1000 samples per window, independent of the byte
+/// budget.  Beyond this the samples are truncated deterministically (block rows
+/// first, then ascending `key_hash`) and the window is flagged `truncated`.
+pub const MAX_SAMPLES_PER_WINDOW: usize = 1_000;
+
+/// §4.3: per-window wire budget.  `MAX_BATCH_BYTES` is 4 MiB; leaving a margin
+/// keeps a single large window from consuming an entire batch and from tripping
+/// the control plane's receive limit (§6.4 #17).  Aggregates are kept first,
+/// samples fill the rest, and any omission sets `truncated`.
+pub const MAX_WINDOW_WIRE_BYTES: usize = 3_500_000;
+
+/// Contract: `Sample.five_tuple` is display-only and capped at 128 bytes
+/// (`probe/src/sink.rs` already truncates it; this is the defensive second gate
+/// for samples that arrive from another source).
+const MAX_FIVE_TUPLE_BYTES: usize = 128;
 
 /// Nanoseconds per millisecond, for `WindowReport.window_ms`.
 const NANOS_PER_MS: u64 = 1_000_000;
@@ -57,6 +77,38 @@ pub struct ReportSink {
     samples: SampleStash,
     clock: ClockOffset,
     window_ns: u64,
+    limits: Limits,
+    /// `false` when sample reporting is switched off (`--report-samples=off`):
+    /// an aggregate row then has no sample *by design*, so it must not be
+    /// flagged `sample_dropped`.
+    expect_samples: bool,
+    counters: Counters,
+}
+
+/// Selection limits of one window (see [`MAX_SAMPLES_PER_WINDOW`] and
+/// [`MAX_WINDOW_WIRE_BYTES`]); configurable for tests and the CLI.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    max_samples: usize,
+    max_window_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_samples: MAX_SAMPLES_PER_WINDOW,
+            max_window_bytes: MAX_WINDOW_WIRE_BYTES,
+        }
+    }
+}
+
+/// Defensive-fixup counters, observable so tests can assert that a fixup
+/// happened instead of only that nothing panicked.
+#[derive(Clone, Debug, Default)]
+struct Counters {
+    duplicate_samples: Arc<AtomicU64>,
+    clamped_offsets: Arc<AtomicU64>,
+    truncated_five_tuples: Arc<AtomicU64>,
 }
 
 impl ReportSink {
@@ -68,7 +120,29 @@ impl ReportSink {
             samples: SampleStash::default(),
             clock,
             window_ns,
+            limits: Limits::default(),
+            expect_samples: true,
+            counters: Counters::default(),
         }
+    }
+
+    /// Overrides the per-window selection limits.
+    pub fn with_limits(mut self, max_samples: usize, max_window_bytes: usize) -> Self {
+        self.limits = Limits {
+            max_samples,
+            max_window_bytes,
+        };
+        self.queue.set_max_window_bytes(max_window_bytes);
+        self
+    }
+
+    /// Declares whether samples are expected at all (`--report-samples`).
+    ///
+    /// With `expect_samples = false` the windows carry aggregate rows only and
+    /// their `sample_dropped` flags keep the value reported by the pipeline.
+    pub fn expect_samples(mut self, expect_samples: bool) -> Self {
+        self.expect_samples = expect_samples;
+        self
     }
 
     /// A handle the state machine (or a test) uses to drain the queue.
@@ -79,6 +153,21 @@ impl ReportSink {
     /// A handle to the samples stashed for windows that are not queued yet.
     pub fn samples(&self) -> SampleStash {
         self.samples.clone()
+    }
+
+    /// Samples dropped because `(window_id, key_hash)` was already present.
+    pub fn duplicate_samples(&self) -> u64 {
+        self.counters.duplicate_samples.load(Ordering::Relaxed)
+    }
+
+    /// `ts_offset_ns` values outside `[0, window_ns)` that were clamped.
+    pub fn clamped_offsets(&self) -> u64 {
+        self.counters.clamped_offsets.load(Ordering::Relaxed)
+    }
+
+    /// `five_tuple` strings that exceeded [`MAX_FIVE_TUPLE_BYTES`] and were cut.
+    pub fn truncated_five_tuples(&self) -> u64 {
+        self.counters.truncated_five_tuples.load(Ordering::Relaxed)
     }
 }
 
@@ -141,65 +230,108 @@ impl SampleStash {
     }
 }
 
+/// One aggregate row prepared for deterministic ordering (E8-2).
+struct PreparedRow {
+    window_id: u64,
+    complete: bool,
+    block: bool,
+    key_hash: [u8; 32],
+    aggregate: pb::Aggregate,
+}
+
 impl AggSink for ReportSink {
+    /// Groups `rows` into contract windows and selects what fits the limits.
+    ///
+    /// E8-2 replaces the old "one oversized window is dropped entirely" policy:
+    /// aggregate rows are kept in a deterministic order (block rows first, then
+    /// ascending `key_hash`) until the byte budget is spent, then the samples of
+    /// the kept keys fill the remaining budget in the same order, at most
+    /// `max_samples`.  Any omission sets `truncated`, and a key whose sample was
+    /// dropped for any reason gets `sample_dropped` (§4.3, D2/D3).
     fn write_rows(&mut self, rows: &[AggRecord]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         let window_ms = (self.window_ns / NANOS_PER_MS) as u32;
         // Rows for one window are usually adjacent, but nothing in the pipeline
-        // promises it, so windows are collected by id. The number of distinct
-        // windows per call is tiny (one scan covers one window), so a linear
-        // search beats a map's allocation.
-        let mut windows: Vec<pb::WindowReport> = Vec::new();
-        for row in rows {
-            let window_start_mono = window_start_ns(row.window_id, self.window_ns);
-            let aggregate = pb::Aggregate {
-                key_hash: keyhash::key_hash(&row.key).to_vec(),
-                packets: row.count,
-                // Offsets from the window start, in monotonic nanoseconds: both
-                // sides share the time base, so no clock conversion applies.
-                first_seen_offset_ns: row.first_seen.saturating_sub(window_start_mono),
-                last_seen_offset_ns: row.last_seen.saturating_sub(window_start_mono),
-                sample_dropped: row.sample_dropped,
-                degraded: row.degraded,
-            };
-            match windows.iter_mut().find(|w| w.window_id == row.window_id) {
-                Some(window) => window.aggregates.push(aggregate),
-                None => windows.push(pb::WindowReport {
+        // promises it.  Sort once with an explicit total order -- window id, then
+        // block rows, then key_hash -- so the wire content never depends on the
+        // order the pipeline happened to emit (no HashMap/insertion order; D1).
+        // The key hash is computed once here instead of twice.
+        let mut prepared: Vec<PreparedRow> = rows
+            .iter()
+            .map(|row| {
+                let window_start_mono = window_start_ns(row.window_id, self.window_ns);
+                let key_hash = keyhash::key_hash(&row.key);
+                PreparedRow {
                     window_id: row.window_id,
-                    window_ms,
                     complete: row.window_complete,
-                    // Display value only; alignment uses `window_id` (§9).
-                    window_start: Some(self.clock.timestamp(window_start_mono)),
-                    aggregates: vec![aggregate],
-                    truncated: false,
-                    samples: Vec::new(),
-                }),
-            }
-        }
-        // Join the samples stashed by `write_report_samples`.  A sample whose
-        // `key_hash` has no aggregate row in this window cannot be placed and is
-        // dropped here; E8-2 turns that into the window's `sample_dropped` flag.
-        for window in &mut windows {
-            let stashed = self.samples.take(window.window_id);
-            if stashed.is_empty() {
+                    block: row.key.action == ACTION_BLOCK,
+                    key_hash,
+                    aggregate: pb::Aggregate {
+                        key_hash: key_hash.to_vec(),
+                        packets: row.count,
+                        // Offsets from the window start, in monotonic nanoseconds:
+                        // both sides share the time base, so no clock conversion
+                        // applies.
+                        first_seen_offset_ns: row.first_seen.saturating_sub(window_start_mono),
+                        last_seen_offset_ns: row.last_seen.saturating_sub(window_start_mono),
+                        sample_dropped: row.sample_dropped,
+                        degraded: row.degraded,
+                    },
+                }
+            })
+            .collect();
+        prepared.sort_by(|a, b| {
+            a.window_id
+                .cmp(&b.window_id)
+                .then_with(|| b.block.cmp(&a.block)) // `true` (block) sorts first
+                .then_with(|| a.key_hash.cmp(&b.key_hash))
+        });
+        // Rows of one window are now adjacent, so grouping is a single pass.
+        let mut windows: Vec<pb::WindowReport> = Vec::new();
+        let mut current_window: Option<u64> = None;
+        for prepared in prepared {
+            if current_window == Some(prepared.window_id) {
+                let window = windows.last_mut().expect("current window was pushed");
+                // Defensive de-duplication: aggregation is per key already, but a
+                // repeated row must not double count.  Same key => same hash, so
+                // duplicates are adjacent after the sort.
+                if let Some(last) = window.aggregates.last_mut()
+                    && last.key_hash == prepared.key_hash
+                {
+                    let aggregate = prepared.aggregate;
+                    last.packets = last.packets.saturating_add(aggregate.packets);
+                    last.first_seen_offset_ns = last
+                        .first_seen_offset_ns
+                        .min(aggregate.first_seen_offset_ns);
+                    last.last_seen_offset_ns =
+                        last.last_seen_offset_ns.max(aggregate.last_seen_offset_ns);
+                    last.sample_dropped |= aggregate.sample_dropped;
+                    last.degraded |= aggregate.degraded;
+                    continue;
+                }
+                window.aggregates.push(prepared.aggregate);
                 continue;
             }
-            let keys: HashSet<&[u8]> = window
-                .aggregates
-                .iter()
-                .map(|aggregate| aggregate.key_hash.as_slice())
-                .collect();
-            window.samples = stashed
-                .into_iter()
-                .filter(|sample| keys.contains(sample.key_hash.as_slice()))
-                .map(|sample| pb::Sample {
-                    key_hash: sample.key_hash.to_vec(),
-                    five_tuple: sample.five_tuple,
-                    ts_offset_ns: sample.ts_offset_ns,
-                })
-                .collect();
+            current_window = Some(prepared.window_id);
+            windows.push(pb::WindowReport {
+                window_id: prepared.window_id,
+                window_ms,
+                complete: prepared.complete,
+                // Display value only; alignment uses `window_id` (§9).
+                window_start: Some(
+                    self.clock
+                        .timestamp(window_start_ns(prepared.window_id, self.window_ns)),
+                ),
+                aggregates: vec![prepared.aggregate],
+                truncated: false,
+                samples: Vec::new(),
+            });
+        }
+        for window in &mut windows {
+            let stashed = self.samples.take(window.window_id);
+            self.assemble_window(window, stashed);
         }
         self.queue.extend(windows);
         Ok(())
@@ -210,6 +342,264 @@ impl AggSink for ReportSink {
         // locally that a flush could push out. The state machine's own flush
         // point is `ReportQueue::pop_batch`.
         Ok(())
+    }
+}
+
+impl ReportSink {
+    /// Joins the stashed samples of one window and applies the selection limits.
+    ///
+    /// The budget is accumulated field by field (each row's own `encoded_len`),
+    /// never by re-encoding the whole window per row (that would be O(n^2), §6.4
+    /// #17); a single `encoded_len` re-check at the end proves the invariant.
+    fn assemble_window(&self, window: &mut pb::WindowReport, stashed: Vec<ReportSample>) {
+        let limits = self.limits;
+        // Header size with the worst-case `truncated` flag, so the incremental
+        // accounting below can only over-estimate, never under-estimate.
+        let header = pb::WindowReport {
+            window_id: window.window_id,
+            window_ms: window.window_ms,
+            complete: window.complete,
+            window_start: window.window_start,
+            aggregates: Vec::new(),
+            samples: Vec::new(),
+            truncated: true,
+        }
+        .encoded_len();
+        let mut bytes = header;
+        let mut truncated = false;
+        // 1. Aggregates first: a strict prefix of the deterministic order, so the
+        //    block rows the operator cares about survive a tight budget.
+        let aggregates = std::mem::take(&mut window.aggregates);
+        let mut kept = Vec::with_capacity(aggregates.len());
+        for aggregate in aggregates {
+            let size = aggregate.encoded_len();
+            if bytes + size > limits.max_window_bytes {
+                truncated = true;
+                break;
+            }
+            bytes += size;
+            kept.push(aggregate);
+        }
+        window.aggregates = kept;
+        // A sample is only reportable when its aggregate row was kept: dropping
+        // an aggregate and keeping its sample would make the window contradict
+        // itself (§4.3 #4).
+        let kept_keys: HashSet<Vec<u8>> = window
+            .aggregates
+            .iter()
+            .map(|aggregate| aggregate.key_hash.clone())
+            .collect();
+        // 2. Samples: defensive de-duplication (first one wins), orphan removal,
+        //    deterministic order (block first, then ascending key_hash), then the
+        //    count and byte limits.
+        let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(stashed.len());
+        let mut candidates: Vec<ReportSample> = Vec::with_capacity(stashed.len());
+        for sample in stashed {
+            if !seen.insert(sample.key_hash) {
+                self.counters
+                    .duplicate_samples
+                    .fetch_add(1, Ordering::Relaxed);
+                log::debug!(
+                    "window {}: dropping a duplicate sample for key {}",
+                    window.window_id,
+                    hex(&sample.key_hash)
+                );
+                continue;
+            }
+            if !kept_keys.contains(sample.key_hash.as_slice()) {
+                // No aggregate row: the pipeline never aggregated this key (or
+                // the row was truncated away).  That is not a sample loss the
+                // control plane can act on, and it is not truncation either.
+                continue;
+            }
+            candidates.push(sample);
+        }
+        candidates.sort_by(|a, b| {
+            b.block
+                .cmp(&a.block)
+                .then_with(|| a.key_hash.cmp(&b.key_hash))
+        });
+        let mut samples: Vec<pb::Sample> = Vec::with_capacity(candidates.len());
+        let mut reported: HashSet<Vec<u8>> = HashSet::with_capacity(candidates.len());
+        for sample in candidates {
+            if samples.len() >= limits.max_samples {
+                truncated = true;
+                break;
+            }
+            // Defensive fixups: the eBPF side should already satisfy these, but a
+            // bad value must not panic or poison the window (§4.3 #7).
+            let five_tuple =
+                truncate_five_tuple(&sample.five_tuple, &self.counters.truncated_five_tuples);
+            let ts_offset_ns = clamp_offset(
+                sample.ts_offset_ns,
+                self.window_ns,
+                &self.counters.clamped_offsets,
+            );
+            let out = pb::Sample {
+                // `ReportSample.key_hash` is `[u8; 32]`, so the 32-byte contract
+                // is enforced by the type.
+                key_hash: sample.key_hash.to_vec(),
+                five_tuple,
+                ts_offset_ns,
+            };
+            let size = out.encoded_len();
+            if bytes + size > limits.max_window_bytes {
+                truncated = true;
+                break;
+            }
+            bytes += size;
+            reported.insert(out.key_hash.clone());
+            samples.push(out);
+        }
+        window.samples = samples;
+        // 3. Flags (D2/D3).  `truncated` means the window is a *selection* of
+        //    what the pipeline produced: an aggregate or a sample was omitted for
+        //    a count/byte limit.  An orphan sample and `--report-samples=off` are
+        //    not truncation.
+        window.truncated = truncated;
+        if self.expect_samples {
+            // A key whose sample is missing for *any* reason is marked, so the
+            // control plane can tell "not sampled" from "sampled but not
+            // reported".  A sample cut by the limits above lands here too.
+            for aggregate in &mut window.aggregates {
+                if !reported.contains(aggregate.key_hash.as_slice()) {
+                    aggregate.sample_dropped = true;
+                }
+            }
+        }
+        let final_size = window.encoded_len();
+        if final_size > limits.max_window_bytes {
+            // The incremental accounting is conservative; this is the hard
+            // guarantee and the last line of defence (§6.4 #17).
+            log::warn!(
+                "window {}: {final_size} bytes exceeds the {}-byte window budget after selection; re-truncating",
+                window.window_id,
+                limits.max_window_bytes
+            );
+            truncate_window(window, limits.max_window_bytes);
+        }
+    }
+}
+
+/// Clamps a sample offset into `[0, window_ns)`, counting the fixup.
+fn clamp_offset(offset: u64, window_ns: u64, counter: &AtomicU64) -> u64 {
+    if offset < window_ns {
+        return offset;
+    }
+    counter.fetch_add(1, Ordering::Relaxed);
+    let clamped = window_ns.saturating_sub(1);
+    log::warn!("sample ts_offset_ns {offset} outside [0, {window_ns}); clamped to {clamped}");
+    clamped
+}
+
+/// Caps `five_tuple` at [`MAX_FIVE_TUPLE_BYTES`], cutting on a char boundary so
+/// the string stays valid UTF-8.
+fn truncate_five_tuple(five_tuple: &str, counter: &AtomicU64) -> String {
+    if five_tuple.len() <= MAX_FIVE_TUPLE_BYTES {
+        return five_tuple.to_owned();
+    }
+    let mut end = MAX_FIVE_TUPLE_BYTES;
+    while !five_tuple.is_char_boundary(end) {
+        end -= 1;
+    }
+    counter.fetch_add(1, Ordering::Relaxed);
+    log::warn!(
+        "sample five_tuple of {} bytes truncated to {end} bytes",
+        five_tuple.len()
+    );
+    five_tuple[..end].to_owned()
+}
+
+/// Short hex rendering of a key hash for log lines.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+/// Enforces the per-window byte budget as a last resort: aggregates are kept
+/// before samples and only tails are dropped.  Used for windows queued before a
+/// limit changed (and by `pop_batch` for anything that was pushed directly).
+fn truncate_window(window: &mut pb::WindowReport, limit: usize) {
+    if window.encoded_len() <= limit {
+        return;
+    }
+    window.truncated = true;
+    let had_samples = !window.samples.is_empty();
+    // Samples whose aggregate row is missing cannot be reported; remove them
+    // before fitting so the two lists stay consistent.
+    let kept_keys: HashSet<Vec<u8>> = window
+        .aggregates
+        .iter()
+        .map(|aggregate| aggregate.key_hash.clone())
+        .collect();
+    let mut samples = std::mem::take(&mut window.samples);
+    samples.retain(|sample| kept_keys.contains(&sample.key_hash));
+    window.samples = samples;
+    // Header = current size minus every row, then fit aggregates first.
+    let aggregate_sizes: Vec<usize> = window
+        .aggregates
+        .iter()
+        .map(|aggregate| aggregate.encoded_len())
+        .collect();
+    let sample_sizes: Vec<usize> = window
+        .samples
+        .iter()
+        .map(|sample| sample.encoded_len())
+        .collect();
+    let mut bytes = window.encoded_len()
+        - aggregate_sizes.iter().sum::<usize>()
+        - sample_sizes.iter().sum::<usize>();
+    let mut kept_aggregates = 0usize;
+    for size in &aggregate_sizes {
+        if bytes + size > limit {
+            break;
+        }
+        bytes += size;
+        kept_aggregates += 1;
+    }
+    window.aggregates.truncate(kept_aggregates);
+    let kept_keys: HashSet<Vec<u8>> = window
+        .aggregates
+        .iter()
+        .map(|aggregate| aggregate.key_hash.clone())
+        .collect();
+    window
+        .samples
+        .retain(|sample| kept_keys.contains(&sample.key_hash));
+    let mut kept_samples = 0usize;
+    for sample in &window.samples {
+        let size = sample.encoded_len();
+        if bytes + size > limit {
+            break;
+        }
+        bytes += size;
+        kept_samples += 1;
+    }
+    window.samples.truncate(kept_samples);
+    if had_samples {
+        let reported: HashSet<Vec<u8>> = window
+            .samples
+            .iter()
+            .map(|sample| sample.key_hash.clone())
+            .collect();
+        for aggregate in &mut window.aggregates {
+            if !reported.contains(&aggregate.key_hash) {
+                aggregate.sample_dropped = true;
+            }
+        }
+    }
+    if window.encoded_len() > limit {
+        // A header larger than the budget cannot be sent at all; lose the rows
+        // (and keep the visible `truncated` tombstone) rather than looping.
+        log::error!(
+            "window {} cannot fit the {limit}-byte budget; dropping all rows",
+            window.window_id
+        );
+        window.aggregates.clear();
+        window.samples.clear();
     }
 }
 
@@ -228,9 +618,24 @@ impl SampleSink for ReportSink {
 /// Shared, ordered queue of windows waiting to be reported.
 ///
 /// Cloneable and `Send + Sync`: the probe thread writes, the agent loop drains.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ReportQueue {
     queue: Arc<Mutex<VecDeque<pb::WindowReport>>>,
+    /// §4.3/D2: per-window byte budget, shared with [`ReportSink`] so a window
+    /// queued before a limit change is still cut to the current budget.
+    max_window_bytes: Arc<AtomicUsize>,
+    /// Windows that had to be shortened in `pop_batch` (last-resort path).
+    truncated_windows: Arc<AtomicU64>,
+}
+
+impl Default for ReportQueue {
+    fn default() -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            max_window_bytes: Arc::new(AtomicUsize::new(MAX_WINDOW_WIRE_BYTES)),
+            truncated_windows: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 impl ReportQueue {
@@ -246,6 +651,17 @@ impl ReportQueue {
     /// Largest queued window id, if any.
     pub fn max_window_id(&self) -> Option<u64> {
         self.lock().back().map(|w| w.window_id)
+    }
+
+    /// Sets the per-window byte budget used by [`ReportQueue::pop_batch`].
+    pub fn set_max_window_bytes(&self, bytes: usize) {
+        self.max_window_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Windows shortened by [`ReportQueue::pop_batch`] because they did not fit
+    /// the per-window budget (should stay at 0 on the normal path).
+    pub fn truncated_windows(&self) -> u64 {
+        self.truncated_windows.load(Ordering::Relaxed)
     }
 
     /// Appends windows in order.
@@ -278,28 +694,34 @@ impl ReportQueue {
     /// Takes the next batch, respecting §2.7.
     ///
     /// A window is never split: a batch stops *before* the window that would
-    /// overflow either limit, and the next call picks it up. A single window
-    /// that is already larger than the byte limit can never be sent, so it is
-    /// dropped with an error instead of being retried forever (§2.7 has no
-    /// other remedy; the control plane would answer `report.batch_too_large`
-    /// to every attempt).
+    /// overflow either limit, and the next call picks it up.  A single window
+    /// that exceeds the per-window budget is **never dropped** (E8-2): it is cut
+    /// down to the budget with the same aggregate-first rule as `ReportSink`,
+    /// flagged `truncated`, logged and counted, so the rest of the window still
+    /// reaches the control plane instead of being lost and retried forever.
     pub fn pop_batch(&self) -> Option<pb::ReportWindowsRequest> {
         let mut queue = self.lock();
         if queue.is_empty() {
             return None;
         }
+        // A window must fit one call: the per-window budget wins over a custom
+        // `--report-max-window-bytes` larger than the batch limit.
+        let window_limit = self
+            .max_window_bytes
+            .load(Ordering::Relaxed)
+            .min(MAX_BATCH_BYTES);
         let mut windows: Vec<pb::WindowReport> = Vec::new();
         let mut bytes = 0usize;
-        while let Some(front) = queue.front() {
-            let size = front.encoded_len();
-            if size > MAX_BATCH_BYTES {
-                let dropped = queue.pop_front().expect("front() just saw it");
-                log::error!(
-                    "dropping window {}: {} bytes exceeds the {MAX_BATCH_BYTES}-byte report limit",
-                    dropped.window_id,
-                    size
+        while let Some(mut size) = queue.front().map(prost::Message::encoded_len) {
+            if size > window_limit {
+                let window = queue.front_mut().expect("front() just saw it");
+                truncate_window(window, window_limit);
+                self.truncated_windows.fetch_add(1, Ordering::Relaxed);
+                size = window.encoded_len();
+                log::warn!(
+                    "window {}: exceeded the {window_limit}-byte window budget; truncated to {size} bytes before sending",
+                    window.window_id
                 );
-                continue;
             }
             if !windows.is_empty()
                 && (windows.len() >= MAX_WINDOWS_PER_BATCH || bytes + size > MAX_BATCH_BYTES)
@@ -310,8 +732,8 @@ impl ReportQueue {
             windows.push(queue.pop_front().expect("front() just saw it"));
         }
         if windows.is_empty() {
-            // Everything left was oversized; try again next round with
-            // whatever arrives in between rather than returning an empty call.
+            // Not reachable with the truncation above; kept as a guard so an
+            // empty request can never be sent.
             return None;
         }
         Some(pb::ReportWindowsRequest { windows })
@@ -338,10 +760,23 @@ mod tests {
         key
     }
 
-    fn row(window_id: u64, seed: u8) -> AggRecord {
+    /// A distinct key per `n` (the `u8` helper only covers 256 values).
+    fn key_n(n: u16) -> AggKey {
+        let mut key = AggKey::default();
+        key.dst_addr[0] = n as u8;
+        key.dst_addr[1] = (n >> 8) as u8;
+        key
+    }
+
+    fn block_key(mut key: AggKey) -> AggKey {
+        key.action = ACTION_BLOCK;
+        key
+    }
+
+    fn row_of(window_id: u64, key: AggKey) -> AggRecord {
         AggRecord {
             window_id,
-            key: key(seed),
+            key,
             count: 3,
             first_seen: window_id * 1_000_000_000 + 10,
             last_seen: window_id * 1_000_000_000 + 900,
@@ -349,6 +784,14 @@ mod tests {
             degraded: false,
             window_complete: true,
         }
+    }
+
+    fn row(window_id: u64, seed: u8) -> AggRecord {
+        row_of(window_id, key(seed))
+    }
+
+    fn block_row(window_id: u64, seed: u8) -> AggRecord {
+        row_of(window_id, block_key(key(seed)))
     }
 
     fn sink() -> ReportSink {
@@ -415,16 +858,22 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_window_is_dropped_and_the_rest_survives() {
+    fn an_oversized_window_is_truncated_not_dropped() {
         let queue = ReportQueue::default();
         queue.push(pb::WindowReport {
             window_id: 1,
             ..Default::default()
         });
-        // One sample whose string alone blows the 4 MiB limit.
+        // One sample whose string alone blows the per-window budget: E8-2 keeps
+        // the aggregate, drops the sample, flags the window and does not lose it.
         queue.push(pb::WindowReport {
             window_id: 2,
+            aggregates: vec![pb::Aggregate {
+                key_hash: vec![7; 32],
+                ..Default::default()
+            }],
             samples: vec![pb::Sample {
+                key_hash: vec![7; 32],
                 five_tuple: "x".repeat(MAX_BATCH_BYTES + 1),
                 ..Default::default()
             }],
@@ -435,9 +884,16 @@ mod tests {
             ..Default::default()
         });
 
-        let batch = queue.pop_batch().expect("the healthy windows");
+        let batch = queue.pop_batch().expect("all three windows");
         let ids: Vec<u64> = batch.windows.iter().map(|w| w.window_id).collect();
-        assert_eq!(ids, vec![1, 3], "window 2 is dropped, not retried");
+        assert_eq!(ids, vec![1, 2, 3], "window 2 is truncated, not dropped");
+        let window = &batch.windows[1];
+        assert!(window.truncated, "the sample was omitted for the budget");
+        assert_eq!(window.aggregates.len(), 1, "the aggregate always wins");
+        assert!(window.aggregates[0].sample_dropped);
+        assert!(window.samples.is_empty());
+        assert!(window.encoded_len() <= MAX_WINDOW_WIRE_BYTES);
+        assert_eq!(queue.truncated_windows(), 1);
         assert!(queue.is_empty());
     }
 
@@ -498,7 +954,11 @@ mod tests {
         assert_eq!(window.samples[0].key_hash, first.to_vec());
         assert_eq!(window.samples[0].ts_offset_ns, 42);
         assert_eq!(window.samples[0].five_tuple, "10.0.0.1:1 -> 10.0.0.2:2 tcp");
-        assert!(!window.truncated, "E8-2 owns truncation");
+        assert!(!window.truncated, "an orphan sample is not truncation");
+        assert!(
+            !window.aggregates[0].sample_dropped,
+            "the aggregate's sample was reported"
+        );
         assert!(sink.samples().is_empty(), "nothing left stashed");
     }
 
@@ -528,11 +988,212 @@ mod tests {
     }
 
     #[test]
-    fn rows_without_samples_keep_an_empty_sample_list() {
+    fn rows_without_samples_mark_sample_dropped() {
         let mut sink = sink();
         AggSink::write_rows(&mut sink, &[row(2, 1)]).expect("write_rows");
         let batch = sink.queue().pop_batch().expect("one batch");
         assert!(batch.windows[0].samples.is_empty());
-        assert!(!batch.windows[0].truncated);
+        assert!(
+            batch.windows[0].aggregates[0].sample_dropped,
+            "D3: a missing sample is flagged whatever the reason"
+        );
+        assert!(
+            !batch.windows[0].truncated,
+            "missing samples are not truncation"
+        );
+    }
+
+    #[test]
+    fn samples_are_sorted_block_first_and_deduplicated() {
+        let mut sink = sink();
+        let pass = key(2);
+        let block = block_key(key(1));
+        let pass_hash = keyhash::key_hash(&pass);
+        let block_hash = keyhash::key_hash(&block);
+        // Written in an order that is neither block-first nor duplicate-free.
+        SampleSink::write_report_samples(
+            &mut sink,
+            &[
+                report_sample(5, pass_hash, "pass"),
+                report_sample(5, block_hash, "block"),
+                report_sample(5, pass_hash, "duplicate"),
+            ],
+        )
+        .expect("write_report_samples");
+        AggSink::write_rows(&mut sink, &[row_of(5, pass), row_of(5, block)]).expect("write_rows");
+        let batch = sink.queue().pop_batch().expect("one batch");
+        let window = &batch.windows[0];
+        let tuples: Vec<&str> = window
+            .samples
+            .iter()
+            .map(|sample| sample.five_tuple.as_str())
+            .collect();
+        assert_eq!(tuples, vec!["block", "pass"], "block first, one per key");
+        assert_eq!(sink.duplicate_samples(), 1);
+        assert!(!window.truncated);
+    }
+
+    #[test]
+    fn more_than_max_samples_are_truncated_deterministically() {
+        let build = || {
+            let mut sink = sink();
+            let rows: Vec<AggRecord> = (0..=MAX_SAMPLES_PER_WINDOW as u16)
+                .map(|n| row_of(11, key_n(n)))
+                .collect();
+            let samples: Vec<ReportSample> = rows
+                .iter()
+                .map(|row| report_sample(11, keyhash::key_hash(&row.key), "tcp"))
+                .collect();
+            SampleSink::write_report_samples(&mut sink, &samples).expect("write_report_samples");
+            AggSink::write_rows(&mut sink, &rows).expect("write_rows");
+            let batch = sink.queue().pop_batch().expect("one batch");
+            batch.windows[0].clone()
+        };
+        let window = build();
+        assert_eq!(window.samples.len(), MAX_SAMPLES_PER_WINDOW);
+        assert!(window.truncated, "a sample was omitted for the count limit");
+        assert_eq!(window.aggregates.len(), MAX_SAMPLES_PER_WINDOW + 1);
+        let reported: HashSet<Vec<u8>> = window
+            .samples
+            .iter()
+            .map(|sample| sample.key_hash.clone())
+            .collect();
+        let without_sample: Vec<&pb::Aggregate> = window
+            .aggregates
+            .iter()
+            .filter(|aggregate| !reported.contains(&aggregate.key_hash))
+            .collect();
+        assert_eq!(without_sample.len(), 1);
+        assert!(without_sample[0].sample_dropped);
+        assert!(window.encoded_len() <= MAX_WINDOW_WIRE_BYTES);
+        // The same input produces the same selection: no map/insertion order.
+        assert_eq!(window, build());
+    }
+
+    #[test]
+    fn aggregate_byte_budget_keeps_block_rows_and_drops_the_tail() {
+        // A budget that fits only a part of the block rows; the pass rows come
+        // later in the deterministic order and must be the ones dropped.
+        let mut sink = sink().with_limits(MAX_SAMPLES_PER_WINDOW, 400);
+        let mut rows: Vec<AggRecord> = (0..10).map(|n| block_row(3, n)).collect();
+        rows.extend((0..10).map(|n| row(3, n)));
+        let samples: Vec<ReportSample> = rows
+            .iter()
+            .map(|row| report_sample(3, keyhash::key_hash(&row.key), "tcp"))
+            .collect();
+        SampleSink::write_report_samples(&mut sink, &samples).expect("write_report_samples");
+        AggSink::write_rows(&mut sink, &rows).expect("write_rows");
+        let batch = sink.queue().pop_batch().expect("one batch");
+        let window = &batch.windows[0];
+        assert!(window.truncated, "aggregates were omitted for the budget");
+        assert!(!window.aggregates.is_empty());
+        assert!(window.encoded_len() <= 400);
+        let block_hashes: HashSet<Vec<u8>> = (0..10)
+            .map(|n| keyhash::key_hash(&block_key(key(n))).to_vec())
+            .collect();
+        assert!(
+            window
+                .aggregates
+                .iter()
+                .all(|aggregate| block_hashes.contains(&aggregate.key_hash)),
+            "block rows win the budget"
+        );
+        let kept: HashSet<Vec<u8>> = window
+            .aggregates
+            .iter()
+            .map(|aggregate| aggregate.key_hash.clone())
+            .collect();
+        assert!(
+            window
+                .samples
+                .iter()
+                .all(|sample| kept.contains(&sample.key_hash)),
+            "a truncated aggregate must not leave its sample behind"
+        );
+        assert!(window.samples.len() < 20);
+        assert!(window.aggregates.iter().all(|aggregate| {
+            aggregate.sample_dropped
+                || window
+                    .samples
+                    .iter()
+                    .any(|sample| sample.key_hash == aggregate.key_hash)
+        }));
+    }
+
+    #[test]
+    fn sample_byte_budget_drops_samples_and_flags_the_aggregates() {
+        // 3 aggregates fit, then only one ~100-byte sample fits.
+        let mut sink = sink().with_limits(MAX_SAMPLES_PER_WINDOW, 330);
+        let rows: Vec<AggRecord> = (0..3).map(|n| row(9, n)).collect();
+        let filler = "t".repeat(100);
+        let samples: Vec<ReportSample> = rows
+            .iter()
+            .map(|row| report_sample(9, keyhash::key_hash(&row.key), &filler))
+            .collect();
+        SampleSink::write_report_samples(&mut sink, &samples).expect("write_report_samples");
+        AggSink::write_rows(&mut sink, &rows).expect("write_rows");
+        let batch = sink.queue().pop_batch().expect("one batch");
+        let window = &batch.windows[0];
+        assert!(window.truncated, "samples were omitted for the budget");
+        assert_eq!(window.samples.len(), 1);
+        assert_eq!(window.aggregates.len(), 3);
+        assert_eq!(
+            window
+                .aggregates
+                .iter()
+                .filter(|aggregate| aggregate.sample_dropped)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn sample_reporting_off_never_marks_sample_dropped() {
+        let mut sink = sink().expect_samples(false);
+        AggSink::write_rows(&mut sink, &[row(2, 1), row(2, 2)]).expect("write_rows");
+        let batch = sink.queue().pop_batch().expect("one batch");
+        let window = &batch.windows[0];
+        assert!(window.samples.is_empty());
+        assert!(!window.truncated, "--report-samples=off is not truncation");
+        assert!(
+            window
+                .aggregates
+                .iter()
+                .all(|aggregate| !aggregate.sample_dropped),
+            "samples are absent by design, not dropped"
+        );
+    }
+
+    #[test]
+    fn out_of_range_ts_offsets_are_clamped_not_panicking() {
+        let mut sink = sink();
+        let digest = keyhash::key_hash(&key(1));
+        SampleSink::write_report_samples(
+            &mut sink,
+            &[ReportSample {
+                window_id: 7,
+                key_hash: digest,
+                ts_offset_ns: u64::MAX,
+                five_tuple: "a -> b tcp".to_owned(),
+                block: false,
+            }],
+        )
+        .expect("write_report_samples");
+        AggSink::write_rows(&mut sink, &[row(7, 1)]).expect("write_rows");
+        let batch = sink.queue().pop_batch().expect("one batch");
+        assert_eq!(batch.windows[0].samples[0].ts_offset_ns, 999_999_999);
+        assert_eq!(sink.clamped_offsets(), 1);
+    }
+
+    #[test]
+    fn oversized_five_tuples_are_truncated_to_128_bytes() {
+        let mut sink = sink();
+        let digest = keyhash::key_hash(&key(1));
+        SampleSink::write_report_samples(&mut sink, &[report_sample(4, digest, &"f".repeat(200))])
+            .expect("write_report_samples");
+        AggSink::write_rows(&mut sink, &[row(4, 1)]).expect("write_rows");
+        let batch = sink.queue().pop_batch().expect("one batch");
+        assert_eq!(batch.windows[0].samples[0].five_tuple.len(), 128);
+        assert_eq!(sink.truncated_five_tuples(), 1);
     }
 }

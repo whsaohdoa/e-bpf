@@ -33,14 +33,16 @@ use agent::{
     client::tonic::{ClientConfig, TonicClient},
     clock::ClockOffset,
     driver::{AttachedProbe, DataPlane},
-    report::{ReportQueue, ReportSink},
+    report::{
+        MAX_BATCH_BYTES, MAX_SAMPLES_PER_WINDOW, MAX_WINDOW_WIRE_BYTES, ReportQueue, ReportSink,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use probe::{
     aggregate::{Clock, NANOS_PER_MS},
     driver::{ProbeOptions, wall_clock},
-    sink::{AggSink, NullSink, SampleSink, Sink, SinkKind, TeeAggSink},
+    sink::{AggSink, NullSampleSink, NullSink, SampleSink, Sink, SinkKind, TeeAggSink},
 };
 use probe_common::{ACTION_PASS, CONFIG_VERSION, ProbeConfig};
 use sha2::{Digest, Sha256};
@@ -150,6 +152,52 @@ struct Opt {
         value_name = "MS"
     )]
     scan_ms: u64,
+
+    /// Report samples to the control plane (`on`) or only aggregate windows
+    /// (`off`, which makes the pipeline skip sample conversion too).
+    #[arg(
+        long,
+        env = "PROBE_AGENT_REPORT_SAMPLES",
+        default_value_t = ReportSamples::On,
+        value_enum,
+        value_name = "on|off"
+    )]
+    report_samples: ReportSamples,
+
+    /// Maximum samples per reported window; the first 1000 in block/`key_hash`
+    /// order are sent and the window is marked `truncated` beyond that.
+    #[arg(
+        long,
+        env = "PROBE_AGENT_MAX_SAMPLES_PER_WINDOW",
+        default_value_t = MAX_SAMPLES_PER_WINDOW,
+        value_name = "N"
+    )]
+    max_samples_per_window: usize,
+
+    /// Maximum wire bytes of one reported window (aggregates first, then
+    /// samples).  Must not exceed the 4 MiB batch limit.
+    #[arg(
+        long,
+        env = "PROBE_AGENT_REPORT_MAX_WINDOW_BYTES",
+        default_value_t = MAX_WINDOW_WIRE_BYTES,
+        value_name = "BYTES"
+    )]
+    report_max_window_bytes: usize,
+}
+
+/// `--report-samples`: whether the sample port is forwarded (§4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReportSamples {
+    /// Forward samples to the control plane (default).
+    On,
+    /// Report aggregate windows only.
+    Off,
+}
+
+impl ReportSamples {
+    fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
 }
 
 /// The validated command line: paths turned into bytes, defaults resolved.
@@ -166,6 +214,9 @@ struct Settings {
     grace_ns: u64,
     flush_ms: u64,
     scan_ms: u64,
+    report_samples: bool,
+    max_samples_per_window: usize,
+    report_max_window_bytes: usize,
 }
 
 impl Opt {
@@ -193,6 +244,18 @@ impl Opt {
         if self.scan_ms == 0 {
             bail!("--scan-ms must be greater than zero");
         }
+        if self.max_samples_per_window == 0 {
+            bail!("--max-samples-per-window must be greater than zero");
+        }
+        if self.report_max_window_bytes == 0 {
+            bail!("--report-max-window-bytes must be greater than zero");
+        }
+        if self.report_max_window_bytes > MAX_BATCH_BYTES {
+            bail!(
+                "--report-max-window-bytes ({}) must not exceed the batch limit ({MAX_BATCH_BYTES})",
+                self.report_max_window_bytes
+            );
+        }
         if self.iface.trim().is_empty() {
             bail!("--iface must not be empty");
         }
@@ -216,6 +279,9 @@ impl Opt {
             grace_ns: self.grace_ms * NANOS_PER_MS,
             flush_ms: self.flush_ms,
             scan_ms: self.scan_ms,
+            report_samples: self.report_samples.is_on(),
+            max_samples_per_window: self.max_samples_per_window,
+            report_max_window_bytes: self.report_max_window_bytes,
         })
     }
 }
@@ -380,18 +446,33 @@ type Sinks = (
 ///
 /// The report sink is always built: without `--csv-dir` it is the aggregate
 /// sink, with `--csv-dir` the CSV aggregate writer and the report sink both
-/// receive every window (a [`TeeAggSink`]), and the report sink additionally
-/// receives the samples through the sample port (§5.5, D9).  The CSV sample sink
-/// is only created when `--csv-dir` is set; otherwise samples are discarded.
+/// receive every window (a [`TeeAggSink`]).  The report sink also receives the
+/// samples through the sample port (§5.5, D9) unless `--report-samples=off`,
+/// which plugs [`NullSampleSink`] so the pipeline skips the conversion work and
+/// the windows are reported as aggregates only.
 fn build_sinks(
     settings: &Settings,
     options: &ProbeOptions,
     report_clock: &ClockOffset,
     clock: Clock,
 ) -> Result<Sinks> {
-    let report = ReportSink::new(*report_clock, settings.window_ns);
+    let report = ReportSink::new(*report_clock, settings.window_ns)
+        .with_limits(
+            settings.max_samples_per_window,
+            settings.report_max_window_bytes,
+        )
+        .expect_samples(settings.report_samples);
     let queue = report.queue();
-    let samples: Box<dyn SampleSink + Send> = Box::new(report.clone());
+    let samples: Box<dyn SampleSink + Send> = if settings.report_samples {
+        Box::new(report.clone())
+    } else {
+        Box::new(NullSampleSink)
+    };
+    let sample_mode = if settings.report_samples {
+        "with samples"
+    } else {
+        "aggregates only"
+    };
     match &settings.csv_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)
@@ -399,7 +480,7 @@ fn build_sinks(
             let sink = options.create_sink()?;
             let agg_sink = options.create_agg_sink(settings.bootstrap_config(), clock)?;
             log::info!(
-                "writing samples to {} and aggregates to {}, and reporting windows to '{}'",
+                "writing samples to {} and aggregates to {}, and reporting windows ({sample_mode}) to '{}'",
                 options.out.display(),
                 options.agg_out.display(),
                 settings.endpoint
@@ -413,7 +494,7 @@ fn build_sinks(
         }
         None => {
             log::info!(
-                "discarding samples and reporting aggregate windows to '{}'",
+                "reporting windows ({sample_mode}) to '{}'",
                 settings.endpoint
             );
             Ok((Box::new(NullSink), Box::new(report), samples, queue))

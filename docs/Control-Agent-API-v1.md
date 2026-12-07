@@ -407,7 +407,12 @@ message WindowReport {
   // monotonic offset). For display only; alignment always uses window_id.
   google.protobuf.Timestamp window_start = 4;
   repeated Aggregate aggregates = 5;
-  // Set only if the agent had to truncate this window to fit the batch limit.
+  // Set when the agent omitted at least one aggregate row or sample from this
+  // window to stay within the per-window wire byte budget or batch limits. Not
+  // set for orphan samples (no matching aggregate key in this window) or when
+  // sample reporting is locally disabled (`--report-samples=off`).
+  // `truncated = true` with no aggregates means the agent explicitly declares
+  // the window's data was dropped (tombstone/gap, used from E8-3 on).
   bool truncated = 6;
   repeated Sample samples = 7;
 }
@@ -421,7 +426,9 @@ message Aggregate {
   uint64 first_seen_offset_ns = 3;
   // AggValue.last_seen relative to window_id * window_ms.
   uint64 last_seen_offset_ns = 4;
-  // AggValue.sample_dropped
+  // AggValue.sample_dropped: the sample for this key is missing for any reason
+  // (kernel or userspace loss, in-window truncation, spool eviction). Unrelated
+  // to `degraded`, which only reports classification degradation.
   bool sample_dropped = 5;
   // AggValue.degraded (classification degraded, unrelated to ack.degraded_features)
   bool degraded = 6;
@@ -545,6 +552,9 @@ message ConfigNotification {
 - `window_id` 早于控制面游标超过 1000 的窗口 → 丢弃并记 `report.window_too_old`（防止宿主重启回零后覆盖上一段运行的同号数据，见 §5.5.1）。
 - 响应里的 `last_window_id` 是已提交的最大窗口号，agent 用它推进游标，不必额外调 `GetCursor`。
 - `accepted + duplicates + rejected` 必须等于提交的窗口数；不等说明控制面丢行，agent 记日志。
+- `truncated`：只表示 agent 为满足**单窗线上字节预算（3,500,000 字节）或批上限**，在本窗略去了至少一条聚合行或样本。因「样本 `key_hash` 不在本窗聚合集合中」而丢弃的孤儿样本**不计入**（不是预算截断）；本地显式关闭样本上报（`--report-samples=off`）也**不计入**。截断时聚合优先保留（block 优先、同组按 `key_hash` 升序），再按同一顺序配样本；聚合被略去的 key，其样本一并丢弃；每 `(window_id, key_hash)` 至多 1 条样本，每窗样本上限 1000。控制面 4 MiB 收包上限是**批级**上限，不是单窗上限。
+- `truncated=true` 且 `aggregates` 为空：agent 主动声明该窗口的数据被丢弃（墓碑/缺口，E8-3 使用），用于区分「没流量」与「agent 丢数据」。
+- `sample_dropped`：该聚合 key 的样本缺失，覆盖**任意原因**——内核 ringbuf 丢、userspace 丢、窗口内截断、spool 淘汰。它与 `degraded` 无关：`degraded` 只表示分类降级，不用于表达样本丢失。`--report-samples=off` 时不因「有意不报样本」而置位，只透传内核/管线已观测到的 `sample_dropped`。
 
 #### 5.5.1 已知局限：宿主重启后窗口号回零
 

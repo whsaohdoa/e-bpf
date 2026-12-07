@@ -249,7 +249,12 @@ message WindowReport {
   // monotonic offset). For display only; alignment always uses window_id.
   google.protobuf.Timestamp window_start = 4;
   repeated Aggregate aggregates = 5;
-  // Set only if the agent had to truncate this window to fit the batch limit.
+  // Set when the agent omitted at least one aggregate row or sample from this
+  // window to stay within the per-window wire byte budget or batch limits. Not
+  // set for orphan samples (no matching aggregate key in this window) or when
+  // sample reporting is locally disabled (`--report-samples=off`).
+  // `truncated = true` with no aggregates means the agent explicitly declares
+  // the window's data was dropped (tombstone/gap, used from E8-3 on).
   bool truncated = 6;
   repeated Sample samples = 7;
 }
@@ -263,7 +268,9 @@ message Aggregate {
   uint64 first_seen_offset_ns = 3;
   // AggValue.last_seen relative to window_id * window_ms.
   uint64 last_seen_offset_ns = 4;
-  // AggValue.sample_dropped
+  // AggValue.sample_dropped: the sample for this key is missing for any reason
+  // (kernel or userspace loss, in-window truncation, spool eviction). Unrelated
+  // to `degraded`, which only reports classification degradation.
   bool sample_dropped = 5;
   // AggValue.degraded (classification degraded, unrelated to ack.degraded_features)
   bool degraded = 6;

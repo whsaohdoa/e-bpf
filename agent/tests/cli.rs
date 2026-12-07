@@ -69,6 +69,9 @@ fn help_lists_the_contract_flags_and_exits_successfully() {
         "--grace-ms",
         "--flush-ms",
         "--scan-ms",
+        "--report-samples",
+        "--max-samples-per-window",
+        "--report-max-window-bytes",
     ] {
         assert!(
             stdout.contains(flag),
@@ -78,6 +81,54 @@ fn help_lists_the_contract_flags_and_exits_successfully() {
     assert!(
         stdout.contains("https://127.0.0.1:9090"),
         "--control-endpoint's default must be visible:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("3500000"),
+        "--report-max-window-bytes' default must be visible:\n{stdout}"
+    );
+}
+
+#[test]
+fn report_samples_accepts_on_and_off_and_rejects_anything_else() {
+    let dir = scratch("samples");
+    let placeholders = [
+        "--ca".to_owned(),
+        dir.join("ca.pem").display().to_string(),
+        "--cert".to_owned(),
+        dir.join("cert.pem").display().to_string(),
+        "--key".to_owned(),
+        dir.join("key.pem").display().to_string(),
+    ];
+    for mode in ["on", "off"] {
+        let mut args: Vec<&str> = vec!["--iface", "lo"];
+        args.extend(placeholders.iter().map(String::as_str));
+        args.push("--report-samples");
+        args.push(mode);
+        let output = run(&args);
+        // clap accepted the value; the run fails later on the placeholder PEM
+        // file, not with the usage error clap would produce for a bad value.
+        assert_ne!(
+            output.status.code(),
+            Some(2),
+            "--report-samples {mode} must be accepted, got: {}",
+            stderr_of(&output)
+        );
+    }
+
+    let mut args: Vec<&str> = vec!["--iface", "lo"];
+    args.extend(placeholders.iter().map(String::as_str));
+    args.extend(["--report-samples", "maybe"]);
+    let output = run(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--report-samples maybe is a usage error (2), got: {}",
+        stderr_of(&output)
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--report-samples") && stderr.contains("maybe"),
+        "the message must name the flag and the value:\n{stderr}"
     );
 }
 

@@ -1,7 +1,7 @@
 //! S-B batching limits (§2.7, §5.5): ≥1001 windows go out in more than one
-//! batch, a window larger than the message limit is dropped instead of killing
-//! the agent, and the cursor handed back by `ReportWindows` prevents a window
-//! from being submitted twice.
+//! batch, a window larger than the message limit is *truncated* (E8-2, D2)
+//! instead of being dropped, and the cursor handed back by `ReportWindows`
+//! prevents a window from being submitted twice.
 
 use std::time::Duration;
 
@@ -101,7 +101,7 @@ async fn more_than_a_thousand_windows_are_split_into_batches() -> anyhow::Result
 }
 
 #[tokio::test]
-async fn an_oversize_window_is_dropped_and_the_rest_still_reports() -> anyhow::Result<()> {
+async fn an_oversize_window_is_truncated_and_the_rest_still_reports() -> anyhow::Result<()> {
     let mock = MockControl::start(fast_mock(None)).await?;
     let apply = RecordingApply::new();
     let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS);
@@ -144,16 +144,36 @@ async fn an_oversize_window_is_dropped_and_the_rest_still_reports() -> anyhow::R
     })
     .await?;
 
-    let ids: Vec<u64> = mock
+    assert_eq!(
+        sink.queue().truncated_windows(),
+        1,
+        "the queue truncates the oversize window exactly once"
+    );
+    let reported: Vec<agent::pb::WindowReport> = mock
         .shared()
         .reports()
         .iter()
-        .flat_map(|report| report.windows.iter().map(|window| window.window_id))
+        .flat_map(|report| report.windows.clone())
         .collect();
+    let ids: Vec<u64> = reported.iter().map(|window| window.window_id).collect();
     assert_eq!(
         ids,
-        vec![2],
-        "the oversize window is dropped, not retried forever and not fatal"
+        vec![1, 2],
+        "the oversize window is truncated and still reported, not dropped"
+    );
+    let first = &reported[0];
+    assert!(
+        first.truncated,
+        "a window that lost rows to the byte budget is marked truncated"
+    );
+    assert!(
+        !first.aggregates.is_empty(),
+        "truncation keeps a prefix of the aggregates"
+    );
+    let wire = prost::Message::encoded_len(first);
+    assert!(
+        wire <= agent::report::MAX_BATCH_BYTES,
+        "the truncated window fits the batch limit, got {wire} bytes"
     );
 
     let _ = tx.send(());
