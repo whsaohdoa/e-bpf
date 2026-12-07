@@ -26,6 +26,7 @@ pub mod driver;
 pub mod error;
 pub mod keyhash;
 pub mod report;
+pub mod spool;
 
 /// In-process mock control plane, used by this crate's integration tests and by
 /// the `control-mock` binary. Test scaffolding only — never deployed.

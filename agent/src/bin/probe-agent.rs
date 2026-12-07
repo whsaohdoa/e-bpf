@@ -25,6 +25,7 @@ use std::{
     fmt::Write as _,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -33,8 +34,10 @@ use agent::{
     client::tonic::{ClientConfig, TonicClient},
     clock::ClockOffset,
     driver::{AttachedProbe, DataPlane},
-    report::{
-        MAX_BATCH_BYTES, MAX_SAMPLES_PER_WINDOW, MAX_WINDOW_WIRE_BYTES, ReportQueue, ReportSink,
+    report::{MAX_BATCH_BYTES, MAX_SAMPLES_PER_WINDOW, MAX_WINDOW_WIRE_BYTES, ReportSink},
+    spool::{
+        DEFAULT_MAX_BYTES, DEFAULT_MAX_WINDOWS, DEFAULT_RESERVE_BYTES, DiskSpool, MemorySpool,
+        Overflow, Spool, SpoolConfig,
     },
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -183,6 +186,80 @@ struct Opt {
         value_name = "BYTES"
     )]
     report_max_window_bytes: usize,
+
+    /// Where closed windows are spooled: `disk` survives restarts (the default),
+    /// `memory` is only for tests and demos.
+    #[arg(
+        long,
+        env = "PROBE_AGENT_SPOOL",
+        default_value_t = SpoolKind::Disk,
+        value_enum,
+        value_name = "disk|memory"
+    )]
+    spool: SpoolKind,
+
+    /// Spool directory; defaults to `<state-dir>/spool`.
+    #[arg(long, env = "PROBE_AGENT_SPOOL_DIR", value_name = "DIR")]
+    spool_dir: Option<PathBuf>,
+
+    /// Upper bound of the spool's total size.
+    #[arg(
+        long,
+        env = "PROBE_AGENT_SPOOL_MAX_BYTES",
+        default_value_t = DEFAULT_MAX_BYTES,
+        value_name = "BYTES"
+    )]
+    spool_max_bytes: u64,
+
+    /// Upper bound of the number of spooled windows.
+    #[arg(
+        long,
+        env = "PROBE_AGENT_SPOOL_MAX_WINDOWS",
+        default_value_t = DEFAULT_MAX_WINDOWS,
+        value_name = "N"
+    )]
+    spool_max_windows: usize,
+
+    /// Room the spool keeps free for tombstones even when it is otherwise full.
+    #[arg(
+        long,
+        env = "PROBE_AGENT_SPOOL_RESERVE_BYTES",
+        default_value_t = DEFAULT_RESERVE_BYTES,
+        value_name = "BYTES"
+    )]
+    spool_reserve_bytes: u64,
+
+    /// What to do when the spool is full: `drop-newest` degrades the new window
+    /// to a tombstone (the default); `drop-oldest` deletes the oldest
+    /// unreported window and is an explicit opt-in.
+    #[arg(
+        long,
+        env = "PROBE_AGENT_SPOOL_OVERFLOW",
+        default_value_t = SpoolOverflow::DropNewest,
+        value_enum,
+        value_name = "drop-newest|drop-oldest"
+    )]
+    spool_overflow: SpoolOverflow,
+}
+
+/// `--spool`: which backing store the sink commits to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SpoolKind {
+    /// Bounded, crash-safe directory (default).
+    Disk,
+    /// In-process map; windows do not survive a restart.
+    Memory,
+}
+
+/// `--spool-overflow`: what to sacrifice when the spool is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SpoolOverflow {
+    /// Degrade the new window to a tombstone (default, D5).
+    #[value(name = "drop-newest")]
+    DropNewest,
+    /// Delete the oldest unreported window (explicit opt-in only).
+    #[value(name = "drop-oldest")]
+    DropOldest,
 }
 
 /// `--report-samples`: whether the sample port is forwarded (§4.4).
@@ -217,6 +294,12 @@ struct Settings {
     report_samples: bool,
     max_samples_per_window: usize,
     report_max_window_bytes: usize,
+    spool: SpoolKind,
+    spool_dir: PathBuf,
+    spool_max_bytes: u64,
+    spool_max_windows: usize,
+    spool_reserve_bytes: u64,
+    spool_overflow: SpoolOverflow,
 }
 
 impl Opt {
@@ -256,6 +339,19 @@ impl Opt {
                 self.report_max_window_bytes
             );
         }
+        if self.spool_max_bytes == 0 {
+            bail!("--spool-max-bytes must be greater than zero");
+        }
+        if self.spool_max_windows == 0 {
+            bail!("--spool-max-windows must be greater than zero");
+        }
+        if self.spool_reserve_bytes >= self.spool_max_bytes {
+            bail!(
+                "--spool-reserve-bytes ({}) must be smaller than --spool-max-bytes ({})",
+                self.spool_reserve_bytes,
+                self.spool_max_bytes
+            );
+        }
         if self.iface.trim().is_empty() {
             bail!("--iface must not be empty");
         }
@@ -265,6 +361,10 @@ impl Opt {
         let ca_pem = read_pem(&self.ca, "CA bundle")?;
         let cert_pem = read_pem(&self.cert, "client certificate")?;
         let key_pem = read_pem(&self.key, "client private key")?;
+        // The state directory anchors both `--state-dir` file and the default
+        // spool location; resolve it once so the struct literal can move it.
+        let state_dir = self.state_dir;
+        let spool_dir = self.spool_dir.unwrap_or_else(|| state_dir.join("spool"));
 
         Ok(Settings {
             iface: self.iface,
@@ -273,7 +373,7 @@ impl Opt {
             cert_pem,
             key_pem,
             machine_id: resolve_machine_id(self.machine_id)?,
-            state_dir: self.state_dir,
+            state_dir,
             csv_dir: self.csv_dir,
             window_ns: self.window_ms * NANOS_PER_MS,
             grace_ns: self.grace_ms * NANOS_PER_MS,
@@ -282,6 +382,12 @@ impl Opt {
             report_samples: self.report_samples.is_on(),
             max_samples_per_window: self.max_samples_per_window,
             report_max_window_bytes: self.report_max_window_bytes,
+            spool: self.spool,
+            spool_dir,
+            spool_max_bytes: self.spool_max_bytes,
+            spool_max_windows: self.spool_max_windows,
+            spool_reserve_bytes: self.spool_reserve_bytes,
+            spool_overflow: self.spool_overflow,
         })
     }
 }
@@ -354,9 +460,14 @@ async fn run(opt: Opt) -> Result<()> {
     // The report sink speaks the control plane's timestamps (unix nanos).
     let report_clock = ClockOffset::sample().context("sample the clock offset for reports")?;
 
+    // `boot_id` names this process; the spool stores it so a later run can tell
+    // windows committed by another boot apart (§6.4 #2, full isolation is E8-4).
+    let agent_config = AgentConfig::new(settings.machine_id.clone(), env!("CARGO_PKG_VERSION"));
+    let spool = open_spool(&settings, &agent_config.boot_id)?;
+
     let options = settings.probe_options(clock);
-    let (sink, agg_sink, sample_sink, reports) =
-        build_sinks(&settings, &options, &report_clock, clock)?;
+    let (sink, agg_sink, sample_sink) =
+        build_sinks(&settings, &options, &report_clock, clock, spool.clone())?;
 
     log::info!(
         "attaching the XDP program to '{}' with the bootstrap configuration \
@@ -386,9 +497,8 @@ async fn run(opt: Opt) -> Result<()> {
         settings.cert_pem.clone(),
         settings.key_pem.clone(),
     ))?;
-    let agent_config = AgentConfig::new(settings.machine_id.clone(), env!("CARGO_PKG_VERSION"));
     let mut agent = AgentLoop::new(client, attached, agent_config)
-        .with_reports(reports)
+        .with_spool(spool)
         .with_clock(report_clock);
 
     let result = agent.run(shutdown_signal()).await;
@@ -433,16 +543,14 @@ async fn run(opt: Opt) -> Result<()> {
     result.map_err(|error| anyhow!("agent loop stopped: {error}"))
 }
 
-/// The sample sink, the aggregate sink, the report-sample sink and the queue the
-/// loop drains.
+/// The packet sink, the aggregate sink and the report-sample sink.
 type Sinks = (
     Box<dyn Sink + Send>,
     Box<dyn AggSink + Send>,
     Box<dyn SampleSink + Send>,
-    ReportQueue,
 );
 
-/// Builds the sinks and the report queue the loop drains.
+/// Builds the sinks that feed the spool-draining reporter.
 ///
 /// The report sink is always built: without `--csv-dir` it is the aggregate
 /// sink, with `--csv-dir` the CSV aggregate writer and the report sink both
@@ -455,14 +563,14 @@ fn build_sinks(
     options: &ProbeOptions,
     report_clock: &ClockOffset,
     clock: Clock,
+    spool: Arc<dyn Spool>,
 ) -> Result<Sinks> {
-    let report = ReportSink::new(*report_clock, settings.window_ns)
+    let report = ReportSink::new(*report_clock, settings.window_ns, spool)
         .with_limits(
             settings.max_samples_per_window,
             settings.report_max_window_bytes,
         )
         .expect_samples(settings.report_samples);
-    let queue = report.queue();
     let samples: Box<dyn SampleSink + Send> = if settings.report_samples {
         Box::new(report.clone())
     } else {
@@ -489,7 +597,6 @@ fn build_sinks(
                 sink,
                 Box::new(TeeAggSink::new(vec![agg_sink, Box::new(report)])),
                 samples,
-                queue,
             ))
         }
         None => {
@@ -497,7 +604,46 @@ fn build_sinks(
                 "reporting windows ({sample_mode}) to '{}'",
                 settings.endpoint
             );
-            Ok((Box::new(NullSink), Box::new(report), samples, queue))
+            Ok((Box::new(NullSink), Box::new(report), samples))
+        }
+    }
+}
+
+/// Opens the spool the data plane commits to.
+///
+/// A `disk` spool that cannot be created, found writable or scanned is a hard
+/// error (§6.3 #8): silently degrading to memory would make the agent claim
+/// durability it does not have.
+fn open_spool(settings: &Settings, boot_id: &str) -> Result<Arc<dyn Spool>> {
+    match settings.spool {
+        SpoolKind::Memory => {
+            log::warn!("using the in-memory spool: windows do not survive a restart");
+            Ok(MemorySpool::shared())
+        }
+        SpoolKind::Disk => {
+            let config = SpoolConfig {
+                dir: settings.spool_dir.clone(),
+                max_bytes: settings.spool_max_bytes,
+                max_windows: settings.spool_max_windows,
+                reserve_bytes: settings.spool_reserve_bytes,
+                overflow: match settings.spool_overflow {
+                    SpoolOverflow::DropNewest => Overflow::DropNewest,
+                    SpoolOverflow::DropOldest => Overflow::DropOldest,
+                },
+            };
+            let spool = DiskSpool::open(config, boot_id).with_context(|| {
+                format!("open the window spool at {}", settings.spool_dir.display())
+            })?;
+            let stats = spool.stats();
+            log::info!(
+                "spool at {}: {} window(s), {} byte(s), {} sample file(s), oldest window {:?}",
+                settings.spool_dir.display(),
+                stats.windows,
+                stats.bytes,
+                stats.sample_files,
+                stats.oldest_window_id
+            );
+            Ok(Arc::new(spool))
         }
     }
 }

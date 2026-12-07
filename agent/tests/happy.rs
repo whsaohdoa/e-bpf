@@ -12,6 +12,7 @@ use agent::{
     mock::{MockConfig, MockControl, RecordingApply, config_document, wait_for},
     pb,
     report::ReportSink,
+    spool::MemorySpool,
 };
 use probe::{
     aggregate::AggRecord,
@@ -70,14 +71,14 @@ struct Harness {
 impl Harness {
     async fn start(mock: agent::mock::MockHandle) -> anyhow::Result<Self> {
         let apply = RecordingApply::new();
-        let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS);
+        let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS, MemorySpool::shared());
         let client = TonicClient::connect(&mock.client_config())?;
         let mut agent = AgentLoop::new(
             client,
             apply.clone(),
             AgentConfig::new("machine-1", env!("CARGO_PKG_VERSION")),
         )
-        .with_reports(sink.queue());
+        .with_spool(sink.spool());
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -184,6 +185,58 @@ async fn applies_the_published_config_and_reports_it_in_the_heartbeat() -> anyho
     assert!(
         first[0].windows[1].samples.is_empty(),
         "a window without samples keeps an empty list"
+    );
+
+    // E8-2/E8-3: every reported sample belongs to an aggregate row of the same
+    // window, and a key whose sample is missing says so through
+    // `sample_dropped` (D3) instead of leaving the reader to guess.
+    let sampled_key = probe::keyhash::key_hash(&rows[0].key).to_vec();
+    let window_one = &first[0].windows[0];
+    let aggregate_keys: Vec<&[u8]> = window_one
+        .aggregates
+        .iter()
+        .map(|aggregate| aggregate.key_hash.as_slice())
+        .collect();
+    assert!(
+        !window_one.samples.is_empty(),
+        "the sample written before the rows rides in the same window"
+    );
+    for sample in &window_one.samples {
+        assert!(
+            aggregate_keys.contains(&sample.key_hash.as_slice()),
+            "sample key_hash {:?} must match an aggregate row",
+            sample.key_hash
+        );
+        assert!(
+            sample.ts_offset_ns < WINDOW_NS,
+            "ts_offset_ns {} must lie inside the window",
+            sample.ts_offset_ns
+        );
+    }
+    let sampled = window_one
+        .aggregates
+        .iter()
+        .find(|aggregate| aggregate.key_hash == sampled_key)
+        .expect("the sampled key keeps its aggregate row");
+    assert!(
+        !sampled.sample_dropped,
+        "a key with a reported sample is not marked sample_dropped"
+    );
+    let unsampled = window_one
+        .aggregates
+        .iter()
+        .find(|aggregate| aggregate.key_hash != sampled_key)
+        .expect("the second key keeps its aggregate row");
+    assert!(
+        unsampled.sample_dropped,
+        "a key without a reported sample is marked sample_dropped"
+    );
+    assert!(
+        first[0].windows[1]
+            .aggregates
+            .iter()
+            .all(|aggregate| aggregate.sample_dropped),
+        "a window that reported no samples marks every row sample_dropped"
     );
 
     harness.write(&[row(3, 1000)]);

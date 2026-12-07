@@ -11,6 +11,7 @@ use agent::{
     mock::{MockConfig, MockControl, RecordingApply, config_document, wait_for},
     pb,
     report::ReportSink,
+    spool::MemorySpool,
 };
 
 const WINDOW_NS: u64 = 1_000_000_000;
@@ -28,14 +29,14 @@ fn fast_mock(watch_supported: bool) -> MockConfig {
 async fn polling_converges_when_the_control_plane_has_no_watch() -> anyhow::Result<()> {
     let mock = MockControl::start(fast_mock(false)).await?;
     let apply = RecordingApply::new();
-    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS);
+    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS, MemorySpool::shared());
     let client = TonicClient::connect(&mock.client_config())?;
     let mut agent = AgentLoop::new(
         client,
         apply.clone(),
         AgentConfig::new("machine-1", env!("CARGO_PKG_VERSION")),
     )
-    .with_reports(sink.queue());
+    .with_spool(sink.spool());
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
@@ -98,14 +99,14 @@ async fn a_push_notification_triggers_a_pull() -> anyhow::Result<()> {
     })
     .await?;
     let apply = RecordingApply::new();
-    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS);
+    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS, MemorySpool::shared());
     let client = TonicClient::connect(&mock.client_config())?;
     let mut agent = AgentLoop::new(
         client,
         apply.clone(),
         AgentConfig::new("machine-1", env!("CARGO_PKG_VERSION")),
     )
-    .with_reports(sink.queue());
+    .with_spool(sink.spool());
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {

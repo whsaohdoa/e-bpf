@@ -2,8 +2,9 @@
 //!
 //! This is the write side of the aggregation pipeline that the probe already
 //! drives (`probe::sink::AggSink`): the scan loop hands over merged rows, this
-//! module converts them into contract-shaped windows and parks them in a queue,
-//! and the state machine drains the queue in batches that respect §2.7.
+//! module converts them into contract-shaped windows, selects what fits the
+//! per-window limits (E8-2) and commits them to the bounded spool, which the
+//! reporter drains in batches that respect §2.7 (E8-3).
 //!
 //! Two conversions deserve attention:
 //!
@@ -18,10 +19,10 @@
 //!   (`ts_ns / window_ns`) and therefore stable across the two clocks.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -34,7 +35,7 @@ use probe::{
 use probe_common::ACTION_BLOCK;
 use prost::Message as _;
 
-use crate::{clock::ClockOffset, keyhash, pb};
+use crate::{clock::ClockOffset, keyhash, pb, spool::Spool};
 
 /// §2.7: at most 1000 windows per `ReportWindows` call.
 pub const MAX_WINDOWS_PER_BATCH: usize = 1_000;
@@ -73,7 +74,8 @@ const NANOS_PER_MS: u64 = 1_000_000;
 /// samples first), and the sink is `Clone`-able because the probe owns it.
 #[derive(Clone)]
 pub struct ReportSink {
-    queue: ReportQueue,
+    /// Bounded store for closed windows (E8-3); the reporter drains it.
+    spool: Arc<dyn Spool>,
     samples: SampleStash,
     clock: ClockOffset,
     window_ns: u64,
@@ -114,9 +116,9 @@ struct Counters {
 impl ReportSink {
     /// `window_ns` is the window length of the *applied* configuration; it is
     /// part of the wire format (`window_ms`) and of the offset arithmetic.
-    pub fn new(clock: ClockOffset, window_ns: u64) -> Self {
+    pub fn new(clock: ClockOffset, window_ns: u64, spool: Arc<dyn Spool>) -> Self {
         Self {
-            queue: ReportQueue::default(),
+            spool,
             samples: SampleStash::default(),
             clock,
             window_ns,
@@ -132,7 +134,6 @@ impl ReportSink {
             max_samples,
             max_window_bytes,
         };
-        self.queue.set_max_window_bytes(max_window_bytes);
         self
     }
 
@@ -145,9 +146,9 @@ impl ReportSink {
         self
     }
 
-    /// A handle the state machine (or a test) uses to drain the queue.
-    pub fn queue(&self) -> ReportQueue {
-        self.queue.clone()
+    /// A handle the reporter (or a test) uses to drain the spool.
+    pub fn spool(&self) -> Arc<dyn Spool> {
+        Arc::clone(&self.spool)
     }
 
     /// A handle to the samples stashed for windows that are not queued yet.
@@ -332,16 +333,26 @@ impl AggSink for ReportSink {
         for window in &mut windows {
             let stashed = self.samples.take(window.window_id);
             self.assemble_window(window, stashed);
+            let samples = std::mem::take(&mut window.samples);
+            match self.spool.commit(window, &samples, self.expect_samples) {
+                Ok(crate::spool::CommitOutcome::Stored) => {}
+                Ok(outcome) => log::warn!(
+                    "window {}: spool degraded the commit to {outcome:?}",
+                    window.window_id
+                ),
+                Err(error) => log::error!(
+                    "window {}: spool commit failed: {error:#}",
+                    window.window_id
+                ),
+            }
         }
-        self.queue.extend(windows);
         Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
-        // Windows are queued as they are written; there is nothing buffered
-        // locally that a flush could push out. The state machine's own flush
-        // point is `ReportQueue::pop_batch`.
-        Ok(())
+        // The spool already fsyncs every commit; this is the explicit flush
+        // point the shutdown path uses before the final report (§5.4).
+        self.spool.flush()
     }
 }
 
@@ -476,7 +487,7 @@ impl ReportSink {
                 window.window_id,
                 limits.max_window_bytes
             );
-            truncate_window(window, limits.max_window_bytes);
+            fit_window(window, limits.max_window_bytes);
         }
     }
 }
@@ -520,9 +531,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Enforces the per-window byte budget as a last resort: aggregates are kept
-/// before samples and only tails are dropped.  Used for windows queued before a
-/// limit changed (and by `pop_batch` for anything that was pushed directly).
-fn truncate_window(window: &mut pb::WindowReport, limit: usize) {
+/// before samples and only tails are dropped.  [`ReportSink::assemble_window`]
+/// calls it when the incremental accounting still exceeds the budget, so a
+/// window can never reach the spool (or the wire) larger than its limit.
+pub(crate) fn fit_window(window: &mut pb::WindowReport, limit: usize) {
     if window.encoded_len() <= limit {
         return;
     }
@@ -610,137 +622,8 @@ impl SampleSink for ReportSink {
     }
 
     fn flush(&mut self) -> Result<()> {
-        // Same as the aggregate port: nothing is buffered locally.
+        // Same as the aggregate port: the spool fsyncs each commit.
         Ok(())
-    }
-}
-
-/// Shared, ordered queue of windows waiting to be reported.
-///
-/// Cloneable and `Send + Sync`: the probe thread writes, the agent loop drains.
-#[derive(Clone, Debug)]
-pub struct ReportQueue {
-    queue: Arc<Mutex<VecDeque<pb::WindowReport>>>,
-    /// §4.3/D2: per-window byte budget, shared with [`ReportSink`] so a window
-    /// queued before a limit change is still cut to the current budget.
-    max_window_bytes: Arc<AtomicUsize>,
-    /// Windows that had to be shortened in `pop_batch` (last-resort path).
-    truncated_windows: Arc<AtomicU64>,
-}
-
-impl Default for ReportQueue {
-    fn default() -> Self {
-        Self {
-            queue: Arc::new(Mutex::new(VecDeque::new())),
-            max_window_bytes: Arc::new(AtomicUsize::new(MAX_WINDOW_WIRE_BYTES)),
-            truncated_windows: Arc::new(AtomicU64::new(0)),
-        }
-    }
-}
-
-impl ReportQueue {
-    /// Number of windows waiting (heartbeat's `pending_reports`).
-    pub fn len(&self) -> usize {
-        self.lock().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
-    }
-
-    /// Largest queued window id, if any.
-    pub fn max_window_id(&self) -> Option<u64> {
-        self.lock().back().map(|w| w.window_id)
-    }
-
-    /// Sets the per-window byte budget used by [`ReportQueue::pop_batch`].
-    pub fn set_max_window_bytes(&self, bytes: usize) {
-        self.max_window_bytes.store(bytes, Ordering::Relaxed);
-    }
-
-    /// Windows shortened by [`ReportQueue::pop_batch`] because they did not fit
-    /// the per-window budget (should stay at 0 on the normal path).
-    pub fn truncated_windows(&self) -> u64 {
-        self.truncated_windows.load(Ordering::Relaxed)
-    }
-
-    /// Appends windows in order.
-    pub fn extend(&self, windows: impl IntoIterator<Item = pb::WindowReport>) {
-        let mut queue = self.lock();
-        queue.extend(windows);
-    }
-
-    /// Appends one window.
-    pub fn push(&self, window: pb::WindowReport) {
-        self.lock().push_back(window);
-    }
-
-    /// Drops queued windows at or below `cursor`, returning how many were
-    /// removed.
-    ///
-    /// §5.6 makes the control plane's cursor authoritative, so a window at or
-    /// below it is already committed: resubmitting it would only produce
-    /// `duplicates` and waste a request. The queue is ordered by window id
-    /// (`ReportSink` writes windows in scan order), so this drains the front.
-    pub fn drop_through(&self, cursor: u64) -> usize {
-        let mut queue = self.lock();
-        let before = queue.len();
-        while queue.front().is_some_and(|w| w.window_id <= cursor) {
-            queue.pop_front();
-        }
-        before - queue.len()
-    }
-
-    /// Takes the next batch, respecting §2.7.
-    ///
-    /// A window is never split: a batch stops *before* the window that would
-    /// overflow either limit, and the next call picks it up.  A single window
-    /// that exceeds the per-window budget is **never dropped** (E8-2): it is cut
-    /// down to the budget with the same aggregate-first rule as `ReportSink`,
-    /// flagged `truncated`, logged and counted, so the rest of the window still
-    /// reaches the control plane instead of being lost and retried forever.
-    pub fn pop_batch(&self) -> Option<pb::ReportWindowsRequest> {
-        let mut queue = self.lock();
-        if queue.is_empty() {
-            return None;
-        }
-        // A window must fit one call: the per-window budget wins over a custom
-        // `--report-max-window-bytes` larger than the batch limit.
-        let window_limit = self
-            .max_window_bytes
-            .load(Ordering::Relaxed)
-            .min(MAX_BATCH_BYTES);
-        let mut windows: Vec<pb::WindowReport> = Vec::new();
-        let mut bytes = 0usize;
-        while let Some(mut size) = queue.front().map(prost::Message::encoded_len) {
-            if size > window_limit {
-                let window = queue.front_mut().expect("front() just saw it");
-                truncate_window(window, window_limit);
-                self.truncated_windows.fetch_add(1, Ordering::Relaxed);
-                size = window.encoded_len();
-                log::warn!(
-                    "window {}: exceeded the {window_limit}-byte window budget; truncated to {size} bytes before sending",
-                    window.window_id
-                );
-            }
-            if !windows.is_empty()
-                && (windows.len() >= MAX_WINDOWS_PER_BATCH || bytes + size > MAX_BATCH_BYTES)
-            {
-                break;
-            }
-            bytes += size;
-            windows.push(queue.pop_front().expect("front() just saw it"));
-        }
-        if windows.is_empty() {
-            // Not reachable with the truncation above; kept as a guard so an
-            // empty request can never be sent.
-            return None;
-        }
-        Some(pb::ReportWindowsRequest { windows })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, VecDeque<pb::WindowReport>> {
-        self.queue.lock().expect("report queue poisoned")
     }
 }
 
@@ -753,6 +636,7 @@ mod tests {
     use probe_common::AggKey;
 
     use super::*;
+    use crate::spool::MemorySpool;
 
     fn key(seed: u8) -> AggKey {
         let mut key = AggKey::default();
@@ -794,12 +678,33 @@ mod tests {
         row_of(window_id, block_key(key(seed)))
     }
 
-    fn sink() -> ReportSink {
+    fn sink_with(spool: Arc<MemorySpool>) -> ReportSink {
         // 1s windows; wall clock and monotonic sampled at the same instant.
         ReportSink::new(
             ClockOffset::new(1_700_000_000_000_000_000, 0),
             1_000_000_000,
+            spool,
         )
+    }
+
+    fn sink() -> ReportSink {
+        sink_with(Arc::new(MemorySpool::new()))
+    }
+
+    /// One batch as the reporter would take it, acked immediately (destructive,
+    /// like a successful `ReportWindows`).
+    fn take_batch(sink: &ReportSink) -> Option<pb::ReportWindowsRequest> {
+        let spool = sink.spool();
+        let windows = spool
+            .oldest_batch(MAX_WINDOWS_PER_BATCH, MAX_BATCH_BYTES)
+            .expect("read spool");
+        if windows.is_empty() {
+            return None;
+        }
+        if let Some(last) = windows.last() {
+            spool.drop_through(last.window_id).expect("ack batch");
+        }
+        Some(pb::ReportWindowsRequest { windows })
     }
 
     #[test]
@@ -807,9 +712,9 @@ mod tests {
         let mut sink = sink();
         AggSink::write_rows(&mut sink, &[row(7, 1), row(7, 2), row(8, 3)]).expect("write_rows");
 
-        let queue = sink.queue();
-        assert_eq!(queue.len(), 2);
-        let batch = queue.pop_batch().expect("one batch");
+        let spool = sink.spool();
+        assert_eq!(spool.stats().windows, 2);
+        let batch = take_batch(&sink).expect("one batch");
         assert_eq!(batch.windows.len(), 2);
 
         let first = &batch.windows[0];
@@ -826,14 +731,14 @@ mod tests {
         assert_eq!(start.nanos, 0);
 
         assert_eq!(batch.windows[1].window_id, 8);
-        assert!(queue.is_empty());
+        assert_eq!(spool.stats().windows, 0, "an acked batch is deleted");
     }
 
     #[test]
     fn key_hash_is_the_thirty_two_byte_digest() {
         let mut sink = sink();
         AggSink::write_rows(&mut sink, &[row(1, 9)]).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         let hash = &batch.windows[0].aggregates[0].key_hash;
         assert_eq!(hash.len(), 32);
         assert_eq!(hash, &keyhash::key_hash(&key(9)));
@@ -841,80 +746,86 @@ mod tests {
 
     #[test]
     fn thousand_and_one_windows_are_two_batches() {
-        let queue = ReportQueue::default();
+        let spool = Arc::new(MemorySpool::new());
         for window_id in 0..=1_000u64 {
-            queue.push(pb::WindowReport {
-                window_id,
-                window_ms: 1_000,
-                ..Default::default()
-            });
+            spool
+                .commit(
+                    &pb::WindowReport {
+                        window_id,
+                        window_ms: 1_000,
+                        ..Default::default()
+                    },
+                    &[],
+                    false,
+                )
+                .expect("commit");
         }
-        let first = queue.pop_batch().expect("first batch");
-        assert_eq!(first.windows.len(), MAX_WINDOWS_PER_BATCH);
-        let second = queue.pop_batch().expect("second batch");
-        assert_eq!(second.windows.len(), 1);
-        assert_eq!(second.windows[0].window_id, 1_000);
-        assert!(queue.is_empty());
+        let first = spool
+            .oldest_batch(MAX_WINDOWS_PER_BATCH, MAX_BATCH_BYTES)
+            .expect("first batch");
+        assert_eq!(first.len(), MAX_WINDOWS_PER_BATCH);
+        assert_eq!(first[0].window_id, 0);
+        assert_eq!(first[MAX_WINDOWS_PER_BATCH - 1].window_id, 999);
+        spool.drop_through(999).expect("ack first batch");
+        let second = spool
+            .oldest_batch(MAX_WINDOWS_PER_BATCH, MAX_BATCH_BYTES)
+            .expect("second batch");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].window_id, 1_000);
+        spool.drop_through(1_000).expect("ack second batch");
+        assert_eq!(spool.stats().windows, 0);
     }
 
     #[test]
     fn an_oversized_window_is_truncated_not_dropped() {
-        let queue = ReportQueue::default();
-        queue.push(pb::WindowReport {
-            window_id: 1,
-            ..Default::default()
-        });
-        // One sample whose string alone blows the per-window budget: E8-2 keeps
-        // the aggregate, drops the sample, flags the window and does not lose it.
-        queue.push(pb::WindowReport {
-            window_id: 2,
-            aggregates: vec![pb::Aggregate {
-                key_hash: vec![7; 32],
-                ..Default::default()
-            }],
-            samples: vec![pb::Sample {
-                key_hash: vec![7; 32],
-                five_tuple: "x".repeat(MAX_BATCH_BYTES + 1),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        queue.push(pb::WindowReport {
-            window_id: 3,
-            ..Default::default()
-        });
+        // A budget that only fits a few of window 2's rows: E8-2 keeps a
+        // deterministic prefix, flags the window and still sends it.
+        let mut sink = sink().with_limits(MAX_SAMPLES_PER_WINDOW, 400);
+        AggSink::write_rows(&mut sink, &[row(1, 1)]).expect("write_rows");
+        let rows: Vec<AggRecord> = (0..20).map(|n| row(2, n)).collect();
+        AggSink::write_rows(&mut sink, &rows).expect("write_rows");
+        AggSink::write_rows(&mut sink, &[row(3, 3)]).expect("write_rows");
 
-        let batch = queue.pop_batch().expect("all three windows");
+        let batch = take_batch(&sink).expect("all three windows");
         let ids: Vec<u64> = batch.windows.iter().map(|w| w.window_id).collect();
         assert_eq!(ids, vec![1, 2, 3], "window 2 is truncated, not dropped");
         let window = &batch.windows[1];
-        assert!(window.truncated, "the sample was omitted for the budget");
-        assert_eq!(window.aggregates.len(), 1, "the aggregate always wins");
-        assert!(window.aggregates[0].sample_dropped);
-        assert!(window.samples.is_empty());
-        assert!(window.encoded_len() <= MAX_WINDOW_WIRE_BYTES);
-        assert_eq!(queue.truncated_windows(), 1);
-        assert!(queue.is_empty());
+        assert!(window.truncated, "aggregates were omitted for the budget");
+        assert!(!window.aggregates.is_empty(), "the aggregate always wins");
+        assert!(window.encoded_len() <= 400);
     }
 
     #[test]
     fn byte_limit_splits_before_a_window_that_would_overflow() {
-        let queue = ReportQueue::default();
-        let filler = "y".repeat(MAX_BATCH_BYTES / 2);
-        for window_id in 1..=3u64 {
-            queue.push(pb::WindowReport {
-                window_id,
-                samples: vec![pb::Sample {
-                    five_tuple: filler.clone(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            });
+        let spool = Arc::new(MemorySpool::new());
+        let filler = "y".repeat(MAX_BATCH_BYTES / 2 + 100);
+        for window_id in 1..=2u64 {
+            spool
+                .commit(
+                    &pb::WindowReport {
+                        window_id,
+                        samples: vec![pb::Sample {
+                            five_tuple: filler.clone(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    &[],
+                    false,
+                )
+                .expect("commit");
         }
-        let first = queue.pop_batch().expect("first batch");
-        assert_eq!(first.windows.len(), 1, "two would exceed 4 MiB");
-        assert_eq!(first.windows[0].window_id, 1);
-        assert_eq!(queue.len(), 2);
+        let first = spool
+            .oldest_batch(MAX_WINDOWS_PER_BATCH, MAX_BATCH_BYTES)
+            .expect("first batch");
+        assert_eq!(first.len(), 1, "two would exceed 4 MiB");
+        assert_eq!(first[0].window_id, 1);
+        spool.drop_through(1).expect("ack");
+        let second = spool
+            .oldest_batch(MAX_WINDOWS_PER_BATCH, MAX_BATCH_BYTES)
+            .expect("second batch");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].window_id, 2);
     }
 
     fn report_sample(window_id: u64, key_hash: [u8; 32], five_tuple: &str) -> ReportSample {
@@ -942,7 +853,7 @@ mod tests {
         .expect("write_report_samples");
 
         AggSink::write_rows(&mut sink, &[row(7, 1)]).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         let window = &batch.windows[0];
         assert_eq!(window.aggregates.len(), 1);
         assert_eq!(
@@ -991,7 +902,7 @@ mod tests {
     fn rows_without_samples_mark_sample_dropped() {
         let mut sink = sink();
         AggSink::write_rows(&mut sink, &[row(2, 1)]).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         assert!(batch.windows[0].samples.is_empty());
         assert!(
             batch.windows[0].aggregates[0].sample_dropped,
@@ -1021,7 +932,7 @@ mod tests {
         )
         .expect("write_report_samples");
         AggSink::write_rows(&mut sink, &[row_of(5, pass), row_of(5, block)]).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         let window = &batch.windows[0];
         let tuples: Vec<&str> = window
             .samples
@@ -1046,7 +957,7 @@ mod tests {
                 .collect();
             SampleSink::write_report_samples(&mut sink, &samples).expect("write_report_samples");
             AggSink::write_rows(&mut sink, &rows).expect("write_rows");
-            let batch = sink.queue().pop_batch().expect("one batch");
+            let batch = take_batch(&sink).expect("one batch");
             batch.windows[0].clone()
         };
         let window = build();
@@ -1083,7 +994,7 @@ mod tests {
             .collect();
         SampleSink::write_report_samples(&mut sink, &samples).expect("write_report_samples");
         AggSink::write_rows(&mut sink, &rows).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         let window = &batch.windows[0];
         assert!(window.truncated, "aggregates were omitted for the budget");
         assert!(!window.aggregates.is_empty());
@@ -1132,7 +1043,7 @@ mod tests {
             .collect();
         SampleSink::write_report_samples(&mut sink, &samples).expect("write_report_samples");
         AggSink::write_rows(&mut sink, &rows).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         let window = &batch.windows[0];
         assert!(window.truncated, "samples were omitted for the budget");
         assert_eq!(window.samples.len(), 1);
@@ -1151,7 +1062,7 @@ mod tests {
     fn sample_reporting_off_never_marks_sample_dropped() {
         let mut sink = sink().expect_samples(false);
         AggSink::write_rows(&mut sink, &[row(2, 1), row(2, 2)]).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         let window = &batch.windows[0];
         assert!(window.samples.is_empty());
         assert!(!window.truncated, "--report-samples=off is not truncation");
@@ -1180,7 +1091,7 @@ mod tests {
         )
         .expect("write_report_samples");
         AggSink::write_rows(&mut sink, &[row(7, 1)]).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         assert_eq!(batch.windows[0].samples[0].ts_offset_ns, 999_999_999);
         assert_eq!(sink.clamped_offsets(), 1);
     }
@@ -1192,7 +1103,7 @@ mod tests {
         SampleSink::write_report_samples(&mut sink, &[report_sample(4, digest, &"f".repeat(200))])
             .expect("write_report_samples");
         AggSink::write_rows(&mut sink, &[row(4, 1)]).expect("write_rows");
-        let batch = sink.queue().pop_batch().expect("one batch");
+        let batch = take_batch(&sink).expect("one batch");
         assert_eq!(batch.windows[0].samples[0].five_tuple.len(), 128);
         assert_eq!(sink.truncated_five_tuples(), 1);
     }
