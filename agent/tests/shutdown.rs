@@ -18,7 +18,7 @@ use agent::{
     agent_loop::{AgentConfig, AgentLoop, ApplyFailure, ConfigApply},
     client::tonic::TonicClient,
     driver::DataPlane,
-    mock::{MockConfig, MockControl, wait_for, window_report, RecordingApply},
+    mock::{MockConfig, MockControl, RecordingApply, wait_for, window_report},
     spool::{MemorySpool, Spool},
 };
 use probe_common::ProbeConfig;
@@ -138,10 +138,7 @@ async fn shutdown_flushes_the_data_plane_before_the_final_report() -> anyhow::Re
         vec![1],
         "the window the data plane closed at exit must be in the final report"
     );
-    let window = &requests
-        .last()
-        .expect("the final report was sent")
-        .windows[0];
+    let window = &requests.last().expect("the final report was sent").windows[0];
     assert!(!window.complete, "shutdown reports are partial by contract");
     assert_eq!(spool.stats().windows, 0, "the acknowledged window is gone");
     Ok(())
