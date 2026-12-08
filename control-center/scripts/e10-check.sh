@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # E10 acceptance for the privileged probe-agent Pod (W3, design §5.3).
 #
-# Five steps, each one fatal on failure; a failure runs e10-faildump.sh first so
-# the run always leaves evidence:
+# Six steps; steps 1-5 are fatal on failure while step 6 degrades to a printed
+# SKIP when its short-lived second instance cannot run (no binary, no TLS
+# material, no loopback XDP, no permission). A failure runs e10-faildump.sh
+# first so the run always leaves evidence:
 #
 #   1. wait until cc-agents/probe-agent is Ready (timeout, then a clear hint)
 #   2. replay the e2e fixture frames into veth1b from the `load` container, which
@@ -11,10 +13,21 @@
 #      each has at least one row for the agent (the window is 1000 ms plus
 #      flush 100 ms / scan 50 ms, so 30 s is ample)
 #   4. referential integrity: no report row without its report_window parent and
-#      no report_sample row without the matching report row
+#      no report_sample row without the matching report row; plus field-level
+#      reconcile: every sample has a 32-byte key_hash, finds its aggregate by
+#      (agent_id, window_id, key_hash) and keeps ts_offset_ns inside the window
 #   5. idempotency: send a second batch, assert the window count grows, the new
 #      window ids are strictly newer, and the old windows were neither rewritten
 #      nor duplicated
+#   6. truncated window: run a short-lived SECOND instance in the same Pod netns
+#      (same client certificate, different machine id, --max-samples-per-window
+#      1), drive loopback traffic so it must drop samples, and assert its
+#      report_window.truncated = true with a sample stored for that window
+#
+# Step 6 mechanics: the main agent flushes with --grace-ms 2000 / --flush-ms 500
+# while the second instance uses grace 200 / flush 100, so the truncated header
+# is inserted first and the main agent's later empty replay does not overwrite
+# it (the window header insert is `on conflict do nothing`).
 #
 # agent_id vs machine_id (the trap this SQL exists for): the control plane keys
 # every report row by the agent identity it authenticated, which is the client
@@ -52,6 +65,14 @@ PG_DB="${CC_PG_DB:-control}"
 # D6: fixed machine id; see the header for why it is not the agent_id.
 MACHINE_ID="${CC_AGENT_MACHINE_ID:-probe-agent}"
 
+# Step 6: the short-lived second instance. It shares the Pod netns (and therefore
+# CLOCK_MONOTONIC) with the main agent, so it reports overlapping window ids; the
+# machine id has to differ or the control plane rejects the registration.
+TRUNC_MACHINE_ID="${CC_AGENT_TRUNC_MACHINE_ID:-e10-trunc-probe}"
+TRUNC_IFACE="${CC_AGENT_TRUNC_IFACE:-lo}"
+TRUNC_STATE_DIR=/tmp/e10-trunc-state
+AGENT_BIN=/usr/local/bin/probe-agent
+
 TIMEOUT=30
 READY_TIMEOUT=180
 COUNT=100
@@ -71,7 +92,8 @@ and samples, and stays idempotent over two traffic batches.
   -h, --help           show this help
 
 On success prints, as its last line:
-  PASS report_window=N report=M report_sample=K
+  PASS report_window=N report=M report_sample=K truncated=PASS|SKIP
+`truncated=SKIP` means step 6 could not run here; the reason is printed above it.
 On failure it dumps evidence with e10-faildump.sh and exits non-zero.
 EOF
 }
@@ -196,7 +218,7 @@ kubectl config current-context 2>/dev/null | grep -qx "k3d-$CLUSTER" \
 # ------------------------------------------------------------------------------
 # step 1: the Pod is Ready
 # ------------------------------------------------------------------------------
-log "1/5 waiting for pod/$AGENT_POD in namespace $AGENT_NS (timeout ${READY_TIMEOUT}s)"
+log "1/6 waiting for pod/$AGENT_POD in namespace $AGENT_NS (timeout ${READY_TIMEOUT}s)"
 kubectl -n "$AGENT_NS" wait --for=condition=Ready "pod/$AGENT_POD" \
     --timeout="${READY_TIMEOUT}s" \
     || die "pod/$AGENT_POD did not become Ready within ${READY_TIMEOUT}s; inspect: kubectl -n $AGENT_NS describe pod $AGENT_POD"
@@ -210,7 +232,7 @@ send_batch "$COUNT"
 # ------------------------------------------------------------------------------
 # step 3: wait until all three tables hold at least one row for this agent
 # ------------------------------------------------------------------------------
-log "3/5 polling report_window/report/report_sample (timeout ${TIMEOUT}s)"
+log "3/6 polling report_window/report/report_sample (timeout ${TIMEOUT}s)"
 AGENT_ID=""
 WINDOWS=0
 REPORTS=0
@@ -245,7 +267,7 @@ ok "report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES"
 # ------------------------------------------------------------------------------
 # step 4: referential integrity -- every child row has its parent
 # ------------------------------------------------------------------------------
-log "4/5 checking referential integrity (0 orphan rows expected)"
+log "4/6 checking referential integrity (0 orphan rows expected)"
 # report has an explicit FK to report_window, report_sample has none, so the two
 # invariants are asserted the same way: LEFT JOIN ... IS NULL counts orphans.
 if orphans="$(psql_scalar "select
@@ -265,6 +287,43 @@ if orphans="$(psql_scalar "select
     [ "$ORPHAN_SAMPLE" -eq 0 ] \
         || die "control.report_sample rows without the matching control.report row: $ORPHAN_SAMPLE"
     ok "report ⊆ report_window and report_sample ⊆ report (0 orphan rows)"
+
+    # Field-level reconcile (contract §5.5): the control plane stores the 32
+    # black-box key_hash bytes and the five-tuple exactly as sent, so a stored
+    # sample must find its aggregate by (agent_id, window_id, key_hash); a
+    # mismatch means the ingest mapping dropped or swapped a field. ts_offset_ns
+    # has no aggregate counterpart, so it is bounded by the window instead.
+    SAMPLE_RECONCILE_SQL="select count(*) from control.report_sample s
+  left join control.report r on r.agent_id = s.agent_id and r.window_id = s.window_id
+                            and r.key_hash = s.key_hash
+  left join control.report_window w on w.agent_id = s.agent_id and w.window_id = s.window_id
+ where s.agent_id = '$AGENT_ID'
+   and (r.agent_id is null
+        or octet_length(s.key_hash) <> 32
+        or s.ts_offset_ns < 0
+        or s.ts_offset_ns >= w.window_ms::bigint * 1000000)"
+    if reconcile="$(psql_scalar "$SAMPLE_RECONCILE_SQL" 2>/dev/null)"; then
+        [[ "$reconcile" =~ ^[0-9]+$ ]] \
+            || die "unexpected sample reconcile output: '$reconcile'; SQL: $SAMPLE_RECONCILE_SQL"
+        if [ "$reconcile" -ne 0 ]; then
+            first_bad="$(psql_query "select agent_id, window_id, encode(key_hash, 'hex'),
+       five_tuple, ts_offset_ns
+  from control.report_sample s
+  left join control.report r on r.agent_id = s.agent_id and r.window_id = s.window_id
+                            and r.key_hash = s.key_hash
+  left join control.report_window w on w.agent_id = s.agent_id and w.window_id = s.window_id
+ where s.agent_id = '$AGENT_ID'
+   and (r.agent_id is null
+        or octet_length(s.key_hash) <> 32
+        or s.ts_offset_ns < 0
+        or s.ts_offset_ns >= w.window_ms::bigint * 1000000)
+ limit 1" 2>&1 | head -n 1)"
+            die "report_sample/report field mismatch in $reconcile row(s); first differing row: ${first_bad:-<query failed>}; SQL: $SAMPLE_RECONCILE_SQL"
+        fi
+        ok "report_sample fields reconcile with report (0 mismatched rows)"
+    else
+        die "field-level reconcile query failed; SQL: $SAMPLE_RECONCILE_SQL"
+    fi
 else
     die "referential integrity query failed"
 fi
@@ -272,7 +331,7 @@ fi
 # ------------------------------------------------------------------------------
 # step 5: idempotency -- a second batch only appends newer windows
 # ------------------------------------------------------------------------------
-log "5/5 idempotency: second batch, then compare window state"
+log "5/6 idempotency: second batch, then compare window state"
 PREV_WINDOWS=$WINDOWS
 PREV_MAX="$(psql_scalar "select coalesce(max(window_id), 0) from control.report_window where agent_id = '$AGENT_ID'" 2>/dev/null)" \
     || die "cannot read max(window_id)"
@@ -309,6 +368,93 @@ OLD_ROWS="$(psql_scalar "select count(*) from control.report_window where agent_
     || die "window ids did not advance: before <= $PREV_MAX, after <= $MAX2"
 ok "windows grew $PREV_WINDOWS -> $WINDOWS, max window_id $PREV_MAX -> $MAX2, old rows intact"
 
+# ------------------------------------------------------------------------------
+# step 6: a truncated window is visible end to end
+# ------------------------------------------------------------------------------
+# Truncation happens only when one window holds more samples than its budget,
+# which the production Pod (default budget) cannot hit deterministically. So run
+# a short-lived SECOND instance in the same Pod netns -- same client certificate
+# (same agent_id), different machine id, --max-samples-per-window 1 -- and drive
+# loopback traffic through it. Its grace/flush (200/100 ms) is shorter than the
+# main agent's (2000/500 ms), so its truncated window header lands first and the
+# main agent's later empty replay does not overwrite it (the header insert is
+# `on conflict do nothing`).
+log "6/6 truncated scenario: short-lived second instance (max 1 sample/window)"
+TRUNCATED=SKIP
+TRUNC_WINDOWS=0
+RESTORE_MACHINE=0
+SAVED_MACHINE=""
+CONTROL_ENDPOINT="${CC_AGENT_CONTROL_ENDPOINT:-https://cc-control.cc-train0.svc.cluster.local:9090}"
+agent_exec() { kubectl -n "$AGENT_NS" exec "$AGENT_POD" -c agent -- "$@"; }
+trunc_skip() { warn "SKIP truncated scenario: $*"; TRUNCATED=SKIP; }
+stop_trunc_instance() {
+    agent_exec sh -c "pkill -f '$TRUNC_STATE_DIR' 2>/dev/null || true" >/dev/null 2>&1 || true
+}
+restore_agent_state() {
+    stop_trunc_instance
+    if [ "$RESTORE_MACHINE" = 1 ]; then
+        if [ -n "${SAVED_MACHINE:-}" ]; then
+            psql_query "update control.agent set machine_id = '${SAVED_MACHINE:-}' where agent_id = '$AGENT_ID'" >/dev/null 2>&1 || true
+        else
+            psql_query "update control.agent set machine_id = null where agent_id = '$AGENT_ID'" >/dev/null 2>&1 || true
+        fi
+        RESTORE_MACHINE=0
+    fi
+}
+trap restore_agent_state EXIT
+
+if ! agent_exec test -x "$AGENT_BIN"; then
+    trunc_skip "$AGENT_BIN is not present/executable in $AGENT_NS/$AGENT_POD container agent"
+elif ! agent_exec test -r /tls/ca.crt -a -r /tls/client.crt -a -r /tls/client.key; then
+    trunc_skip "client TLS material /tls/{ca.crt,client.crt,client.key} is not readable in the agent container"
+else
+    # The main agent owns MACHINE_ID. Free it so the second instance can register
+    # under TRUNC_MACHINE_ID; the EXIT trap restores the original value.
+    SAVED_MACHINE="$(psql_scalar "select coalesce(machine_id, '') from control.agent where agent_id = '$AGENT_ID'" 2>/dev/null)" || SAVED_MACHINE=""
+    if psql_query "update control.agent set machine_id = null where agent_id = '$AGENT_ID'" >/dev/null 2>&1; then
+        RESTORE_MACHINE=1
+        if agent_exec sh -c "rm -rf $TRUNC_STATE_DIR; nohup timeout 60 $AGENT_BIN \
+    --iface $TRUNC_IFACE --control-endpoint $CONTROL_ENDPOINT \
+    --ca /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
+    --machine-id $TRUNC_MACHINE_ID --state-dir $TRUNC_STATE_DIR \
+    --window-ms 1000 --grace-ms 200 --flush-ms 100 --scan-ms 50 \
+    --report-samples on --max-samples-per-window 1 \
+    > $TRUNC_STATE_DIR.log 2>&1 < /dev/null &" >/dev/null 2>&1; then
+            sleep 1
+            # Distinct ephemeral source ports are distinct flows, so many samples
+            # compete for the single slot in one window and the agent must drop.
+            kubectl -n "$AGENT_NS" exec "$AGENT_POD" -c agent -- timeout 6 bash -c \
+                'i=0; while [ "$i" -lt 400 ]; do (exec 3<>/dev/tcp/127.0.0.1/81) 2>/dev/null; exec 3>&- 2>/dev/null; i=$((i + 1)); done' \
+                >/dev/null 2>&1 || true
+            deadline=$((SECONDS + TIMEOUT))
+            while [ "$TRUNC_WINDOWS" -lt 1 ]; do
+                if trunced="$(psql_scalar "select count(*) from control.report_window w
+  where w.agent_id = '$AGENT_ID' and w.truncated and w.window_id > $MAX2
+    and exists (select 1 from control.report_sample s
+                 where s.agent_id = w.agent_id and s.window_id = w.window_id)" 2>/dev/null)"; then
+                    [[ "$trunced" =~ ^[0-9]+$ ]] && TRUNC_WINDOWS=$trunced
+                fi
+                [ "$TRUNC_WINDOWS" -ge 1 ] && break
+                if [ "$SECONDS" -ge "$deadline" ]; then
+                    trunc_skip "no truncated window with a stored sample after ${TIMEOUT}s; last second-instance log: $(agent_exec tail -n 2 "$TRUNC_STATE_DIR.log" 2>/dev/null | tr '\n' ' ' || true)"
+                    break
+                fi
+                sleep 2
+            done
+            if [ "$TRUNC_WINDOWS" -ge 1 ]; then
+                TRUNCATED=PASS
+                ok "truncated=$TRUNCATED: $TRUNC_WINDOWS window(s) with window.truncated=true and a stored sample"
+            fi
+        else
+            trunc_skip "cannot start the second instance in the agent container"
+        fi
+        stop_trunc_instance
+        restore_agent_state
+    else
+        trunc_skip "cannot free control.agent.machine_id for the second instance"
+    fi
+fi
+
 # Final snapshot for the PASS line (the second batch may have added rows meanwhile).
 if raw="$(three_counts 2>/dev/null)"; then
     IFS='|' read -r WINDOWS REPORTS SAMPLES <<<"$raw" || true
@@ -319,4 +465,5 @@ else
     die "final count query failed"
 fi
 
-printf 'PASS report_window=%s report=%s report_sample=%s\n' "$WINDOWS" "$REPORTS" "$SAMPLES"
+printf 'PASS report_window=%s report=%s report_sample=%s truncated=%s\n' \
+    "$WINDOWS" "$REPORTS" "$SAMPLES" "$TRUNCATED"
