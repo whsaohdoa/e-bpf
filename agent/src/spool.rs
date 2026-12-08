@@ -78,6 +78,54 @@ pub enum Overflow {
     DropOldest,
 }
 
+/// What to do with windows written by an E8-3 agent, which stamped no boot
+/// epoch (`epoch == 0` in the aggregate header; E8-4 D9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LegacyPolicy {
+    /// Windows of the current boot are still deliverable: claim them and send
+    /// them to the control plane unchanged (design §6.4 #1).
+    #[default]
+    Claim,
+    /// Move them aside; an operator asked for a clean epoch boundary.
+    Quarantine,
+}
+
+impl LegacyPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Quarantine => "quarantine",
+        }
+    }
+}
+
+/// Identity of the boot that owns a spool.
+///
+/// `os_boot_id` feeds the legacy boot hash (`None` hashes a fixed string, never
+/// a random value, so two runs with an unreadable `/proc` stay comparable), and
+/// `epoch` is the boot epoch resolved at startup (always `1..=MAX_EPOCH`).
+#[derive(Clone, Copy, Debug)]
+pub struct SpoolIdentity<'a> {
+    pub os_boot_id: Option<&'a str>,
+    pub epoch: u64,
+    pub legacy: LegacyPolicy,
+}
+
+impl<'a> SpoolIdentity<'a> {
+    pub fn new(os_boot_id: Option<&'a str>, epoch: u64) -> Self {
+        Self {
+            os_boot_id,
+            epoch,
+            legacy: LegacyPolicy::Claim,
+        }
+    }
+
+    pub fn with_legacy(mut self, legacy: LegacyPolicy) -> Self {
+        self.legacy = legacy;
+        self
+    }
+}
+
 /// Bounded backing store for closed windows.
 #[derive(Clone, Debug)]
 pub struct SpoolConfig {
@@ -86,6 +134,8 @@ pub struct SpoolConfig {
     pub max_windows: usize,
     pub reserve_bytes: u64,
     pub overflow: Overflow,
+    /// What to do with pre-E8-4 windows (see [`LegacyPolicy`]).
+    pub legacy: LegacyPolicy,
 }
 
 impl SpoolConfig {
@@ -97,6 +147,7 @@ impl SpoolConfig {
             max_windows: DEFAULT_MAX_WINDOWS,
             reserve_bytes: DEFAULT_RESERVE_BYTES,
             overflow: Overflow::DropNewest,
+            legacy: LegacyPolicy::Claim,
         }
     }
 }
@@ -188,6 +239,14 @@ pub trait Spool: Send + Sync + fmt::Debug {
     /// Deletes one window; returns whether anything was removed.
     fn delete_window(&self, window_id: u64) -> Result<bool>;
 
+    /// Moves one window into `deadletter/` (E8-4 §6.2: a batch the control plane
+    /// rejected as malformed cannot be re-sent, but it must be kept as evidence
+    /// instead of being silently dropped).
+    ///
+    /// Returns whether a window was found.  The `.agg` file is kept, the `.smp`
+    /// file is dropped with it, and the window leaves the index.
+    fn deadletter_window(&self, window_id: u64) -> Result<bool>;
+
     /// Records an agent-side drop for `window_id` (E8-3 §5.2 #9).
     fn tombstone(&self, window_id: u64, window_ms: u32, complete: bool) -> Result<CommitOutcome>;
 
@@ -224,6 +283,77 @@ pub fn boot_hash(boot_id: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest[..16]);
     out
+}
+
+/// Boot hash of a possibly unreadable `/proc` value.
+///
+/// `None` maps to the fixed `"unknown-boot"` input: a random stand-in would make
+/// every restart look like a reboot and quarantine the whole spool (§4.2).
+pub fn boot_hash_for(os_boot_id: Option<&str>) -> [u8; 16] {
+    boot_hash(os_boot_id.unwrap_or(UNKNOWN_BOOT_ID))
+}
+
+const UNKNOWN_BOOT_ID: &str = "unknown-boot";
+
+/// Reads the boot epoch out of a raw aggregate header, if it has one.
+fn header_epoch(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < AGG_HEADER_LEN || &bytes[..8] != AGG_MAGIC || bytes[8] != VERSION {
+        return None;
+    }
+    Some(u64::from_le_bytes(
+        bytes[26..34].try_into().expect("8 bytes"),
+    ))
+}
+
+/// Largest boot epoch present in the spool, read from aggregate headers only.
+///
+/// This is the offline recovery hint of §3: if `epoch.json` was lost but the
+/// spool survived, the next epoch must exceed everything already on disk.
+/// Read errors and foreign files are ignored (the scan will deal with them); a
+/// directory that does not exist has no windows.
+pub fn scan_max_epoch(dir: &Path) -> Result<Option<u64>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A missing spool directory, or a path whose ancestor is a regular file
+        // (so it cannot be a directory), simply has no windows yet; opening the
+        // spool later reports the real error.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound || !dir.is_dir() => {
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("read spool dir {}", dir.display()));
+        }
+    };
+    let mut max = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".agg") {
+            continue;
+        }
+        let bytes = match fs::read(entry.path()) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log::warn!("spool: cannot read {}: {error}", entry.path().display());
+                continue;
+            }
+        };
+        let Some(wire) = header_epoch(&bytes) else {
+            log::warn!(
+                "spool: {} has an unreadable header; ignoring its epoch",
+                entry.path().display()
+            );
+            continue;
+        };
+        let epoch = crate::epoch::epoch_of(wire);
+        if epoch >= 1 {
+            max = Some(max.map_or(epoch, |current: u64| current.max(epoch)));
+        }
+    }
+    Ok(max)
 }
 
 /// Encodes the header of an aggregate file.
@@ -458,7 +588,10 @@ pub struct DiskSpool {
     quarantine: PathBuf,
     config: SpoolConfig,
     boot_hash: [u8; 16],
+    /// Boot epoch of this run; every window committed here is keyed by
+    /// `epoch<<40 | monotonic id` (E8-4 D9).
     epoch: u64,
+    legacy: LegacyPolicy,
     index: Mutex<BTreeMap<u64, Entry>>,
     counters: Mutex<Counters>,
     last_degrade: Mutex<Option<Instant>>,
@@ -479,7 +612,14 @@ impl DiskSpool {
     ///
     /// A spool that cannot be written is a configuration error, not a reason to
     /// silently fall back to memory (§6.3 #8).
-    pub fn open(config: SpoolConfig, boot_id: &str) -> Result<Self> {
+    pub fn open(config: SpoolConfig, identity: SpoolIdentity<'_>) -> Result<Self> {
+        if !(1..=crate::epoch::MAX_EPOCH).contains(&identity.epoch) {
+            bail!(
+                "spool epoch {} is out of range 1..={}",
+                identity.epoch,
+                crate::epoch::MAX_EPOCH
+            );
+        }
         fs::create_dir_all(&config.dir)
             .with_context(|| format!("create spool dir {}", config.dir.display()))?;
         let deadletter = config.dir.join("deadletter");
@@ -488,13 +628,15 @@ impl DiskSpool {
             .with_context(|| format!("create {}", deadletter.display()))?;
         fs::create_dir_all(&quarantine)
             .with_context(|| format!("create {}", quarantine.display()))?;
+        let legacy = config.legacy;
         let spool = Self {
             dir: config.dir.clone(),
             deadletter,
             quarantine,
             config,
-            boot_hash: boot_hash(boot_id),
-            epoch: 0,
+            boot_hash: boot_hash_for(identity.os_boot_id),
+            epoch: identity.epoch,
+            legacy,
             index: Mutex::new(BTreeMap::new()),
             counters: Mutex::new(Counters::default()),
             last_degrade: Mutex::new(None),
@@ -528,6 +670,14 @@ impl DiskSpool {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
+    }
+
+    /// Wire id stamped into a new aggregate header (E8-4 D9).
+    ///
+    /// The header stores the full `epoch<<40 | monotonic id`, the same value the
+    /// reporter sends, so a scan can tell boots apart from the header alone.
+    fn wire_epoch_of(&self, window_id: u64) -> u64 {
+        crate::epoch::wire_window_id(self.epoch, crate::epoch::mono_window_of(window_id))
     }
 
     fn budget(&self) -> (u64, usize) {
@@ -625,7 +775,12 @@ impl DiskSpool {
             samples: Vec::new(),
             truncated: true,
         };
-        let bytes = encode_agg(meta, &self.boot_hash, self.epoch, &report);
+        let bytes = encode_agg(
+            meta,
+            &self.boot_hash,
+            self.wire_epoch_of(window_id),
+            &report,
+        );
         // A tombstone is charged against the reserve: it is tiny and it is the
         // only way to record the loss at all.
         let index_bytes: u64 = lock(&self.index).values().map(Entry::bytes).sum();
@@ -733,6 +888,35 @@ impl DiskSpool {
         Ok(())
     }
 
+    /// Moves one window into `deadletter/` (§6.2 malformed batch).
+    ///
+    /// The `.agg` file is the evidence that is kept; the matching `.smp` file
+    /// only duplicates data that is already inside it, so it goes with the
+    /// window instead of taking dead-letter space.
+    fn deadletter_stored_window(&self, window_id: u64) -> Result<bool> {
+        let aggregate = self.path(&agg_name(window_id));
+        if !aggregate.exists() {
+            lock(&self.index).remove(&window_id);
+            return Ok(false);
+        }
+        self.deadletter(&aggregate)?;
+        let samples = self.path(&smp_name(window_id));
+        if samples.exists() {
+            let target = self
+                .deadletter
+                .join(format!("{}-{}", next_tmp_id(), smp_name(window_id)));
+            if let Err(error) = fs::rename(&samples, &target) {
+                log::warn!(
+                    "spool: cannot move {} to deadletter: {error:#}",
+                    samples.display()
+                );
+            }
+        }
+        lock(&self.index).remove(&window_id);
+        sync_dir(&self.dir)?;
+        Ok(true)
+    }
+
     fn trim_deadletter(&self) -> Result<()> {
         let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
         for entry in fs::read_dir(&self.deadletter).context("read deadletter dir")? {
@@ -767,7 +951,7 @@ impl DiskSpool {
         Ok(())
     }
 
-    fn quarantine(&self, window_id: u64) -> Result<()> {
+    fn quarantine(&self, window_id: u64, reason: &str) -> Result<()> {
         for name in [agg_name(window_id), smp_name(window_id)] {
             let source = self.path(&name);
             if !source.exists() {
@@ -779,11 +963,41 @@ impl DiskSpool {
         }
         lock(&self.index).remove(&window_id);
         lock(&self.counters).quarantined += 1;
-        log::warn!(
-            "spool: window {window_id} was written by another boot; quarantined (E8-4 will key windows by epoch)"
-        );
+        log::warn!("spool: window {window_id} quarantined: {reason}");
         sync_dir(&self.dir)?;
         Ok(())
+    }
+
+    /// Decides whether a scanned window belongs to this boot epoch (§5).
+    ///
+    /// `None` means "claim it": the window is deliverable as-is.  A legacy
+    /// window (no epoch in its header) is claimed unchanged unless the operator
+    /// asked for `--spool-legacy=quarantine`; a window from a *later* epoch, or
+    /// from another boot, is quarantined.
+    fn scan_disposition(
+        &self,
+        window_id: u64,
+        header_epoch: u64,
+        header_boot: &[u8; 16],
+    ) -> Option<&'static str> {
+        if header_epoch == 0 {
+            return match self.legacy {
+                LegacyPolicy::Claim if (1..crate::epoch::MONO_MASK + 1).contains(&window_id) => {
+                    None
+                }
+                LegacyPolicy::Claim => Some("legacy window id is not a valid monotonic id"),
+                LegacyPolicy::Quarantine => {
+                    Some("legacy E8-3 window and --spool-legacy=quarantine")
+                }
+            };
+        }
+        if crate::epoch::epoch_of(header_epoch) > self.epoch {
+            return Some("written by a later boot epoch");
+        }
+        if header_boot != &self.boot_hash {
+            return Some("written by another boot");
+        }
+        None
     }
 
     /// Reads the `.smp` file of `window_id`, or `None` when it is absent.
@@ -855,7 +1069,12 @@ impl Spool for DiskSpool {
             tombstone: false,
             samples_expected,
         };
-        let agg = encode_agg(meta, &self.boot_hash, self.epoch, window);
+        let agg = encode_agg(
+            meta,
+            &self.boot_hash,
+            self.wire_epoch_of(window.window_id),
+            window,
+        );
         // Never store samples the window cannot describe.
         let smp = if samples.is_empty() {
             Vec::new()
@@ -973,6 +1192,10 @@ impl Spool for DiskSpool {
         self.remove_window_files(window_id)
     }
 
+    fn deadletter_window(&self, window_id: u64) -> Result<bool> {
+        self.deadletter_stored_window(window_id)
+    }
+
     fn tombstone(&self, window_id: u64, window_ms: u32, complete: bool) -> Result<CommitOutcome> {
         self.write_tombstone(window_id, window_ms, complete)
     }
@@ -1048,9 +1271,9 @@ impl Spool for DiskSpool {
                 }
             };
             match decode_agg(&bytes) {
-                Ok((meta, boot, _epoch, _report)) => {
-                    if boot != self.boot_hash {
-                        self.quarantine(window_id)?;
+                Ok((meta, boot, header_epoch, _report)) => {
+                    if let Some(reason) = self.scan_disposition(window_id, header_epoch, &boot) {
+                        self.quarantine(window_id, reason)?;
                         report.quarantined += 1;
                         continue;
                     }
@@ -1221,6 +1444,12 @@ impl Spool for MemorySpool {
         Ok(lock(&self.inner).remove(&window_id).is_some())
     }
 
+    fn deadletter_window(&self, window_id: u64) -> Result<bool> {
+        // There is no on-disk evidence to keep in memory mode; dropping the
+        // entry is the whole operation.
+        Ok(lock(&self.inner).remove(&window_id).is_some())
+    }
+
     fn tombstone(&self, window_id: u64, window_ms: u32, complete: bool) -> Result<CommitOutcome> {
         let report = pb::WindowReport {
             window_id,
@@ -1349,9 +1578,17 @@ mod tests {
         }
     }
 
-    fn open_spool(dir: &TempDir, config: SpoolConfig, boot_id: &str) -> DiskSpool {
-        DiskSpool::open(config, boot_id)
+    fn open_spool_with(
+        dir: &TempDir,
+        config: SpoolConfig,
+        identity: SpoolIdentity<'_>,
+    ) -> DiskSpool {
+        DiskSpool::open(config, identity)
             .unwrap_or_else(|error| panic!("DiskSpool::open({}): {error:#}", dir.path().display()))
+    }
+
+    fn open_spool(dir: &TempDir, config: SpoolConfig, boot_id: &str) -> DiskSpool {
+        open_spool_with(dir, config, SpoolIdentity::new(Some(boot_id), 1))
     }
 
     fn default_spool(dir: &TempDir) -> DiskSpool {
@@ -1537,6 +1774,45 @@ mod tests {
         );
         assert_eq!(spool.stats().windows, 2);
         assert!(!dir.join(&agg_name(2)).exists());
+    }
+
+    #[test]
+    fn deadletter_window_keeps_the_aggregate_as_evidence() {
+        let dir = TempDir::new("deadletter-window");
+        let spool = default_spool(&dir);
+        for window_id in 1..=2u64 {
+            spool
+                .commit(
+                    &window(window_id, vec![aggregate(1, window_id)]),
+                    &[],
+                    false,
+                )
+                .expect("commit window");
+        }
+
+        assert!(
+            spool.deadletter_window(1).expect("deadletter window 1"),
+            "a stored window moves to deadletter"
+        );
+        assert!(
+            !spool
+                .deadletter_window(99)
+                .expect("deadletter missing window"),
+            "a missing window reports false"
+        );
+        assert_eq!(
+            batch_ids(&spool.oldest_batch(10, 1 << 20).expect("read batch")),
+            vec![2],
+            "only the dead-lettered window leaves the spool"
+        );
+        assert!(!dir.path().join(agg_name(1)).exists());
+        assert!(!dir.path().join(smp_name(1)).exists());
+        assert_eq!(spool.stats().deadlettered_total, 1);
+        let kept = fs::read_dir(dir.path().join("deadletter"))
+            .expect("read deadletter")
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(kept, 1, "the aggregate is kept as evidence");
     }
 
     #[test]
@@ -1892,6 +2168,140 @@ mod tests {
             2,
             "both files of the foreign window move to quarantine/"
         );
+    }
+
+    /// Writes an aggregate file with an explicit header epoch, bypassing the
+    /// commit path: this is how a window written by another agent version looks.
+    fn write_raw_window(dir: &Path, boot: &[u8; 16], header_epoch: u64, window_id: u64) {
+        let report = window(window_id, vec![aggregate(1, 1)]);
+        let meta = WindowMeta {
+            window_id,
+            window_ms: report.window_ms,
+            complete: true,
+            tombstone: false,
+            samples_expected: false,
+        };
+        let bytes = encode_agg(meta, boot, header_epoch, &report);
+        fs::write(dir.join(agg_name(window_id)), bytes).expect("write raw window");
+    }
+
+    #[test]
+    fn legacy_windows_are_claimed_by_default_and_reported_as_is() {
+        let dir = TempDir::new("legacy-claim");
+        write_raw_window(dir.path(), &boot_hash("boot-test"), 0, 3);
+        let spool = default_spool(&dir);
+
+        assert_eq!(spool.stats().windows, 1, "a legacy window is claimed");
+        assert_eq!(spool.stats().quarantined_total, 0);
+        let batch = spool.oldest_batch(10, 1 << 20).expect("read batch");
+        assert_eq!(
+            batch_ids(&batch),
+            vec![3],
+            "the claimed window keeps its monotonic id (no restamping)"
+        );
+    }
+
+    #[test]
+    fn legacy_windows_can_be_quarantined_on_request() {
+        let dir = TempDir::new("legacy-quarantine");
+        write_raw_window(dir.path(), &boot_hash("boot-test"), 0, 3);
+        let mut config = SpoolConfig::new(dir.path());
+        config.legacy = LegacyPolicy::Quarantine;
+        let spool = open_spool(&dir, config, "boot-test");
+
+        assert_eq!(spool.stats().windows, 0);
+        assert_eq!(spool.stats().quarantined_total, 1);
+        assert!(spool.oldest_batch(10, 1 << 20).expect("batch").is_empty());
+        assert_eq!(dir_names(dir.path().join("quarantine").as_path()).len(), 1);
+    }
+
+    #[test]
+    fn invalid_legacy_window_ids_are_quarantined() {
+        let dir = TempDir::new("legacy-invalid");
+        let boot = boot_hash("boot-test");
+        write_raw_window(dir.path(), &boot, 0, 0);
+        write_raw_window(dir.path(), &boot, 0, 1 << 40);
+        let spool = default_spool(&dir);
+        assert_eq!(spool.stats().windows, 0);
+        assert_eq!(spool.stats().quarantined_total, 2);
+    }
+
+    #[test]
+    fn a_window_from_a_later_epoch_is_quarantined() {
+        let dir = TempDir::new("later-epoch");
+        write_raw_window(
+            dir.path(),
+            &boot_hash("boot-test"),
+            crate::epoch::wire_window_id(2, 4),
+            4,
+        );
+        let spool = default_spool(&dir);
+        assert_eq!(
+            spool.stats().quarantined_total,
+            1,
+            "a window of a later boot epoch cannot belong to this run"
+        );
+        assert_eq!(spool.stats().windows, 0);
+    }
+
+    #[test]
+    fn an_older_epoch_on_the_same_boot_is_claimed() {
+        let dir = TempDir::new("older-epoch");
+        write_raw_window(
+            dir.path(),
+            &boot_hash("boot-test"),
+            crate::epoch::wire_window_id(1, 4),
+            4,
+        );
+        let spool = open_spool_with(
+            &dir,
+            SpoolConfig::new(dir.path()),
+            SpoolIdentity::new(Some("boot-test"), 2),
+        );
+        assert_eq!(
+            spool.stats().windows,
+            1,
+            "same boot, older epoch: the backlog is still deliverable"
+        );
+    }
+
+    #[test]
+    fn scan_max_epoch_reads_only_aggregate_headers() {
+        let dir = TempDir::new("scan-max-epoch");
+        assert_eq!(
+            scan_max_epoch(dir.path()).expect("scan empty spool"),
+            None,
+            "an empty spool has no epoch hint"
+        );
+        write_raw_window(dir.path(), &boot_hash("boot-test"), 0, 1);
+        write_raw_window(
+            dir.path(),
+            &boot_hash("boot-test"),
+            crate::epoch::wire_window_id(1, 5),
+            5,
+        );
+        write_raw_window(
+            dir.path(),
+            &boot_hash("boot-test"),
+            crate::epoch::wire_window_id(3, 7),
+            7,
+        );
+        fs::write(dir.path().join(agg_name(9)), b"not an aggregate").expect("write junk");
+        assert_eq!(
+            scan_max_epoch(dir.path()).expect("scan spool"),
+            Some(3),
+            "legacy files and junk do not contribute an epoch"
+        );
+        assert_eq!(
+            scan_max_epoch(Path::new("/nonexistent/probe-agent-spool")).expect("missing dir"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unknown_boot_id_hashes_a_fixed_value() {
+        assert_eq!(boot_hash_for(None), boot_hash("unknown-boot"));
+        assert_ne!(boot_hash_for(None), boot_hash("boot-test"));
     }
 
     #[test]

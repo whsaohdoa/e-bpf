@@ -29,13 +29,13 @@ use std::{
 
 use anyhow::Result;
 use probe::{
-    aggregate::{AggRecord, window_start_ns},
+    aggregate::AggRecord,
     sink::{AggSink, ReportSample, SampleSink},
 };
 use probe_common::ACTION_BLOCK;
 use prost::Message as _;
 
-use crate::{clock::ClockOffset, keyhash, pb, spool::Spool};
+use crate::{clock::ClockOffset, epoch, keyhash, pb, spool::Spool};
 
 /// §2.7: at most 1000 windows per `ReportWindows` call.
 pub const MAX_WINDOWS_PER_BATCH: usize = 1_000;
@@ -79,6 +79,9 @@ pub struct ReportSink {
     samples: SampleStash,
     clock: ClockOffset,
     window_ns: u64,
+    /// Boot epoch stamped into every wire window id (E8-4 D9).  It is never
+    /// zero: windows are always reported under a resolvable epoch.
+    epoch: u64,
     limits: Limits,
     /// `false` when sample reporting is switched off (`--report-samples=off`):
     /// an aggregate row then has no sample *by design*, so it must not be
@@ -122,10 +125,33 @@ impl ReportSink {
             samples: SampleStash::default(),
             clock,
             window_ns,
+            // E8-4: tests and any caller that does not know the epoch yet use
+            // the first real epoch.  Zero is the legacy (E8-3) marker and must
+            // never be stamped by this sink.
+            epoch: 1,
             limits: Limits::default(),
             expect_samples: true,
             counters: Counters::default(),
         }
+    }
+
+    /// Sets the boot epoch stamped into reported window ids (E8-4 D9).
+    ///
+    /// The value comes from [`crate::epoch::resolve_epoch`] at startup; see
+    /// `<state-dir>/epoch.json`.
+    pub fn with_epoch(mut self, epoch: u64) -> Self {
+        assert!(
+            (1..=epoch::MAX_EPOCH).contains(&epoch),
+            "the boot epoch must be in 1..={}, got {epoch}",
+            epoch::MAX_EPOCH
+        );
+        self.epoch = epoch;
+        self
+    }
+
+    /// The epoch this sink stamps into wire window ids.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Overrides the per-window selection limits.
@@ -249,6 +275,11 @@ impl AggSink for ReportSink {
     /// the kept keys fill the remaining budget in the same order, at most
     /// `max_samples`.  Any omission sets `truncated`, and a key whose sample was
     /// dropped for any reason gets `sample_dropped` (§4.3, D2/D3).
+    ///
+    /// E8-4: the pipeline counts windows from zero in this boot, so this is
+    /// where the boot epoch is stamped: the spool, the reporter and the wire see
+    /// `wire_window_id(epoch, mono)` only.  Samples are stashed per monotonic
+    /// window id, so the join happens before the stamping.
     fn write_rows(&mut self, rows: &[AggRecord]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -262,10 +293,11 @@ impl AggSink for ReportSink {
         let mut prepared: Vec<PreparedRow> = rows
             .iter()
             .map(|row| {
-                let window_start_mono = window_start_ns(row.window_id, self.window_ns);
+                let wire_window = epoch::wire_window_id(self.epoch, row.window_id);
+                let window_start_mono = epoch::window_start_ns(wire_window, self.window_ns);
                 let key_hash = keyhash::key_hash(&row.key);
                 PreparedRow {
-                    window_id: row.window_id,
+                    window_id: wire_window,
                     complete: row.window_complete,
                     block: row.key.action == ACTION_BLOCK,
                     key_hash,
@@ -320,10 +352,11 @@ impl AggSink for ReportSink {
                 window_id: prepared.window_id,
                 window_ms,
                 complete: prepared.complete,
-                // Display value only; alignment uses `window_id` (§9).
+                // Display value only; alignment uses `window_id` (§9), and the
+                // multiplication runs on the monotonic part (§4.2).
                 window_start: Some(
                     self.clock
-                        .timestamp(window_start_ns(prepared.window_id, self.window_ns)),
+                        .timestamp(epoch::window_start_ns(prepared.window_id, self.window_ns)),
                 ),
                 aggregates: vec![prepared.aggregate],
                 truncated: false,
@@ -331,7 +364,9 @@ impl AggSink for ReportSink {
             });
         }
         for window in &mut windows {
-            let stashed = self.samples.take(window.window_id);
+            // The pipeline stashes samples under the monotonic id; the wire id
+            // in the window only differs in its high epoch bits.
+            let stashed = self.samples.take(epoch::mono_window_of(window.window_id));
             self.assemble_window(window, stashed);
             let samples = std::mem::take(&mut window.samples);
             match self.spool.commit(window, &samples, self.expect_samples) {
@@ -718,7 +753,7 @@ mod tests {
         assert_eq!(batch.windows.len(), 2);
 
         let first = &batch.windows[0];
-        assert_eq!(first.window_id, 7);
+        assert_eq!(first.window_id, epoch::wire_window_id(1, 7));
         assert_eq!(first.window_ms, 1_000);
         assert!(first.complete);
         assert_eq!(first.aggregates.len(), 2);
@@ -730,8 +765,44 @@ mod tests {
         assert_eq!(start.seconds, 1_700_000_007);
         assert_eq!(start.nanos, 0);
 
-        assert_eq!(batch.windows[1].window_id, 8);
+        assert_eq!(batch.windows[1].window_id, epoch::wire_window_id(1, 8));
         assert_eq!(spool.stats().windows, 0, "an acked batch is deleted");
+    }
+
+    #[test]
+    fn write_rows_stamps_the_configured_epoch_and_keeps_display_time_mono() {
+        let mut sink = sink().with_epoch(3);
+        AggSink::write_rows(&mut sink, &[row(7, 1)]).expect("write_rows");
+        let batch = take_batch(&sink).expect("one batch");
+        let window = &batch.windows[0];
+        assert_eq!(window.window_id, epoch::wire_window_id(3, 7));
+        assert_eq!(epoch::mono_window_of(window.window_id), 7);
+        assert_eq!(window.aggregates[0].first_seen_offset_ns, 10);
+        assert_eq!(window.aggregates[0].last_seen_offset_ns, 900);
+        // The displayed start still comes from the monotonic window, not from
+        // `wire_window_id(epoch, mono) * window_ns`.
+        let start = window.window_start.as_ref().expect("window_start");
+        assert_eq!(start.seconds, 1_700_000_007);
+        assert_eq!(start.nanos, 0);
+    }
+
+    #[test]
+    fn the_worst_case_wire_id_does_not_overflow_the_display_time() {
+        let mut sink = sink().with_epoch(epoch::MAX_EPOCH);
+        let mut record = row(7, 1);
+        record.window_id = epoch::MONO_MASK;
+        AggSink::write_rows(&mut sink, &[record]).expect("write_rows");
+        let batch = take_batch(&sink).expect("one batch");
+        let window = &batch.windows[0];
+        assert_eq!(
+            window.window_id,
+            epoch::wire_window_id(epoch::MAX_EPOCH, epoch::MONO_MASK)
+        );
+        assert_eq!(epoch::mono_window_of(window.window_id), epoch::MONO_MASK);
+        assert!(
+            window.window_start.is_some(),
+            "display arithmetic must stay on the monotonic part and saturate"
+        );
     }
 
     #[test]
@@ -787,7 +858,11 @@ mod tests {
         AggSink::write_rows(&mut sink, &[row(3, 3)]).expect("write_rows");
 
         let batch = take_batch(&sink).expect("all three windows");
-        let ids: Vec<u64> = batch.windows.iter().map(|w| w.window_id).collect();
+        let ids: Vec<u64> = batch
+            .windows
+            .iter()
+            .map(|w| epoch::mono_window_of(w.window_id))
+            .collect();
         assert_eq!(ids, vec![1, 2, 3], "window 2 is truncated, not dropped");
         let window = &batch.windows[1];
         assert!(window.truncated, "aggregates were omitted for the budget");

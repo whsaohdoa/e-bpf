@@ -163,7 +163,7 @@ async fn applies_the_published_config_and_reports_it_in_the_heartbeat() -> anyho
         &[sample_of(&rows[0], "10.9.0.1:1000 -> 10.9.0.2:80 tcp")],
     );
     wait_for(Duration::from_secs(5), || {
-        harness.mock.shared().cursor() == Some(2)
+        harness.mock.shared().cursor() == Some(agent::epoch::wire_window_id(1, 2))
     })
     .await?;
     let first = harness.mock.shared().reports();
@@ -241,7 +241,7 @@ async fn applies_the_published_config_and_reports_it_in_the_heartbeat() -> anyho
 
     harness.write(&[row(3, 1000)]);
     wait_for(Duration::from_secs(5), || {
-        harness.mock.shared().cursor() == Some(3)
+        harness.mock.shared().cursor() == Some(agent::epoch::wire_window_id(1, 3))
     })
     .await?;
 
@@ -256,7 +256,10 @@ async fn applies_the_published_config_and_reports_it_in_the_heartbeat() -> anyho
             seen.push(window.window_id);
         }
     }
-    assert_eq!(seen, vec![1, 2, 3]);
+    let expected: Vec<u64> = (1..=3)
+        .map(|window_id| agent::epoch::wire_window_id(1, window_id))
+        .collect();
+    assert_eq!(seen, expected);
 
     harness.stop().await?;
     Ok(())

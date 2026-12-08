@@ -20,7 +20,7 @@ use agent::{
     client::{Rpc, tonic::TonicClient},
     mock::{MockConfig, MockControl, MockHandle, RecordingApply, wait_for, window_report},
     pb,
-    spool::{CommitOutcome, DiskSpool, Spool, SpoolConfig},
+    spool::{CommitOutcome, DiskSpool, Spool, SpoolConfig, SpoolIdentity},
 };
 use tonic::Status;
 
@@ -68,7 +68,10 @@ fn fast_mock() -> MockConfig {
 }
 
 fn open_spool(dir: &Path) -> Arc<DiskSpool> {
-    Arc::new(DiskSpool::open(SpoolConfig::new(dir), "boot-a").expect("open the disk spool"))
+    Arc::new(
+        DiskSpool::open(SpoolConfig::new(dir), SpoolIdentity::new(Some("boot-a"), 1))
+            .expect("open the disk spool"),
+    )
 }
 
 type AgentTask = tokio::task::JoinHandle<anyhow::Result<()>>;

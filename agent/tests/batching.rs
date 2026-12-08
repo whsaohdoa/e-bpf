@@ -78,7 +78,7 @@ async fn more_than_a_thousand_windows_are_split_into_batches() -> anyhow::Result
     sink.write_rows(&rows)?;
 
     wait_for(Duration::from_secs(20), || {
-        mock.shared().cursor() == Some(1001)
+        mock.shared().cursor() == Some(agent::epoch::wire_window_id(1, 1001))
     })
     .await?;
 
@@ -94,7 +94,10 @@ async fn more_than_a_thousand_windows_are_split_into_batches() -> anyhow::Result
     }
     assert_eq!(ids.len(), 1001, "every window is submitted exactly once");
     ids.sort_unstable();
-    assert_eq!(ids, (1..=1001).collect::<Vec<_>>());
+    let expected: Vec<u64> = (1..=1001)
+        .map(|window_id| agent::epoch::wire_window_id(1, window_id))
+        .collect();
+    assert_eq!(ids, expected);
 
     let _ = tx.send(());
     task.await??;

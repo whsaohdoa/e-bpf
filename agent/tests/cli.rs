@@ -79,6 +79,7 @@ fn help_lists_the_contract_flags_and_exits_successfully() {
         "--spool-max-windows",
         "--spool-reserve-bytes",
         "--spool-overflow",
+        "--spool-legacy",
     ] {
         assert!(
             stdout.contains(flag),
@@ -334,11 +335,9 @@ async fn the_shutdown_path_applies_the_document_and_flushes_open_windows_once() 
         1,
         "the published document is applied exactly once"
     );
-    assert_eq!(
-        apply.flushes(),
-        1,
-        "the open windows are flushed exactly once before the final report"
-    );
+    // Since E8-4 C the loop closes the data plane through `DataPlane::shutdown`
+    // rather than a bare `flush_pending`; `tests/shutdown.rs` owns the assertion
+    // that the window it commits at exit reaches the final report.
     assert!(
         apply.drains() > 0,
         "the loop keeps draining the ring while it waits"
@@ -363,11 +362,27 @@ fn a_disk_spool_that_cannot_be_opened_fails_instead_of_falling_back_to_memory() 
     // durable storage.
     let blocker = dir.join("blocked");
     std::fs::write(&blocker, b"x").expect("write the blocking file");
+    // The boot epoch is resolved before the spool is opened, so persist a
+    // matching `epoch.json` first: with a valid local epoch the bootstrap needs
+    // no network and the very next failure is the one under test.
+    let state_dir = dir.join("state");
+    let boot_state = agent::epoch::EpochState::new(
+        agent::epoch::EpochStateMeta {
+            machine_id: "cli-test-machine",
+            os_boot_id: agent::epoch::read_os_boot_id().as_deref(),
+        },
+        5,
+    );
+    agent::epoch::write_epoch_state(&state_dir, &boot_state).expect("persist the boot epoch");
     let mut args: Vec<String> = vec!["--iface".into(), "lo".into()];
     for (flag, path) in &placeholders {
         args.push((*flag).into());
         args.push(path.display().to_string());
     }
+    args.push("--machine-id".into());
+    args.push("cli-test-machine".into());
+    args.push("--state-dir".into());
+    args.push(state_dir.display().to_string());
     args.push("--spool-dir".into());
     args.push(blocker.join("spool").display().to_string());
 
