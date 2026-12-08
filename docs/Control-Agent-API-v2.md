@@ -116,12 +116,14 @@ REST 首版让 agent 在 register 里自报 `cert_fingerprint_sha256`，本版�
 | 项 | 上限 | 越界行为 |
 | --- | --- | --- |
 | `ConfigEnvelope.document` | 64 KiB | 控制面发布时拒绝：`INVALID_ARGUMENT` + `config.too_large` |
-| `ReportWindowsRequest` | 1000 个窗口 或 4 MiB | `RESOURCE_EXHAUSTED` + `report.batch_too_large`，agent 拆批 |
-| 其他消息 | 1 MiB | `RESOURCE_EXHAUSTED` + `request.too_large` |
+| `ReportWindowsRequest` | 1000 个窗口 | `RESOURCE_EXHAUSTED` + `report.batch_too_large`，agent 拆批 |
+| 任一消息（传输层） | 4 MiB 字节 | codec 在业务逻辑前直接拒绝：裸 `RESOURCE_EXHAUSTED`，无 `x-error-code`（不产生业务码） |
+| 其他消息 | 1 MiB | `RESOURCE_EXHAUSTED` + `request.too_large`，不带 `x-retry-after-ms` |
 | `rules` 条数 | ≤ 20（计划 :212） | 发布时拒绝：`config.invalid_document` |
 
 - 两侧都把 `max_decoding_message_size`（Rust）/ `maxInboundMessageSize`（Java）显式设为 4 MiB，不要依赖库默认值随版本变化。
 - 4 MiB 是相对 REST 版 1 MiB 的上调：proto 批量约为 JSON 的 1/4，同样的窗口数不再撞上限。
+- 4 MiB 是传输层硬上限，不是业务错误码：超限请求在进入业务逻辑前被 codec 拒绝（`RESOURCE_EXHAUSTED`，无 `x-error-code`）；`report.batch_too_large` 只覆盖「窗口数 > 1000」这一业务条件，不覆盖 4 MiB。
 
 ---
 
@@ -964,7 +966,7 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 | `code` | status | 触发条件 | agent 动作 |
 | --- | --- | --- | --- |
 | `request.invalid` | `INVALID_ARGUMENT` | 字段非法 / 必填缺失 / `UNSPECIFIED` 枚举 | 记错，不重试 |
-| `request.too_large` | `RESOURCE_EXHAUSTED` | 非报告类消息 > 1 MiB | 记错，不重试 |
+| `request.too_large` | `RESOURCE_EXHAUSTED` | 非报告类消息 > 1 MiB（不带 `x-retry-after-ms`） | 记错，不重试 |
 | `agent.unauthenticated` | `UNAUTHENTICATED` | 无 client cert / 证书链不受信 | 退出（配置错误，重试无意义） |
 | `agent.identity_mismatch` | `PERMISSION_DENIED` | CN 查不到 / 证书指纹与库不符 | 退出 |
 | `agent.machine_conflict` | `FAILED_PRECONDITION` | `machine_id` 与既有绑定不一致 | 退出，报运维 |
@@ -973,7 +975,7 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 | `ack.version_unknown` | `FAILED_PRECONDITION` | ack 的 `version > desired_version` | 记错，重拉配置 |
 | `config.too_large` | `INVALID_ARGUMENT` | `document` > 64 KiB | 发布侧配置错误 |
 | `config.invalid_document` | `INVALID_ARGUMENT` | 值域非法 / `rule_index` 不连续 / `priority` 重复 | 发布侧配置错误 |
-| `report.batch_too_large` | `RESOURCE_EXHAUSTED` | 超 1000 窗口或 4 MiB | 拆批重发 |
+| `report.batch_too_large` | `RESOURCE_EXHAUSTED` | `windows` 数 > 1000（4 MiB 字节上限由传输层强制，无 `x-error-code`，不产生本码） | 拆批重发 |
 | `report.malformed` | `INVALID_ARGUMENT` | 窗口号回退 / 窗口字段缺失 / 维度非法（`direction`、`family`、16 B 长度、`dst_port`、`protocol`、窗口 bits） | 丢弃该批并记错（不重试同一批） |
 | `report.window_too_old` | （响应字段） | 窗口号早于游标 1000 以上 | 记 `rejected_windows`，跳过 |
 | `server.busy` | `RESOURCE_EXHAUSTED` | 控制面过载 | 按 `x-retry-after-ms` 退避 |
