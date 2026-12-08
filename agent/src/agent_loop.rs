@@ -19,9 +19,14 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+use prost::Message;
 
 use crate::{
     backoff::{self, Backoff},
@@ -31,7 +36,8 @@ use crate::{
     driver::DataPlane,
     error::{AckErrorCode, ServerErrorCode},
     pb,
-    report::ReportQueue,
+    report::{MAX_BATCH_BYTES, MAX_WINDOWS_PER_BATCH},
+    spool::Spool,
 };
 
 /// Contract §2.6: the whole graceful shutdown has a 5s budget, of which the
@@ -53,6 +59,46 @@ const DEFAULT_IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// §6.2: the only document schema this agent understands.
 pub const SUPPORTED_SCHEMA: u32 = 1;
+
+/// How often the reporter looks at the spool while it is empty.
+const REPORTER_IDLE_POLL: Duration = Duration::from_millis(100);
+
+/// How long shutdown waits for the reporter task to notice the stop signal
+/// before it aborts the task (the spool keeps the windows either way).
+const REPORTER_STOP_DEADLINE: Duration = Duration::from_millis(500);
+
+/// Counters the reporter task publishes for logs and tests (§6.1).
+///
+/// There is no metrics dependency: the values are plain atomics exposed through
+/// [`AgentLoop::reporter_stats`] and turned into structured log lines.
+#[derive(Debug, Default)]
+pub struct ReporterStats {
+    /// Failed `ReportWindows` attempts, retried or not (§6.1
+    /// `report_retries_total`).
+    report_retries_total: AtomicU64,
+    /// Batches the control plane accepted (any of accepted/duplicates accepted).
+    batches_reported_total: AtomicU64,
+    /// Windows deleted because the server's cursor was past them (§6.1
+    /// `gap_windows_total`).
+    pub(crate) gap_windows_total: AtomicU64,
+}
+
+impl ReporterStats {
+    /// Failed report attempts so far.
+    pub fn report_retries(&self) -> u64 {
+        self.report_retries_total.load(Ordering::Relaxed)
+    }
+
+    /// Batches acknowledged so far.
+    pub fn batches_reported(&self) -> u64 {
+        self.batches_reported_total.load(Ordering::Relaxed)
+    }
+
+    /// Windows discarded because they were behind the server cursor.
+    pub fn gap_windows(&self) -> u64 {
+        self.gap_windows_total.load(Ordering::Relaxed)
+    }
+}
 
 /// The data path as the state machine sees it.
 ///
@@ -218,17 +264,20 @@ fn random_boot_id() -> String {
 /// The state machine.
 ///
 /// Generic over the client and the applier so tests can inject either without a
-/// trait object; the reporter side comes in as a [`ReportQueue`] shared with the
-/// [`crate::report::ReportSink`] the probe writes to.
+/// trait object; the reporter side is a separate task that owns an
+/// `Arc<dyn Spool>` shared with the [`crate::report::ReportSink`] the probe
+/// writes to (§6.1 D7), so a slow control plane never stalls the data path.
 ///
 /// The applier is also the data plane ([`DataPlane`]): it owns the eBPF object,
 /// so the loop is the only component that can drain the ring or apply a
 /// configuration.  That is deliberate — a second owner would race with `apply`.
-pub struct AgentLoop<C: ControlClient, A: ConfigApply + DataPlane> {
-    client: C,
+pub struct AgentLoop<C: ControlClient + 'static, A: ConfigApply + DataPlane> {
+    client: Arc<C>,
     apply: A,
     cfg: AgentConfig,
-    reports: ReportQueue,
+    /// The bounded, crash-safe window spool; also the source of truth for what
+    /// is still owed to the control plane.
+    spool: Arc<dyn Spool>,
     sleeper: Arc<dyn Sleeper>,
     /// Whether retry delays get the §2.6 jitter. Production keeps it on;
     /// tests turn it off so they can assert the table's milliseconds.
@@ -242,8 +291,14 @@ pub struct AgentLoop<C: ControlClient, A: ConfigApply + DataPlane> {
     desired_version: u64,
     desired_sha256: Vec<u8>,
     /// Last window the control plane confirmed (§5.6); windows at or below it
-    /// are never resent.
-    last_window_id: u64,
+    /// are never resent. Shared with the reporter task.
+    last_ack: Arc<AtomicU64>,
+    /// Reporter task counters and the task itself, so a panic can be noticed
+    /// and the task restarted without losing the spool.
+    reporter_stats: Arc<ReporterStats>,
+    reporter: Option<tokio::task::JoinHandle<Result<(), AgentError>>>,
+    /// Shutdown broadcast to the reporter task (`true` = stop).
+    stop_reporting: Option<tokio::sync::watch::Sender<bool>>,
     watch: Option<crate::client::WatchStream>,
     /// Cleared when the server answers `UNIMPLEMENTED` (§5.7).
     watch_supported: bool,
@@ -256,10 +311,10 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
     pub fn new(client: C, apply: A, cfg: AgentConfig) -> Self {
         let applied_version = apply.applied_version();
         Self {
-            client,
+            client: Arc::new(client),
             apply,
             cfg,
-            reports: ReportQueue::default(),
+            spool: Arc::new(crate::spool::MemorySpool::new()),
             sleeper: Arc::new(TokioSleeper),
             backoff_jitter: true,
             clock: None,
@@ -270,7 +325,10 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
             applied_sha256: Vec::new(),
             desired_version: applied_version,
             desired_sha256: Vec::new(),
-            last_window_id: 0,
+            last_ack: Arc::new(AtomicU64::new(0)),
+            reporter_stats: Arc::new(ReporterStats::default()),
+            reporter: None,
+            stop_reporting: None,
             watch: None,
             watch_supported: true,
             watch_backoff: Backoff::new(
@@ -280,11 +338,11 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         }
     }
 
-    /// Shares the queue written by [`crate::report::ReportSink`].
+    /// Shares the spool written by [`crate::report::ReportSink`].
     ///
-    /// Without this the loop would queue nothing and never report.
-    pub fn with_reports(mut self, reports: ReportQueue) -> Self {
-        self.reports = reports;
+    /// Without this the loop would see no windows and never report.
+    pub fn with_spool(mut self, spool: Arc<dyn Spool>) -> Self {
+        self.spool = spool;
         self
     }
 
@@ -308,6 +366,16 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         self
     }
 
+    /// The spool the loop reports from.
+    pub fn spool(&self) -> Arc<dyn Spool> {
+        self.spool.clone()
+    }
+
+    /// Reporter counters, live for tests.
+    pub fn reporter_stats(&self) -> Arc<ReporterStats> {
+        self.reporter_stats.clone()
+    }
+
     /// Agent id assigned by `Register` (empty before the first one succeeds).
     pub fn agent_id(&self) -> &str {
         &self.agent_id
@@ -315,30 +383,52 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
 
     /// Highest window the control plane has confirmed.
     pub fn last_window_id(&self) -> u64 {
-        self.last_window_id
+        self.last_ack.load(Ordering::Relaxed)
     }
 
     /// Runs until `shutdown` resolves.
     ///
-    /// `Err` means "exit non-zero"; on a graceful shutdown the loop sends one
-    /// final partial report (bounded by [`Self::shutdown_report_deadline`]) and
-    /// returns `Ok(())`.
+    /// `Err` means "exit non-zero"; on a graceful shutdown the loop stops the
+    /// reporter, sends one final partial report (bounded by
+    /// [`Self::shutdown_report_deadline`]) and returns `Ok(())`.  The spool is
+    /// left on disk in every case.
     pub async fn run(&mut self, shutdown: impl Future<Output = ()>) -> Result<(), AgentError> {
         let mut shutdown = std::pin::pin!(shutdown);
         let result = self.steps(&mut shutdown).await;
+        self.stop_reporter().await;
         match result {
             Ok(()) | Err(AgentError::Shutdown) => {
                 // A partial window is still useful: write it before the final
                 // report so the control plane sees the packets counted so far.
-                // ReportSink only queues in memory, so this cannot hang, and a
-                // failure here must not turn a clean exit into a non-zero one.
+                // Shutdown must never turn a clean exit into a non-zero one.
                 if let Err(error) = self.apply.flush_pending() {
                     log::warn!("cannot flush the open windows on shutdown: {error:#}");
                 }
                 self.final_report().await;
+                if let Err(error) = self.spool.flush() {
+                    log::warn!("cannot fsync the spool on shutdown: {error:#}");
+                }
                 Ok(())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Signals the reporter task and waits briefly for it to exit.
+    ///
+    /// A reporter blocked in a 10s RPC must not eat the shutdown budget, so the
+    /// task is aborted once the deadline passes; the spool still holds every
+    /// unacknowledged window.
+    async fn stop_reporter(&mut self) {
+        if let Some(stop) = self.stop_reporting.take() {
+            let _ = stop.send(true);
+        }
+        let Some(handle) = self.reporter.take() else {
+            return;
+        };
+        match tokio::time::timeout(REPORTER_STOP_DEADLINE, handle).await {
+            Ok(_) => {}
+            Err(_) => log::warn!("reporter task did not stop within {REPORTER_STOP_DEADLINE:?}"),
         }
     }
 
@@ -452,8 +542,25 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         )
         .await?;
         // Absent means "never reported"; a window 0 is a real window.
-        self.last_window_id = response.last_window_id.unwrap_or(0);
-        log::info!("resuming after window {}", self.last_window_id);
+        let cursor = response.last_window_id.unwrap_or(0);
+        self.last_ack.store(cursor, Ordering::Relaxed);
+        log::info!("resuming after window {cursor}");
+        // §5.6: the server's cursor is authoritative.  Windows at or below it
+        // are already committed (or too old to ever be accepted) and are
+        // deleted instead of resent; each one is a gap the control plane will
+        // never see, hence the counter.
+        match self.spool.drop_through(cursor) {
+            Ok(0) => {}
+            Ok(removed) => {
+                self.reporter_stats
+                    .gap_windows_total
+                    .fetch_add(removed as u64, Ordering::Relaxed);
+                log::warn!(
+                    "dropped {removed} spooled window(s) at or below the server cursor {cursor}"
+                );
+            }
+            Err(error) => log::warn!("cannot trim the spool below the server cursor: {error:#}"),
+        }
         Ok(())
     }
 
@@ -712,44 +819,36 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
 
     /// The steady state (§8): report what is queued, catch up on configuration,
     /// otherwise heartbeat at the cadence the server asked for.
+    /// The steady state: pump the data path, catch up on configuration, keep
+    /// the heartbeat fresh and let the reporter task drain the spool.
+    ///
+    /// Reporting runs in its own task (started once the cursor is known), so an
+    /// in-flight `ReportWindows` or a retry sleep can never stall the ring pump,
+    /// the heartbeat or Watch (§6.1).
     async fn main_loop<S: Future<Output = ()>>(
         &mut self,
         shutdown: &mut Pin<&mut S>,
     ) -> Result<(), AgentError> {
+        let (stop, _) = tokio::sync::watch::channel(false);
+        self.stop_reporting = Some(stop);
+        self.reporter = self.spawn_reporter();
         let mut next_heartbeat = tokio::time::Instant::now();
         let mut next_pump = tokio::time::Instant::now() + DATA_PLANE_INTERVAL;
         loop {
-            // 0. Data path first.  The ring buffer is small and a heartbeat or a
-            //    report may take seconds, so the loop drains on every iteration
+            // 0. Data path first.  The ring buffer is small and a control-plane
+            //    call may take seconds, so the loop drains on every iteration
             //    and on its own cadence while it waits.
             self.pump();
+            self.trim_spool();
 
-            // 1. Reports first: every window that waits is a window the control
-            //    plane cannot see, and the queue grows at the window rate.
-            if !self.reports.is_empty() {
-                // §5.6: anything at or below the confirmed cursor is already
-                // committed and must not be resubmitted.
-                let dropped = self.reports.drop_through(self.last_window_id);
-                if dropped > 0 {
-                    log::debug!(
-                        "dropped {dropped} queued window(s) at or below cursor {}",
-                        self.last_window_id
-                    );
-                }
-                if let Some(batch) = self.reports.pop_batch() {
-                    self.send_batch(batch, shutdown).await?;
-                    continue;
-                }
-            }
-
-            // 2. Configuration catch-up: `desired > current` (§5.2) or a Watch
+            // 1. Configuration catch-up: `desired > current` (§5.2) or a Watch
             //    notification that only names a version (§5.7).
             if self.desired_version > self.applied_version {
                 self.sync_config(shutdown).await?;
                 continue;
             }
 
-            // 3. Watch reconnection, when the backoff timer has expired.
+            // 2. Watch reconnection, when the backoff timer has expired.
             if self.watch.is_none()
                 && self.watch_supported
                 && tokio::time::Instant::now() >= self.watch_retry_at
@@ -758,8 +857,8 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                 continue;
             }
 
-            // 4. Nothing to do: wait for the next heartbeat, the next data-plane
-            //    pump, a notification, or shutdown.
+            // 3. Nothing to do: wait for the next heartbeat, the next data-plane
+            //    pump, a reporter event, a notification, or shutdown.
             let sleep = tokio::time::sleep_until(next_heartbeat);
             tokio::pin!(sleep);
             let pump_due = tokio::time::sleep_until(next_pump);
@@ -770,6 +869,7 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                         () = &mut *shutdown => Wait::Shutdown,
                         () = &mut sleep => Wait::Heartbeat,
                         () = &mut pump_due => Wait::Pump,
+                        reporter = next_reporter_event(&mut self.reporter) => Wait::Reporter(reporter),
                         notification = watch.next() => Wait::Notification(notification),
                     };
                     match outcome {
@@ -782,6 +882,10 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                         Wait::Pump => {
                             self.watch = Some(watch);
                             next_pump = tokio::time::Instant::now() + DATA_PLANE_INTERVAL;
+                        }
+                        Wait::Reporter(outcome) => {
+                            self.watch = Some(watch);
+                            self.handle_reporter_outcome(outcome)?;
                         }
                         Wait::Notification(Some(Ok(notification))) => {
                             self.watch = Some(watch);
@@ -796,6 +900,7 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                             self.desired_sha256.clear();
                         }
                         Wait::Notification(Some(Err(error))) => {
+                            self.watch = Some(watch);
                             log::warn!("watch: stream failed: {error}");
                             self.schedule_watch_retry(error)?;
                         }
@@ -808,68 +913,85 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                     }
                 }
                 None => {
-                    tokio::select! {
-                        () = &mut *shutdown => return Ok(()),
-                        () = &mut sleep => {
+                    let outcome = tokio::select! {
+                        () = &mut *shutdown => Wait::Shutdown,
+                        () = &mut sleep => Wait::Heartbeat,
+                        () = &mut pump_due => Wait::Pump,
+                        reporter = next_reporter_event(&mut self.reporter) => Wait::Reporter(reporter),
+                    };
+                    match outcome {
+                        Wait::Shutdown => return Ok(()),
+                        Wait::Heartbeat => {
                             self.heartbeat(shutdown).await?;
-                            next_heartbeat =
-                                tokio::time::Instant::now() + self.current_interval();
+                            next_heartbeat = tokio::time::Instant::now() + self.current_interval();
                         }
-                        () = &mut pump_due => {
+                        Wait::Pump => {
                             next_pump = tokio::time::Instant::now() + DATA_PLANE_INTERVAL;
                         }
+                        Wait::Reporter(outcome) => self.handle_reporter_outcome(outcome)?,
+                        Wait::Notification(_) => unreachable!("no watch connected"),
                     }
                 }
             }
         }
     }
 
-    /// §5.5: one batch out, cursor advanced from the response.
-    async fn send_batch<S: Future<Output = ()>>(
-        &mut self,
-        request: pb::ReportWindowsRequest,
-        shutdown: &mut Pin<&mut S>,
-    ) -> Result<(), AgentError> {
-        let submitted = request.windows.len();
-        let response = call_with_retry(
-            &*self.sleeper,
-            Rpc::ReportWindows,
-            self.backoff_jitter,
-            || self.client.report_windows(request.clone()),
+    /// Starts the reporter task with a fresh stop channel receiver.
+    fn spawn_reporter(&self) -> Option<tokio::task::JoinHandle<Result<(), AgentError>>> {
+        let shutdown = self.stop_reporting.as_ref()?.subscribe();
+        let reporter = Reporter {
+            client: self.client.clone(),
+            spool: self.spool.clone(),
+            sleeper: self.sleeper.clone(),
+            jitter: self.backoff_jitter,
+            last_ack: self.last_ack.clone(),
+            stats: self.reporter_stats.clone(),
             shutdown,
-        )
-        .await?;
+        };
+        Some(tokio::spawn(reporter.run()))
+    }
 
-        // §5.5: every submitted window must be accounted for; a mismatch means
-        // the control plane dropped rows and is worth an alert.
-        let accounted = u64::from(response.accepted)
-            + u64::from(response.duplicates)
-            + u64::from(response.rejected);
-        if accounted != submitted as u64 {
-            log::error!(
-                "ReportWindows: submitted {submitted} windows, control plane accounted for {accounted} \
-                 (accepted {}, duplicates {}, rejected {})",
-                response.accepted,
-                response.duplicates,
-                response.rejected
-            );
+    /// Restarts the reporter after a panic; propagates its terminal error.
+    ///
+    /// The spool is the source of truth, so losing the task never loses a
+    /// window: a restart re-reads it from disk.
+    fn handle_reporter_outcome(&mut self, outcome: ReporterOutcome) -> Result<(), AgentError> {
+        match outcome {
+            Ok(Ok(())) => {
+                log::warn!("reporter task exited on its own; restarting it");
+                self.reporter = self.spawn_reporter();
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error),
+            Err(join) if join.is_panic() => {
+                log::warn!("reporter task panicked ({join}); restarting it, the spool is intact");
+                self.reporter = self.spawn_reporter();
+                Ok(())
+            }
+            Err(join) => {
+                log::warn!("reporter task ended unexpectedly ({join}); restarting it");
+                self.reporter = self.spawn_reporter();
+                Ok(())
+            }
         }
-        for rejected in &response.rejected_windows {
-            log::warn!(
-                "window {} rejected: {}",
-                rejected.window_id,
-                rejected.error_code
-            );
+    }
+
+    /// Deletes spooled windows at or below the last acknowledged cursor.
+    ///
+    /// Normally the reporter deletes right after an acknowledgement; this is
+    /// the safety net for anything it missed.
+    fn trim_spool(&mut self) {
+        let cursor = self.last_ack.load(Ordering::Relaxed);
+        if cursor == 0 {
+            return;
         }
-        self.last_window_id = self.last_window_id.max(response.last_window_id);
-        log::debug!(
-            "reported {submitted} windows ({} accepted, {} duplicates, {} rejected); cursor now {}",
-            response.accepted,
-            response.duplicates,
-            response.rejected,
-            self.last_window_id
-        );
-        Ok(())
+        match self.spool.drop_through(cursor) {
+            Ok(0) => {}
+            Ok(removed) => {
+                log::debug!("dropped {removed} spooled window(s) at or below cursor {cursor}");
+            }
+            Err(error) => log::warn!("cannot trim the spool: {error:#}"),
+        }
     }
 
     /// §5.4: liveness, the desired-version hint and the capability heartbeat.
@@ -880,8 +1002,8 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         let request = pb::HeartbeatRequest {
             current_version: self.applied_version,
             config_state: self.apply.config_state() as i32,
-            last_reported_window_id: self.last_window_id,
-            pending_reports: u32::try_from(self.reports.len()).unwrap_or(u32::MAX),
+            last_reported_window_id: self.last_ack.load(Ordering::Relaxed),
+            pending_reports: u32::try_from(self.spool.stats().windows).unwrap_or(u32::MAX),
             watch_connected: self.watch.is_some(),
             agent_time: self.timestamp(),
         };
@@ -914,7 +1036,7 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
 
     /// Behind or with work queued: fast cadence. Caught up: idle cadence.
     fn current_interval(&self) -> Duration {
-        if self.desired_version > self.applied_version || !self.reports.is_empty() {
+        if self.desired_version > self.applied_version || self.spool.stats().windows > 0 {
             self.heartbeat_interval
         } else {
             self.idle_heartbeat_interval
@@ -930,40 +1052,50 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
 
     /// §2.6: a graceful shutdown ends with one best-effort partial report,
     /// bounded by [`AgentConfig::shutdown_report_deadline`].
+    ///
+    /// The batch goes out with `complete = false` and is never retried: the
+    /// process is leaving, and the spool keeps whatever the control plane did
+    /// not acknowledge.
     async fn final_report(&mut self) {
-        if self.reports.is_empty() {
+        let mut windows = match self
+            .spool
+            .oldest_batch(MAX_WINDOWS_PER_BATCH, MAX_BATCH_BYTES)
+        {
+            Ok(windows) => windows,
+            Err(error) => {
+                log::warn!("cannot read the spool for the final report: {error:#}");
+                return;
+            }
+        };
+        if windows.is_empty() {
             return;
         }
+        for window in &mut windows {
+            window.complete = false;
+        }
+        let submitted = windows.len();
+        let request = pb::ReportWindowsRequest { windows };
         let deadline = tokio::time::Instant::now() + self.cfg.shutdown_report_deadline;
-        loop {
-            let Some(batch) = self.reports.pop_batch() else {
-                return;
-            };
-            let submitted = batch.windows.len();
-            match tokio::time::timeout_at(deadline, self.client.report_windows(batch)).await {
-                Ok(Ok(response)) => {
-                    self.last_window_id = self.last_window_id.max(response.last_window_id);
-                    log::info!(
-                        "final report: {submitted} windows, cursor now {}",
-                        self.last_window_id
-                    );
+        match tokio::time::timeout_at(deadline, self.client.report_windows(request)).await {
+            Ok(Ok(response)) => {
+                let ack = self
+                    .last_ack
+                    .fetch_max(response.last_window_id, Ordering::Relaxed)
+                    .max(response.last_window_id);
+                if let Err(error) = self.spool.drop_through(ack) {
+                    log::warn!("cannot trim the spool after the final report: {error:#}");
                 }
-                Ok(Err(error)) => {
-                    // No retries: the process is leaving.
-                    log::warn!("final report failed ({error}); unsent windows are dropped");
-                    return;
-                }
-                Err(_) => {
-                    log::warn!(
-                        "final report exceeded its {:?} budget; unsent windows are dropped",
-                        self.cfg.shutdown_report_deadline
-                    );
-                    return;
-                }
+                log::info!("final report: {submitted} windows, cursor now {ack}");
             }
-            if tokio::time::Instant::now() >= deadline {
-                log::warn!("final report budget exhausted");
-                return;
+            Ok(Err(error)) => {
+                // No retries: the process is leaving; the spool keeps them.
+                log::warn!("final report failed ({error}); the spooled windows stay on disk");
+            }
+            Err(_) => {
+                log::warn!(
+                    "final report exceeded its {:?} budget; the spooled windows stay on disk",
+                    self.cfg.shutdown_report_deadline
+                );
             }
         }
     }
@@ -975,7 +1107,198 @@ enum Wait {
     Heartbeat,
     /// The data-plane pump timer fired; nothing else has to happen.
     Pump,
+    /// The reporter task ended (exit or panic); the loop restarts it.
+    Reporter(ReporterOutcome),
     Notification(Option<Result<pb::ConfigNotification, ClientError>>),
+}
+
+/// Outcome of the reporter task's join handle.
+type ReporterOutcome = Result<Result<(), AgentError>, tokio::task::JoinError>;
+
+/// Awaits the reporter task, or stays pending while none is running.
+async fn next_reporter_event(
+    handle: &mut Option<tokio::task::JoinHandle<Result<(), AgentError>>>,
+) -> ReporterOutcome {
+    match handle {
+        Some(handle) => (&mut *handle).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The reporting half of the state machine, running as its own task.
+///
+/// It owns nothing the data plane needs: only clones of the client, the spool
+/// and the sleeper.  Single-flight comes from being the only task that calls
+/// `ReportWindows`, so the loop can never have two batches in flight.
+struct Reporter {
+    client: Arc<dyn ControlClient>,
+    spool: Arc<dyn Spool>,
+    sleeper: Arc<dyn Sleeper>,
+    jitter: bool,
+    last_ack: Arc<AtomicU64>,
+    stats: Arc<ReporterStats>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Reporter {
+    async fn run(mut self) -> Result<(), AgentError> {
+        let schedule =
+            backoff::Schedule::for_rpc(Rpc::ReportWindows).expect("ReportWindows has a schedule");
+        let mut backoff = if self.jitter {
+            Backoff::new(schedule)
+        } else {
+            Backoff::deterministic(schedule)
+        };
+        loop {
+            if !self.wait_for_work().await {
+                return Ok(());
+            }
+            let mut windows = match self
+                .spool
+                .oldest_batch(MAX_WINDOWS_PER_BATCH, MAX_BATCH_BYTES)
+            {
+                Ok(windows) => windows,
+                Err(error) => {
+                    log::error!("cannot read a batch from the spool: {error:#}");
+                    continue;
+                }
+            };
+            if windows.is_empty() {
+                backoff.reset();
+                continue;
+            }
+            // E8-2's byte budget normally keeps every window small, but a reused
+            // spool or a lowered `--report-max-window-bytes` can still hand us a
+            // window that no longer fits the message limit. Truncate it (keep
+            // aggregates first, D2) rather than letting the whole batch fail
+            // with `batch_too_large`.
+            for window in &mut windows {
+                if window.encoded_len() > MAX_BATCH_BYTES {
+                    log::warn!(
+                        "window {}: {} bytes exceeds the batch limit; truncating before send",
+                        window.window_id,
+                        window.encoded_len()
+                    );
+                    crate::report::fit_window(window, MAX_BATCH_BYTES);
+                }
+            }
+            let request = pb::ReportWindowsRequest { windows };
+            let mut attempts = 0u32;
+            loop {
+                match self.client.report_windows(request.clone()).await {
+                    Ok(response) => {
+                        self.record(&request, &response);
+                        backoff.reset();
+                        break;
+                    }
+                    Err(error) if error.is_fatal() => {
+                        return Err(AgentError::Fatal {
+                            code: error
+                                .code()
+                                .unwrap_or(ServerErrorCode::AgentUnauthenticated),
+                            message: error.to_string(),
+                        });
+                    }
+                    Err(error) if !error.retryable() => {
+                        return Err(AgentError::Rejected {
+                            rpc: Rpc::ReportWindows,
+                            message: error.to_string(),
+                        });
+                    }
+                    Err(error) => {
+                        attempts += 1;
+                        self.stats
+                            .report_retries_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let Some(delay) = backoff.next_delay_with_retry_after(error.retry_after())
+                        else {
+                            return Err(AgentError::RetriesExhausted {
+                                rpc: Rpc::ReportWindows,
+                                attempts,
+                                message: error.to_string(),
+                            });
+                        };
+                        log::warn!("ReportWindows failed ({error}); retrying in {delay:?}");
+                        let sleep = self.sleeper.sleep(delay);
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            () = &mut sleep => {}
+                            changed = self.shutdown.changed() => {
+                                let _ = changed;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Waits for the next poll, or reports that shutdown was requested.
+    ///
+    /// The idle wait is a real timer: it must not burn CPU while the spool is
+    /// empty, and it is not part of the retry schedule the contract pins down.
+    async fn wait_for_work(&mut self) -> bool {
+        if *self.shutdown.borrow() {
+            return false;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(REPORTER_IDLE_POLL) => true,
+            changed = self.shutdown.changed() => {
+                let _ = changed;
+                false
+            }
+        }
+    }
+
+    /// Applies a successful response: cursor, rejected windows and counters.
+    fn record(&self, request: &pb::ReportWindowsRequest, response: &pb::ReportWindowsResponse) {
+        let submitted = request.windows.len();
+        // §5.5: every submitted window must be accounted for; a mismatch means
+        // the control plane dropped rows and is worth an alert.  Never delete on
+        // a mismatch: the response is not trustworthy enough to act per window.
+        let accounted = u64::from(response.accepted)
+            + u64::from(response.duplicates)
+            + u64::from(response.rejected);
+        if accounted != submitted as u64 {
+            log::error!(
+                "ReportWindows: submitted {submitted} windows, control plane accounted for \
+                 {accounted} (accepted {}, duplicates {}, rejected {})",
+                response.accepted,
+                response.duplicates,
+                response.rejected
+            );
+        }
+        for rejected in &response.rejected_windows {
+            log::warn!(
+                "window {} rejected: {}",
+                rejected.window_id,
+                rejected.error_code
+            );
+            if let Err(error) = self.spool.delete_window(rejected.window_id) {
+                log::warn!(
+                    "cannot delete rejected window {}: {error:#}",
+                    rejected.window_id
+                );
+            }
+        }
+        let ack = self
+            .last_ack
+            .fetch_max(response.last_window_id, Ordering::Relaxed)
+            .max(response.last_window_id);
+        if let Err(error) = self.spool.drop_through(ack) {
+            log::warn!("cannot trim the spool after an acknowledgement: {error:#}");
+        }
+        self.stats
+            .batches_reported_total
+            .fetch_add(1, Ordering::Relaxed);
+        log::debug!(
+            "reported {submitted} windows ({} accepted, {} duplicates, {} rejected); cursor now {ack}",
+            response.accepted,
+            response.duplicates,
+            response.rejected
+        );
+    }
 }
 
 /// Runs `op` until it succeeds, mapping failures per §12 and sleeping per §2.6.

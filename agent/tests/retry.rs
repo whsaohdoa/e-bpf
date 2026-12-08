@@ -11,6 +11,7 @@ use agent::{
     error::ServerErrorCode,
     mock::{MockConfig, MockControl, RecordingApply, config_document, wait_for},
     report::ReportSink,
+    spool::MemorySpool,
 };
 
 const WINDOW_NS: u64 = 1_000_000_000;
@@ -28,13 +29,13 @@ fn agent(
     apply: RecordingApply,
     sleeper: Arc<ManualSleeper>,
 ) -> anyhow::Result<AgentLoop<TonicClient, RecordingApply>> {
-    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS);
+    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS, MemorySpool::shared());
     Ok(AgentLoop::new(
         TonicClient::connect(&mock.client_config())?,
         apply,
         AgentConfig::new("machine-1", env!("CARGO_PKG_VERSION")),
     )
-    .with_reports(sink.queue())
+    .with_spool(sink.spool())
     // The contract's milliseconds are asserted below, so the §2.6 jitter is
     // off here only; a deployed agent keeps the jitter on.
     .with_deterministic_backoff()

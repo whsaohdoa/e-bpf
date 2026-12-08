@@ -39,6 +39,11 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "tim
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 
+# `spool::available_bytes` asks statvfs how much room the spool filesystem has
+# left; on other platforms the spool treats the answer as "plenty" (§6.3 #6).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [build-dependencies]
 # `tonic-prost-build` is the prost half of tonic 0.14's code generator; it
 # emits `Encoder`/`Decoder` impls plus the client and server stubs.

@@ -18,6 +18,7 @@ use agent::{
     mock::{MockConfig, MockControl, RecordingApply, config_document, wait_for},
     pb,
     report::ReportSink,
+    spool::MemorySpool,
 };
 
 /// The binary under test, built by cargo for this integration test.
@@ -69,6 +70,15 @@ fn help_lists_the_contract_flags_and_exits_successfully() {
         "--grace-ms",
         "--flush-ms",
         "--scan-ms",
+        "--report-samples",
+        "--max-samples-per-window",
+        "--report-max-window-bytes",
+        "--spool",
+        "--spool-dir",
+        "--spool-max-bytes",
+        "--spool-max-windows",
+        "--spool-reserve-bytes",
+        "--spool-overflow",
     ] {
         assert!(
             stdout.contains(flag),
@@ -78,6 +88,109 @@ fn help_lists_the_contract_flags_and_exits_successfully() {
     assert!(
         stdout.contains("https://127.0.0.1:9090"),
         "--control-endpoint's default must be visible:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("3500000"),
+        "--report-max-window-bytes' default must be visible:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("268435456"),
+        "--spool-max-bytes' default must be visible:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("drop-newest"),
+        "--spool-overflow's default must be visible:\n{stdout}"
+    );
+}
+
+#[test]
+fn spool_flags_are_validated_before_any_privileged_work() {
+    let dir = scratch("spool");
+    let placeholders = [
+        "--ca".to_owned(),
+        dir.join("ca.pem").display().to_string(),
+        "--cert".to_owned(),
+        dir.join("cert.pem").display().to_string(),
+        "--key".to_owned(),
+        dir.join("key.pem").display().to_string(),
+    ];
+    // An impossible plan (the reserve would eat the whole budget) is rejected
+    // by `validate` before any file is opened or any program is attached.
+    let mut args: Vec<&str> = vec!["--iface", "lo"];
+    args.extend(placeholders.iter().map(String::as_str));
+    args.extend(["--spool-max-bytes", "1000", "--spool-reserve-bytes", "1000"]);
+    let output = run(&args);
+    assert!(!output.status.success(), "an impossible budget must fail");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--spool-reserve-bytes") && stderr.contains("--spool-max-bytes"),
+        "the error must name both flags, got: {stderr}"
+    );
+
+    // Both overflow policies parse; a typo does not.
+    for policy in ["drop-newest", "drop-oldest"] {
+        let mut args: Vec<&str> = vec!["--iface", "lo"];
+        args.extend(placeholders.iter().map(String::as_str));
+        args.extend(["--spool-overflow", policy]);
+        assert_ne!(
+            run(&args).status.code(),
+            Some(2),
+            "--spool-overflow {policy} must be accepted by clap"
+        );
+    }
+    let mut args: Vec<&str> = vec!["--iface", "lo"];
+    args.extend(placeholders.iter().map(String::as_str));
+    args.extend(["--spool-overflow", "keep-everything"]);
+    let output = run(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "an unknown overflow policy is a usage error: {}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn report_samples_accepts_on_and_off_and_rejects_anything_else() {
+    let dir = scratch("samples");
+    let placeholders = [
+        "--ca".to_owned(),
+        dir.join("ca.pem").display().to_string(),
+        "--cert".to_owned(),
+        dir.join("cert.pem").display().to_string(),
+        "--key".to_owned(),
+        dir.join("key.pem").display().to_string(),
+    ];
+    for mode in ["on", "off"] {
+        let mut args: Vec<&str> = vec!["--iface", "lo"];
+        args.extend(placeholders.iter().map(String::as_str));
+        args.push("--report-samples");
+        args.push(mode);
+        let output = run(&args);
+        // clap accepted the value; the run fails later on the placeholder PEM
+        // file, not with the usage error clap would produce for a bad value.
+        assert_ne!(
+            output.status.code(),
+            Some(2),
+            "--report-samples {mode} must be accepted, got: {}",
+            stderr_of(&output)
+        );
+    }
+
+    let mut args: Vec<&str> = vec!["--iface", "lo"];
+    args.extend(placeholders.iter().map(String::as_str));
+    args.extend(["--report-samples", "maybe"]);
+    let output = run(&args);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "--report-samples maybe is a usage error (2), got: {}",
+        stderr_of(&output)
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("--report-samples") && stderr.contains("maybe"),
+        "the message must name the flag and the value:\n{stderr}"
     );
 }
 
@@ -184,14 +297,14 @@ async fn the_shutdown_path_applies_the_document_and_flushes_open_windows_once() 
     mock.shared().publish(1, config_document());
 
     let apply = RecordingApply::new();
-    let sink = ReportSink::new(ClockOffset::sample()?, 1_000_000_000);
+    let sink = ReportSink::new(ClockOffset::sample()?, 1_000_000_000, MemorySpool::shared());
     let client = agent::client::tonic::TonicClient::connect(&mock.client_config())?;
     let mut agent = AgentLoop::new(
         client,
         apply.clone(),
         AgentConfig::new("machine-1", env!("CARGO_PKG_VERSION")),
     )
-    .with_reports(sink.queue());
+    .with_spool(sink.spool());
 
     // The binary's SIGTERM handler resolves this future; from the loop's point of
     // view it is the same "shut down now" edge.
@@ -232,4 +345,43 @@ async fn the_shutdown_path_applies_the_document_and_flushes_open_windows_once() 
     );
 
     Ok(())
+}
+
+#[test]
+fn a_disk_spool_that_cannot_be_opened_fails_instead_of_falling_back_to_memory() {
+    let dir = scratch("spool-open");
+    let placeholders = [
+        ("--ca", dir.join("ca.pem")),
+        ("--cert", dir.join("cert.pem")),
+        ("--key", dir.join("key.pem")),
+    ];
+    for (_, path) in &placeholders {
+        std::fs::write(path, b"not a real pem, only bytes").expect("write a placeholder");
+    }
+    // A regular file where the spool directory should be: `DiskSpool::open`
+    // cannot create it and must abort (§6.3 #8) rather than pretend to have
+    // durable storage.
+    let blocker = dir.join("blocked");
+    std::fs::write(&blocker, b"x").expect("write the blocking file");
+    let mut args: Vec<String> = vec!["--iface".into(), "lo".into()];
+    for (flag, path) in &placeholders {
+        args.push((*flag).into());
+        args.push(path.display().to_string());
+    }
+    args.push("--spool-dir".into());
+    args.push(blocker.join("spool").display().to_string());
+
+    let output = Command::new(BIN)
+        .args(&args)
+        .output()
+        .expect("spawn probe-agent");
+    assert!(
+        !output.status.success(),
+        "an unopenable spool must abort the agent"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("open the window spool at"),
+        "the error must name the spool directory, got: {stderr}"
+    );
 }

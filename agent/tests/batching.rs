@@ -1,7 +1,7 @@
 //! S-B batching limits (§2.7, §5.5): ≥1001 windows go out in more than one
-//! batch, a window larger than the message limit is dropped instead of killing
-//! the agent, and the cursor handed back by `ReportWindows` prevents a window
-//! from being submitted twice.
+//! batch, a window larger than the message limit is *truncated* (E8-2, D2)
+//! instead of being dropped, and the cursor handed back by `ReportWindows`
+//! prevents a window from being submitted twice.
 
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use agent::{
     clock::ClockOffset,
     mock::{MockConfig, MockControl, RecordingApply, wait_for, window_report},
     report::{MAX_WINDOWS_PER_BATCH, ReportSink},
+    spool::MemorySpool,
 };
 use probe::{aggregate::AggRecord, sink::AggSink};
 use probe_common::AggKey;
@@ -53,14 +54,14 @@ fn agent(
         apply,
         AgentConfig::new("machine-1", env!("CARGO_PKG_VERSION")),
     )
-    .with_reports(sink.queue()))
+    .with_spool(sink.spool()))
 }
 
 #[tokio::test]
 async fn more_than_a_thousand_windows_are_split_into_batches() -> anyhow::Result<()> {
     let mock = MockControl::start(fast_mock(None)).await?;
     let apply = RecordingApply::new();
-    let mut sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS);
+    let mut sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS, MemorySpool::shared());
     let mut agent = agent(&mock, apply, &sink)?;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -101,10 +102,10 @@ async fn more_than_a_thousand_windows_are_split_into_batches() -> anyhow::Result
 }
 
 #[tokio::test]
-async fn an_oversize_window_is_dropped_and_the_rest_still_reports() -> anyhow::Result<()> {
+async fn an_oversize_window_is_truncated_and_the_rest_still_reports() -> anyhow::Result<()> {
     let mock = MockControl::start(fast_mock(None)).await?;
     let apply = RecordingApply::new();
-    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS);
+    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS, MemorySpool::shared());
     let mut agent = agent(&mock, apply, &sink)?;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -136,24 +137,41 @@ async fn an_oversize_window_is_dropped_and_the_rest_still_reports() -> anyhow::R
         "the fixture must exceed the 4 MiB limit, got {encoded} bytes"
     );
 
-    sink.queue().push(oversize);
-    sink.queue().push(window_report(2, 1000));
+    sink.spool().commit(&oversize, &[], true)?;
+    sink.spool().commit(&window_report(2, 1000), &[], true)?;
 
     wait_for(Duration::from_secs(20), || {
         mock.shared().cursor() == Some(2)
     })
     .await?;
 
-    let ids: Vec<u64> = mock
+    // E8-2 truncation moved into the reporter's pre-send fit check; the
+    // assertion below verifies the same property end to end.
+    let reported: Vec<agent::pb::WindowReport> = mock
         .shared()
         .reports()
         .iter()
-        .flat_map(|report| report.windows.iter().map(|window| window.window_id))
+        .flat_map(|report| report.windows.clone())
         .collect();
+    let ids: Vec<u64> = reported.iter().map(|window| window.window_id).collect();
     assert_eq!(
         ids,
-        vec![2],
-        "the oversize window is dropped, not retried forever and not fatal"
+        vec![1, 2],
+        "the oversize window is truncated and still reported, not dropped"
+    );
+    let first = &reported[0];
+    assert!(
+        first.truncated,
+        "a window that lost rows to the byte budget is marked truncated"
+    );
+    assert!(
+        !first.aggregates.is_empty(),
+        "truncation keeps a prefix of the aggregates"
+    );
+    let wire = prost::Message::encoded_len(first);
+    assert!(
+        wire <= agent::report::MAX_BATCH_BYTES,
+        "the truncated window fits the batch limit, got {wire} bytes"
     );
 
     let _ = tx.send(());
@@ -165,7 +183,7 @@ async fn an_oversize_window_is_dropped_and_the_rest_still_reports() -> anyhow::R
 async fn windows_at_or_below_the_cursor_are_never_resubmitted() -> anyhow::Result<()> {
     let mock = MockControl::start(fast_mock(Some(3))).await?;
     let apply = RecordingApply::new();
-    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS);
+    let sink = ReportSink::new(ClockOffset::sample()?, WINDOW_NS, MemorySpool::shared());
     let mut agent = agent(&mock, apply, &sink)?;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -179,7 +197,8 @@ async fn windows_at_or_below_the_cursor_are_never_resubmitted() -> anyhow::Resul
     });
 
     for window_id in 1..=5 {
-        sink.queue().push(window_report(window_id, 1000));
+        sink.spool()
+            .commit(&window_report(window_id, 1000), &[], true)?;
     }
 
     wait_for(Duration::from_secs(10), || {
