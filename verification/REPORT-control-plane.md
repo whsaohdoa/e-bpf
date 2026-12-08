@@ -1,5 +1,9 @@
 # 验收报告：控制面通信（Train 0，E8 的前半）
 
+> 注（2026-12-09）：标题中的「E8 的前半」是当时的切片口径，不是当前状态。E8 已于 PR #13/#18/#19/#20
+> 全部合入 main 并端到端验证，状态见 `docs/design/E8-sample-reporting-plan.md` §9 与
+> `verification/REPORT-e8.md`；本文保留为「Rust 侧能力 + 进程内假控制面」阶段的验收留档。
+
 对应计划 `Train0-Plan-6x1.md` 的 E8 前半与 S1-7 验收（`:466`），契约 `docs/Control-Agent-API-v1.md`。
 本分支只交付 **Rust 侧能力 + 进程内假控制面**，Spring 侧真控制面在下一分支（契约 §13.2）。
 

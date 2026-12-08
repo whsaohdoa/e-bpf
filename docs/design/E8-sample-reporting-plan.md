@@ -1,7 +1,7 @@
 # E8 样本上报（ReportSink 填 WindowReport.samples）实现方案
 
-- 状态：v0.3（2026-12-01 从外层 `.tmp/` 移入 `docs/design/`；E8-1 已完成并提交 `e92c4c1`；待拍板项见 §10）
-- 依据：`docs/backlog.md:27`、`docs/Train0-Plan-6x1.md:236-250`、`docs/Control-Agent-API-v1.md` §2.5/§2.6/§2.7/§5.5、`docs/adr/0005-report-tables-and-key-hash.md`、`agent/proto/control.proto:237-294`
+- 状态：v0.4（2026-12-09；E8-1…E8-5 已合并 main——#13 `f7d151c`、#18 `dd746f9`、#19 `19fc198`、#20 `74394a4`；E8-6 为文档收尾（本分支，PR 待开），设计已按实现回写；待拍板项见 §10）
+- 依据：`docs/backlog.md:27`、`docs/Train0-Plan-6x1.md:236-254`、`docs/Control-Agent-API-v1.md` §2.5/§2.6/§2.7/§5.5、`docs/adr/0005-report-tables-and-key-hash.md`、`agent/proto/control.proto:237-294`
 - 代码基线（已核对）：`agent/src/report.rs`、`agent/src/agent_loop.rs`、`agent/src/bin/probe-agent.rs`、`probe/src/{sink,pipeline,aggregate,driver}.rs`、`control-center/app/src/main/java/dev/train0/cc/control/...`
 
 ## 0. 结论摘要
@@ -12,7 +12,7 @@
 4. **游标语义保持控制面权威**（`API:557-561`）：只有 `ReportWindowsResponse.last_window_id` 推进删除位点；`GetCursor` 用于启动/重连对账；rejected 窗口逐窗删除，不阻塞后续窗口。
 5. **两个必须回答的异常**：
    - **无控制面 / 明确拒绝**：数据面继续 pump，窗口持续 spool；上报按契约 1/2/4s→30s 退避单飞重试；认证类/格式类失败不无限重试，分别「停机保留 spool」与「隔离到 deadletter 并继续」。
-   - **磁盘满且最旧记录未上报**：**永不删除最旧未上报聚合**。先丢样本（新窗口优先、pass 优先），仍不够则把**新窗口降级为「缺口墓碑」**（空 `WindowReport` + `truncated=true`，几十字节）；恢复后按序补发，控制面能区分「没流量」与「agent 丢数据」。见 §6.3。
+   - **磁盘满且最旧记录未上报**：**永不删除最旧未上报聚合**。先丢样本（新窗口优先；实现不区分 pass/block，见 §6.3），仍不够则把**新窗口降级为「缺口墓碑」**（空 `WindowReport` + `truncated=true`，几十字节）；恢复后按序补发，控制面能区分「没流量」与「agent 丢数据」。见 §6.3。
 
 ## 1. 范围
 
@@ -37,15 +37,15 @@
 
 | 环节 | 现状（证据） | 差距 |
 |---|---|---|
-| 样本出口 | 已由 E8-1 关闭：`probe/src/sink.rs` 的 `ReportSample`/`SampleSink`，pipeline 在窗口关闭点（`report_closed`/`flush_pending`）送出样本，`ReportSink` 实现 `SampleSink` | 已关闭（E8-1，`e92c4c1`） |
+| 样本出口 | 已由 E8-1 关闭：`probe/src/sink.rs` 的 `ReportSample`/`SampleSink`，pipeline 在窗口关闭点（`report_closed`/`flush_pending`）送出样本，`ReportSink` 实现 `SampleSink` | 已关闭（E8-1，PR #13 / `f7d151c`） |
 | 窗口组装 | `report.rs` 的 `write_rows` 已 join 样本并实现确定性选取/截断，`truncated`/`sample_dropped` 已按 D2/D3 置位（E8-2） | 已关闭（E8-2） |
 | 写顺序 | pipeline 现在先 samples 后 aggs（`report_closed`/`flush_pending`），`ReportSink` 在窗关闭时一次组装「聚合+样本」 | 已关闭（E8-1） |
 | 缓冲 | 已由 E8-3 关闭：`agent/src/spool.rs` 的有界磁盘 spool（`.agg`/`.smp` 两文件、原子 rename + 目录 fsync、配额/样本淘汰/墓碑、启动扫描恢复），`ReportQueue` 已删除 | 已关闭（E8-3） |
 | 上报循环 | 已由 E8-3 关闭：独立 `Reporter` task 持 `Arc<dyn Spool>` + 自己的 `Backoff`，主循环只 poll 其 `JoinHandle`，重试/退避不阻塞 pump/心跳/watch；panic 后重启 task 而非退出进程 | 已关闭（E8-3） |
-| 游标 | `last_ack` 原子量由 `GetCursor` 初始化并随响应推进；成功响应 `drop_through(last_window_id)`，rejected 逐窗 `delete_window`，`< cursor-1000` 的落后窗口直接删除并记 `gap_windows_total`（E8-3）；完整错误分类/对账与 boot epoch 仍归 E8-4 | 留 E8-4（对账矩阵、boot epoch） |
-| 关闭 | `final_report` 在 `attached.shutdown()` 之前（`probe-agent.rs:329-362`），之后 `flush_pending` 写出的窗口永远不会发 | 调整顺序：先 `flush_pending`，再 final report |
-| 控制面 | 已接收 samples 并入库（`AgentControlService.java:291-313`、`ReportRepository.java:102-112`） | 无字段校验/保留策略；`truncated` 存库但无语义校验；`truncated`/`sample_dropped` 语义已写入 API §5.5 与 proto 注释（E8-2） |
-| 验收 | `ReportIdempotencyTest.java:60-84` 只断言 1 条 sample | 需补 samples 断言与重放 |
+| 游标 | `last_ack` 原子量由 `GetCursor` 初始化并随响应推进；成功响应 `drop_through(last_window_id)`，rejected 逐窗 `delete_window`，`< cursor-1000` 的落后窗口直接删除并记 `gap_windows_total`（E8-3）；完整错误分类/对账与 boot epoch 仍归 E8-4 | 已关闭（E8-4：七类错误分类、不一致对账、boot epoch；见 §3 D9、§6.1/§6.2） |
+| 关闭 | `final_report` 在 `attached.shutdown()` 之前（`probe-agent.rs:329-362`），之后 `flush_pending` 写出的窗口永远不会发 | 已关闭（E8-4：`flush_pending` → shutdown → 最终 report，`shutdown.rs` 回归） |
+| 控制面 | 已接收 samples 并入库（`AgentControlService.java:291-313`、`ReportRepository.java:102-112`） | 已关闭（E8-5）：`report_sample.key_hash` 32 字节 CHECK（changelog `control-011`）+ 字段级对账；保留策略仍为独立任务（§10 D7） |
+| 验收 | `ReportIdempotencyTest.java:60-84` 只断言 1 条 sample | 已关闭（E8-5）：`ReportSamplesTest` 覆盖入库/重放/墓碑，k3d 实跑字段级对账 0 mismatched（§8） |
 
 ## 3. 设计决策（建议冻结）
 
@@ -55,10 +55,10 @@
 | D2 | 截断 | 单窗口线上字节预算 `MAX_WINDOW_WIRE_BYTES=3.5 MiB`（4 MiB 上限留余量）；窗口内先保聚合再配样本；任何行被略去 → `WindowReport.truncated=true`；聚合被略去的 key 其样本一并丢弃，保证 key 不自相矛盾 | `truncated` 已定义为「为塞进批上限截断」（`proto:252-253`），需在契约里写明「聚合或样本任一被略去」 |
 | D3 | `sample_dropped` / `degraded` | **`sample_dropped` = 该 key 的样本缺失（任何原因：ringbuf 满、userspace 丢、spool 淘汰、批截断）**；`degraded` 只表示分类降级，不用于样本丢失 | 计划 `Train0:243` 让背压丢 pass 样本置 `degraded`，与 `proto:268-269` 和 kernel `AggValue` 语义冲突；统一到 `sample_dropped` 更可解释 |
 | D4 | spool | 磁盘、有界、每窗口两文件（`.agg` 元数据+聚合，`.smp` 样本）；`.smp` 可单独淘汰（O(1) unlink）；提交点 = `.agg` 的 tmp+rename+目录 fsync | 磁盘满时样本淘汰不能重写整个窗口；崩溃安全 |
-| D5 | 溢出策略 | 默认「保护最旧未上报」：满时**新窗口降级为墓碑**，绝不删最旧聚合；可选 `--spool-overflow=drop-oldest` 显式选择牺牲旧数据 | 删头会让游标跳变且服务端 `window_too_old` 使旧数据永不可补；删尾只丢最新，保留连续可补发前缀 |
+| D5 | 溢出策略 | 默认「保护最旧未上报」：满时先淘汰样本（新→旧，实现不区分 pass/block），仍不够再**把新窗口降级为墓碑**，绝不删最旧聚合；可选 `--spool-overflow=drop-oldest` 显式选择牺牲旧数据 | 删头会让游标跳变且服务端 `window_too_old` 使旧数据永不可补；删尾只丢最新，保留连续可补发前缀 |
 | D6 | 游标 | 控制面权威；启动/重连先 `GetCursor`；响应 `last_window_id` 推进删除；`rejected_windows` 逐窗删除并记缺口；`accepted+duplicates+rejected != n` 记告警但不越权删除 | `API:547,561`、`ReportRepository.java:114-141` |
 | D7 | 上报与数据面解耦 | 独立 `Reporter` task（own client handle + spool handle），主循环继续 heartbeat/config/pump；或 `main_loop` 内 select 发送 future 与 pump 定时器 | 现有 `send_batch().await` 离线重试时阻塞 pump（30s 退避一次） |
-| D8 | `INTERNAL` 可重试性 | 视为可重试（1/2/4/8…30s，上限 N 次后继续 spool），并提议契约 §12 增补 `INTERNAL` 或服务端返回 `x-retry-after-ms` | 服务端 DB 故障映射 `INTERNAL/server.error`（`AgentErrorHandler.java:29-53`）；按现契约直接 deadletter 会把 DB 重启变成数据丢失 |
+| D8 | `INTERNAL` 可重试性 | 视为可重试；**落地为**：`Reporter` 对 `INTERNAL` 最多重试 5 次（`MAX_INTERNAL_ATTEMPTS=5`），仍失败则 hold 30s 后继续留在 spool、下一轮再试，**不进 deadletter**；`UNKNOWN` 才在 3 次后 deadletter（`agent/src/agent_loop.rs:77-88`）。并提议契约 §12 增补 `INTERNAL` 或服务端返回 `x-retry-after-ms` | 服务端 DB 故障映射 `INTERNAL/server.error`（`AgentErrorHandler.java:29-53`）；按现契约直接 deadletter 会把 DB 重启变成数据丢失 |
 | D9 | boot epoch | **已拍板，E8-4 实现**：`window_id = boot_epoch << 40 \| mono_window`（契约 §5.5.1），epoch 24 位、mono 40 位，`1 <= boot_epoch <= 2^23-1`（保证 wire ≤ 2^63-1）。epoch 原子持久化在 `<state-dir>/epoch.json`（默认 `/var/lib/probe-agent/`，**与 spool 目录分开**，否则运维清 spool 会重置 epoch）。启动规则：同 `os_boot_id` + 同 machine_id 复用；异 boot/首次启动 → `max(state.epoch, cursor>>40, spool_max_epoch)+1`；离线且无 state 但 spool 非空 → `spool_max_epoch+1`；state 与 spool 都空且离线 → fail-closed 并提示恢复 state 或联网；epoch 在 attach/首窗口前落盘，写失败 fail-closed，超过上限拒绝启动。`Register.boot_id` 仍每次进程随机（日志串联），spool header 的 `boot_hash` 改由 `os_boot_id` 派生（同开机重启可续传）。E8-3 遗留 `epoch=0` 按「认领」：`0<window_id<2^40` 以裸 mono id 发送，`window_id==0` 或 `>=2^40` 隔离到 `quarantine/`；`--spool-legacy=claim\|quarantine`（默认 claim）。 | 否则宿主重启回零 → `window_too_old` 全拒；控制面 `report_window` PK 仍 `bigint` 无需改表，SPA/JSON 超过 2^53 按字符串处理 |
 
 ## 4. 文件级改动
@@ -96,6 +96,8 @@
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
+| `--state-dir` | `/var/lib/probe-agent`（`PROBE_AGENT_STATE_DIR`） | state 根：`applied.json`、`epoch.json`、默认 `spool/`；清空它等于丢 epoch，须停机备份 |
+| `--spool=disk\|memory` | disk（`PROBE_AGENT_SPOOL`） | memory = 有界内存队列，声明易失；磁盘 spool 打不开时不会静默降级 |
 | `--report-samples=on\|off` | on | off = 退化为只报聚合（现行为） |
 | `--spool-dir` | `<state-dir>/spool` | 磁盘 spool |
 | `--spool-max-bytes` | 256 MiB | 窗口文件总配额 |
@@ -123,7 +125,7 @@ eBPF ringbuf ──> pipeline::ingest(去重/首包)
 |---|---|---|---|
 | `Live` | 正常发送 | 每窗落盘后立即上报；成功即删 | 发送连续失败 → `Offline` |
 | `Offline` | `UNAVAILABLE`/`DEADLINE_EXCEEDED` 等 | 退避 1/2/4s…30s 单飞重试；数据面不停；spool 增长 | 成功 → `Recovering`；认证类 → `Halted` |
-| `Pressure` | `statvfs` 剩余 < reserve | 先淘汰样本（新→旧、pass→block），窗口照常落盘 | 空间恢复 → `Live` |
+| `Pressure` | `statvfs` 剩余 < reserve | 先淘汰样本（新→旧，不区分 pass/block，见 §6.3），窗口照常落盘 | 空间恢复 → `Live` |
 | `Full` | 聚合也写不下 | 新窗口写墓碑（`truncated=true`，无行）；不删最旧；上报恢复即退出 | ack 删除后空间释放 → `Recovering` |
 | `Recovering` | 从 Offline/Full 恢复 | 按窗口序补发；每成功一批删一批 | backlog 清空 → `Live` |
 | `Halted` | 认证/吊销/身份不符 | 停止上报，保留 spool，数据面照常，非 0 退出（契约 §5.3） | 需人工/重启 |
@@ -180,10 +182,10 @@ eBPF ringbuf ──> pipeline::ingest(去重/首包)
 ```
 admit(window):
   1. 若 free < reserve 或超配额：
-       evict_samples(newest → oldest, pass → block)   # 只 unlink .smp，O(1)
+       evict_samples(newest → oldest)   # 只 unlink 整份 .smp，O(1)；实现不区分 pass/block
        若仍不够 → 2
   2. 写 .smp 失败/超样本配额：
-       丢本窗样本（先 pass 后 block），在 .agg 中逐 key 置 sample_dropped=1；重试
+       丢本窗全部样本，在 .agg 中逐 key 置 sample_dropped=1；重试
   3. 写 .agg 失败（ENOSPC 或超配额）：
        改写「墓碑」：WindowReport{window_id, window_ms, complete, truncated=true,
                                   aggregates:[], samples:[]}
@@ -196,7 +198,7 @@ admit(window):
 
 1. **最旧未上报的聚合记录保留**：它的 `.agg` 已经落盘，读/发送都不需要额外空间；控制面恢复后按序补发。磁盘再满也不会动它。
 2. **新数据让路**：新窗口要么只保留聚合（丢样本），要么变成墓碑（丢聚合、保留窗口号与 `truncated` 标记），要么在最极端时整窗丢弃并计数。**不会**因为「要写新窗口」去删旧窗口——那会造成无法恢复的头部空洞。
-3. **样本淘汰顺序：新→旧、pass→block**。理由：发送顺序是旧→新，旧窗口的样本最可能在本轮补发中真正抵达控制面；先淘汰新窗口的 pass 样本，最大化「实际送达」的证据量。被淘汰窗口的聚合行在发送时置 `sample_dropped=true`（D3）。
+3. **样本淘汰顺序：新→旧，不区分 pass/block**（E8-3 实现取舍；设计原拟「新→旧、pass→block」未落地——`.smp` 是窗口级整文件，无法按行只删 pass 样本，且按发送顺序旧→新先淘汰新窗口已能最大化「实际送达」的证据量）。被淘汰窗口的聚合行在发送时置 `sample_dropped=true`（D3）。
 4. **恢复**：上报成功 → `last_window_id` 前进 → 删除 ≤ 游标的窗口文件（含墓碑）→ 空间释放 → 退出 `Full`，下个窗口按正常路径落盘；墓碑补发让控制面看到缺口，而不是静默缺窗。
 5. **可区分性**：控制面侧 `report_window.truncated=true ∧ row_count=0` = agent 明确告知「此窗口数据被丢」；`row_count=0 ∧ truncated=false` = 真没流量（ADR-0005:25-27 的意图）。
 6. **ENOSPC 的竞态**：预检查（`statvfs`）之后仍可能 ENOSPC（其他进程/日志写入）。写文件用 `tmp + write_all + fsync + rename + fsync(dir)`，任何一步 ENOSPC → 清理 tmp、按上面分级降级、**不删旧文件**；退避 1s 再接受下一个窗口，避免打满日志/syscall。
@@ -240,61 +242,80 @@ admit(window):
 
 **Rust L0（`cargo xtask test --layer l0`，`agent --lib`）**
 
-- `report.rs`：`write_rows` 合并样本后 `samples` 非空；`key_hash` 与 aggregate 一致；`ts_offset_ns` 落在 `[0, window_ns)`；每 key 1 条；超 1000 截断且 `truncated=true`、被丢样本的聚合 `sample_dropped=true`；单窗超字节预算不再整窗丢（替换 `report.rs:310` 用例）。
-- `spool.rs`（tempdir）：原子提交/启动扫描/`delete_through`；字节与窗口配额；样本淘汰顺序（新→旧、pass→block）；ENOSPC 注入（配额设为 0/极小）→ 墓碑；墓碑发送；损坏文件隔离；boot_id 不一致隔离；tmp 清理。
-- `probe` crate：`write_samples` 先于 `write_aggs`，`SampleSink` 收到正确 `(window_id,key_hash,ts_offset,five_tuple)`；CSV 行为不变。
+- `report.rs`（18 个单测）：`write_rows` 合并样本后 `samples` 非空、`key_hash` 与 aggregate 一致、`ts_offset_ns` 落在 `[0, window_ns)`、每 key 1 条；超 1000 截断且 `truncated=true`、被丢样本的聚合 `sample_dropped=true`（`more_than_max_samples_are_truncated_deterministically`，`report.rs:1023`）；单窗超字节预算不再整窗丢（`an_oversized_window_is_truncated_not_dropped`，`report.rs:851`，替换旧的 `report.rs:310` 用例）。**PASS**（E8-2 合并门 `cargo xtask test --layer all`；PR #18 记录 306 passed / 17 suites）。
+- `spool.rs`（24 个单测）：原子提交/启动扫描/`delete_through`；字节与窗口配额；样本淘汰顺序（新→旧，**不区分 pass/block**，`spool.rs:1924`）；配额耗尽 → 墓碑（`spool.rs:1819`）；墓碑发送；损坏文件隔离（`spool.rs:2102`）；boot 不一致隔离（`spool.rs:2139`）；tmp 清理。**PASS**（同一 #18 门禁）。
+- `epoch.rs`（19 个）/ `client/classify.rs`（16 个）/ `reconcile.rs`（5 个）：wire 编码与掩码、epoch 上限与 fail-closed、七类错误分类、不一致对账。用例随 E8-4 入库（#19）；E8-6 收尾时全层门禁重跑覆盖（428 passed / 0 failed，见 `verification/REPORT-e8.md` §2.3）。
+- `probe` crate：`write_samples` 先于 `write_aggs`、`SampleSink` 收到正确 `(window_id,key_hash,ts_offset,five_tuple)`、CSV 行为不变——随 E8-1 入库（#13），本表不重复计数。
 
 **agent 集成（mock，`cargo test -p agent --tests`）**
 
-- `happy.rs` 增加断言：`reports()[0].windows[*].samples` 非空且与 aggregates 的 key_hash 对上。
-- 新 `offline.rs`：mock 连续返回 `UNAVAILABLE` → 之后成功；断言退避次数、spool 不丢、恢复后顺序正确、duplicates 计数。
-- 新 `reject.rs`：`report.malformed` → deadletter 且下一窗口继续；`window_too_old` → 删该窗、游标前进；`batch_too_large` → 拆批成功。
-- 新 `disk_full.rs`：`--spool-max-bytes` 极小 → 旧窗保留、新窗墓碑、恢复后补发；断言 `report_window.truncated`。
-- 新 `restart.rs`：同一 spool 目录二次启动 → 先 `GetCursor`、再补发、不重复插入。
+- `happy.rs`：`samples` 非空且与 aggregates 的 `key_hash` 对上；无样本 key / 整窗无样本置 `sample_dropped`（`happy.rs:161-239`）。**PASS**（#18 门禁）。
+- `offline.rs`：`UNAVAILABLE` 重试后成功、spool 不丢、恢复后按窗号升序补发、duplicates 计数（`offline.rs:130/205/245`）。**PASS**（#18 门禁）。
+- `retry.rs`（原计划的 `reject.rs` 并入此处）：`report.malformed` → deadletter 且下一窗口继续（:305）、`batch_too_large` → 拆批重发（:338）、`UNKNOWN` 3 次后 deadletter（:390）、`INTERNAL` 5 次后留 spool 不 deadletter（:260）。随 E8-4 入库（#19）；E8-6 全层门禁重跑覆盖。
+- `disk_full.rs`：`--spool-max-bytes` 极小 → 旧窗保留、新窗墓碑、恢复后补发、样本先于聚合淘汰（`disk_full.rs:159/244/311`）。**PASS**（#18 门禁）。
+- `restart.rs`：同一 spool 目录二次启动 → 先 `GetCursor`、再补发、不重复插入（`restart.rs:185/264/300`）。**PASS**（#18 门禁）。
+- `boot_epoch.rs`：遗留窗口 claim/quarantine、跨 boot 隔离、state 丢失从 spool header 恢复、无 state 且无游标 fail-closed、epoch 不超上限。随 E8-4 入库（#19）；E8-6 全层门禁重跑覆盖。
 
 **control-center**
 
-- `ReportSamplesTest`：samples 入库、重放幂等、`truncated`/`sample_dropped` 回读、空墓碑窗口游标前进。
-- 补 `key_hash` 32B CHECK 迁移测试。
+- `ReportSamplesTest`（`control-center/app/src/test/java/dev/train0/cc/control/ReportSamplesTest.java`）：samples 逐字段入库（:68）、重放幂等、`truncated`/`sample_dropped` 往返、32B `key_hash` CHECK（changelog `control-011`）、长窗口号不溢出保留检查（:159）。**PASS**：真 PG 实跑 `mvn -Dtest=ReportSamplesTest,ReportIdempotencyTest,ReportCursorTest -DargLine="-DCC_IT_PG=1 ..."` → Tests run 13, Failures 0, Skipped 0（PR #20 记录）。
+- 无 PG 的 `mvn test`：59 run / 0 fail / 36 skipped——跳过的是 PG IT，不是失败。
+- 空墓碑窗口游标前进由既有 `ReportCursorTest.java:83-97` 覆盖。
 
 **E10（真机链路）**
 
-- `select count(*) from control.report_sample > 0`；`report_sample.key_hash/ts_offset_ns` 与 `report` 行对上；`report_window.truncated` 在注入丢样本场景为 true；`k3d-agent-check.sh` 加 samples 断言。
+- 本地 k3d 实跑（`control-center/scripts/k3d-agent-check.sh`）：`PASS report_window=8 report=433 report_sample=33 truncated=PASS`；step5 `report_sample fields reconcile with report (0 mismatched rows)`（`e10-check.sh:323`）。**PASS（本地一次运行）**。
+- step6 在第二个短命实例不可用时输出 `truncated=SKIP`（`e10-check.sh:95-96`），不伪造 PASS。
+- **CI L3 已验证**：E8-5 合入后 main 的 `workflow_dispatch` run 48106659294 全绿，L3 输出 `PASS report_window=5 report=423 report_sample=23 truncated=PASS`（0 orphan / 0 mismatched；PR #20 档 48099643522 亦 success），CI 已覆盖样本上报。
+- **未验证**：真机重启（boot epoch 提升）验收仍需在 E10 回归补一次。
 
-**门禁**：`cargo xtask test --layer all`（aya-dev 容器）、agent 全部 tests、control-center `mvn test`（JDK21）。Rust 侧 `report.rs`/`spool.rs` 的 ENOSPC 用配额模拟，不依赖真磁盘满。
+**门禁**：`cargo xtask test --layer all` 在 E8-2/E8-3 合并门记录为 306 passed / 17 suites（PR #18）；E8-4（#19）/E8-5（#20）之后由 E8-6 收尾时重跑：2026-12-09 `cargo xtask test --layer all` = 428 passed / 0 failed（20 个 test target），明细见 `verification/REPORT-e8.md` §2.3。Rust 侧 `report.rs`/`spool.rs` 的 ENOSPC 用配额模拟，不依赖真磁盘满。
 
-## 9. 交付顺序（每步可独立回滚）
+## 9. 交付顺序与状态
 
-| PR | 内容 | 主要文件 | 估时 |
-|---|---|---|---|
-| E8-1 | 样本端口 + `WindowReport.samples` + L0/agent 测试 | `sink.rs`、`pipeline.rs`、`driver.rs`、`report.rs`、`probe-agent.rs` | 2d |
-| E8-2 | 选取/截断/`truncated`/`sample_dropped`，替换整窗丢弃 | `report.rs`、`client/*`、契约注释 | 2d |
-| E8-3 | 磁盘 spool + 原子提交 + 配额 + 恢复 + 墓碑 + `Reporter` 解耦 | 新 `spool.rs`、`agent_loop.rs`、`probe-agent.rs` | 3d |
-| E8-4 | 错误分类矩阵、游标对账、关闭顺序、boot epoch（§3 D9） | `agent_loop.rs`、`client/*`、`spool.rs`、`probe-agent.rs`、文档 | 2d |
-| E8-5 | 控制面样本测试 + CHECK 迁移 + E10 验收脚本 | `control-center/*`、`k3d-agent-check.sh` | 1d |
-| E8-6 | 文档收尾（契约 §5.5、计划 :243、backlog 证据） | `docs/*` | 0.5d |
+| 切片 | PR | main 上的 commit | 内容 | 状态 |
+|---|---|---|---|---|
+| E8-1 | #13 | `f7d151c` | 样本端口 + `WindowReport.samples` + L0/agent 测试 | 已合并 |
+| E8-2 | #18 | `dd746f9`（squash） | 选取/截断/`truncated`/`sample_dropped`，替换整窗丢弃 | 已合并（与 E8-3 同一 PR） |
+| E8-3 | #18 | `dd746f9`（squash） | 磁盘 spool + 原子提交 + 配额 + 恢复 + 墓碑 + `Reporter` 解耦 | 已合并（合并门 306 passed / 17 suites） |
+| E8-4 | #19 | `19fc198` | 错误分类矩阵、游标对账、关闭顺序、boot epoch（§3 D9、ADR-0016） | 已合并 |
+| E8-5 | #20 | `74394a4` | 控制面样本测试 + 32B CHECK 迁移 + E10 验收脚本 | 已合并（真 PG 13 run；本地 k3d 与 CI L3 均实跑 PASS，见 §8） |
+| E8-6 | 本分支（PR 待开） | 文档收尾提交 | 文档收尾（本计划 v0.4、ADR-0016/0017、契约 §5.5 引用） | 已完成，仅文档（待合并） |
 
-**进度**：E8-1 已完成（提交 `e92c4c1`）；E8-2 已完成并全绿（提交 `868a3d8`，单窗样本选取/截断与 `truncated`/`sample_dropped` 语义，删除整窗丢弃）；E8-3 已完成并全绿（同一分支 `feat/e8-2-sample-truncation` 追加提交：`agent/src/spool.rs` 有界磁盘 spool、原子提交、配额/样本淘汰/墓碑、启动扫描恢复与 `quarantine/`、独立 `Reporter` task 解耦、`--spool-*` 参数；门禁 `cargo xtask test --layer all` 306 passed / 17 suites、`fmt.sh`、clippy `-D warnings` 全绿）；E8-2/E8-3 已合入 `main`（PR #18）；E8-4 仅完成设计固化（boot epoch 编码/`epoch.json`/遗留窗口认领，见 §3 D9、§6.4 #2/#19/#21），实现未开始；E8-5/E8-6 未开始。
+**进度**：E8-1…E8-5 均已合入 `main`，样本上报链路已在本地 k3d 与 CI L3 打通（§8；CI run 48106659294）；E8-6 只做文档收敛，不改代码/契约。原 v0.3 的「E8-2 提交 `868a3d8`」是分支内旧提交，合入 main 时被 squash 为 `dd746f9`（PR #18）；「E8-4 实现未开始、E8-5/E8-6 未开始」的说法作废。
 
 ## 10. 待拍板
 
-| ID | 问题 | 默认（不拍板按此执行） | 影响 |
-|---|---|---|---|
-| D1 | 每窗 1000 样本上限（ADR-0005:9 vs 「1 样本/key」） | 采用 1000 | 决定截断/容量 |
-| D2 | `truncated` 是否覆盖「聚合或样本任一被略去」 | 是，并更新契约 | 语义一致性 |
-| D3 | `sample_dropped` 是否覆盖 spool 淘汰/批截断 | 是（统一「样本缺失」） | 控制面可解释性 |
-| D4 | spool 溢出默认：保旧 vs 保新 | 保旧（新窗墓碑） | 数据保留语义 |
-| D5 | `INTERNAL` 是否可重试 | 是（有限次） | DB 故障时的数据丢失风险 |
-| D6 | E8 是否含 boot epoch | **已拍板：E8-4 实现，见 §3 D9** | 真机可用性 |
-| D7 | `report_sample` 保留/清理 | 独立任务：按天/大小删除，上线前完成 | 存储增长 1.3 GB/天/agent |
-| D8 | 生产是否默认开样本上报 | Train0 默认开；生产以 D7 完成 + 容量评估为门禁 | 风险可控 |
-| D9 | CSV 与上报同时开启的默认值 | `--csv-dir` 存在时两者都开 | 兼容旧用法 |
+下表 D 编号是**待拍板序号**，与 §3 设计决策的 D1–D9 不是同一套编号（同主题以 §3 为准）。
+
+| ID | 问题 | 默认（不拍板按此执行） | 状态 | 影响 |
+|---|---|---|---|---|
+| D1 | 每窗 1000 样本上限（ADR-0005:9 vs 「1 样本/key」） | 采用 1000 | 已落地（E8-2） | 决定截断/容量 |
+| D2 | `truncated` 是否覆盖「聚合或样本任一被略去」 | 是，并更新契约 | 已落地（E8-2；契约 §5.5 已写） | 语义一致性 |
+| D3 | `sample_dropped` 是否覆盖 spool 淘汰/批截断 | 是（统一「样本缺失」） | 已落地（E8-2/E8-3：淘汰与批截断均置位） | 控制面可解释性 |
+| D4 | spool 溢出默认：保旧 vs 保新 | 保旧（新窗墓碑） | 已落地（E8-3：`--spool-overflow=drop-newest` 默认，ADR-0017） | 数据保留语义 |
+| D5 | `INTERNAL` 是否可重试 | 是（有限次） | 已落地（E8-4：5 次后留 spool、不 deadletter；§3 D8） | DB 故障时的数据丢失风险 |
+| D6 | E8 是否含 boot epoch | **已拍板：E8-4 实现，见 §3 D9** | 已实现（#19 `19fc198`，ADR-0016） | 真机可用性 |
+| D7 | `report_sample` 保留/清理 | 独立任务：按天 TTL（7/30 天可配）或按天分区后 drop partition；D8 放行前完成 | **未实现**（E8 范围外独立任务；建议口径见 §10.1） | 存储增长 1.3 GB/天/agent |
+| D8 | 生产是否默认开样本上报 | Train0 默认开；生产以 D7 完成 + 容量评估为门禁 | **未拍板**（依赖 D7 + 容量评估） | 风险可控 |
+| D9 | CSV 与上报同时开启的默认值 | `--csv-dir` 存在时两者都开 | 已落地（E8-1 起 `TeeAggSink` 同时写 CSV 与上报，两个端口各自收数据） | 兼容旧用法 |
+
+### 10.1 D7 建议口径（2026-12-09 记录，待 PO 拍板）
+
+`report_sample` 的保留/清理尚未实现；以下是建议方案，D7 拍板后按此排期（独立任务，不改 E8 已交付契约）：
+
+1. **删除方式**：优先 `report_sample` 按天分区 + drop partition（删除快、无长事务锁）；不分区则按天 TTL 定时删除，保留期 7/30 天可配置（默认 30 天，与 `report` 聚合行保留期同口径）。
+2. **删除次序与关联**：样本先删，`report` 聚合行与 agent 游标不动；已删样本对应的 `truncated`/`sample_dropped` 标记仍在窗口行上，语义不受影响，不因样本消失而回填。
+3. **容量护栏**：监控 `report_sample` 行数、表大小、日增量并设告警阈值。估算：1k 样本/window、10 s 窗 → 8.64M 样本/天/agent ≈ 1.3 GB/天 + 索引（§4.1）。
+4. **D8 放行 checklist**：D7 策略合并 + 一次容量评估（单机/多机日增量与磁盘余量）+ 监控与告警上线，三者齐备才允许生产默认开样本（Train 0 默认已开）。
+
+约束：不涉及契约字段与 wire 格式；S2-6/S2-7 的查询出口设计需假定样本可被清理，分页/时间窗不得假设样本永久保留。
 
 ## 11. 风险
 
-1. **boot epoch 若不在 E8-4 落地**：每次宿主重启后 agent 会静默无法上报（`window_too_old`）；设计已固化（§3 D9），E10 真机重启验收必须覆盖。
-2. **服务端无样本保留策略**：E8 开启即放大存储，需与 D7 同时上线。
+1. **boot epoch（已随 E8-4 落地，风险转为回归覆盖）**：若 epoch 持久化/提升逻辑回退，宿主重启后 agent 会静默无法上报（`window_too_old`）；E10 真机重启验收仍未做——CI L3 已在 main 实跑 PASS（run 48106659294，含 `truncated=PASS`），但不含宿主重启场景。
+2. **服务端无样本保留策略**：E8 开启即放大存储，需与 D7 同时上线；D7 建议口径见 §10.1（E8-6 记录，待拍板）。
 3. **`truncated`/`sample_dropped` 语义变更**：需同步 `API` §5.5、`proto` 注释与 ADR，否则两侧对「坏数据」解释不一致。
 4. **盘写延迟进入数据面 pump**：若实测 ringbuf 溢出增多，按 §7 演进为独立 writer。
 5. **`report` 行无更正路径**：截断后无法补报（服务端 `do nothing`）；只能靠 `truncated` 标记与后续窗口。
-6. **D6 machine_id/双实例**：双实例会破坏游标语义，必须在 E8 接线前落实显式 machine id（`backlog:44` 建议时点）。
+6. **双实例 / machine_id 漂移**：同一 machine_id 跑两个实例会破坏游标语义。E8 已接线并沿用 ADR-0013 的固定 machine_id（不随 Pod 名漂移），部署时仍必须保证每 machine_id 单实例；`backlog:44` 的历史建议时点已过，残余风险在运维约束。

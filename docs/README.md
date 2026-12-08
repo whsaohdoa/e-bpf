@@ -23,6 +23,7 @@
 | `control-center/README.md` | 控制面边界、部署、数据库、已有/还没有 | 控制面现状的权威（“不假装完成”） | 控制面行为变化 | 不写 Rust 侧状态、不写计划排期 |
 | `control-center/docs/plan-control-plane-impl.md` | M0–M4 切片、T0.1–T4.2、勘误 | 控制面实施计划与验收门 | 任务口径、门禁命令变更 | 不加状态列、不写当前里程碑 |
 | `verification/TEST-PLAN.md` | 测试分层、用例编号 U/C/P/E/S、覆盖率门 | 用例编号的唯一来源 | 用例增删、分层调整 | 不再写进度（进度归 STATUS） |
+| `verification/REPORT-*.md` | 各切片的验收证据、分层门禁记录、已知限制 | 验收证据的唯一来源 | 某切片验收完成、补跑或证据变化 | 不写状态与计划（状态归 STATUS、计划归 design/Train0） |
 | `docs/runbooks/` | 环境清理、迁移、排障的操作手顺 | 可重复执行的操作步骤 | 环境或步骤变化 | 不写设计理由与决策过程 |
 
 ## 2. 我该改哪份文档
@@ -43,11 +44,21 @@
 
 | 位置 | 原表述 | 现口径 | 状态 |
 |---|---|---|---|
-| `README.md:8,10` | “业务接口未实现”“还没有 gRPC 服务端” | 六方法已实现、仅 `Watch` 为 `UNIMPLEMENTED`、E8 未接线 | 已修 |
+| `README.md:8,10` | “业务接口未实现”“还没有 gRPC 服务端” | 六方法已实现、仅 `Watch` 为 `UNIMPLEMENTED`（该行是 2026-11-18 基线，E8 状态见下方 E8-6 行） | 已修 |
 | `README.md:8` | “Spring Boot 3.5” | `control-center/app/pom.xml:10`：4.1.2 | 已修 |
 | `README.md:509` | “七个方法都没写” | 六个已实现；仅 `Watch` 为 `UNIMPLEMENTED` | 已修 |
 | `README.md:543-545` | 写控制面还没有 gRPC 服务端 | 两端各自已实现，缺的是 E8 端到端接线 | 已修 |
 | `docs/Control-Agent-API-v1.md:891` | “两个环境今天都没有进程监听 9090” | `control` 角色已在 9090 提供 `AgentControl`（mTLS） | 已修 |
+| `README.md:10,418` | “控制面通道未打通”“控制面通信（Train 0，E8 的前半）” | 已端到端打通；E8 已完成，标题改回「控制面通信（Train 0）」 | 已修（E8-6） |
+| `README.md:589,604,611-614` | “window_id 来自 CLOCK_MONOTONIC、重启回零”“给了 `--csv-dir` 窗口不再上报”“E10 未落地、真机上报未打通” | 高 24 位 boot epoch（ADR-0016）；CSV 与上报可同时启用；E10 已合并、E8-5 本地 k3d 实跑 `report_sample=33` | 已修（E8-6） |
+| `docs/STATUS.md:9,18,29,30` | 引用 `probe/README.md:541-546` 等旧行号与“E8-2…E8-6 未开始” | 改为按「已知限制」章节引用；E8 标已完成（链设计 §9 + `verification/REPORT-e8.md`） | 已修（E8-6） |
+| `docs/Train0-Plan-6x1.md` §2.5 | `POST /agent/v1/reports`；“游标只存内存、重启续传不在 Train 0 验收范围” | gRPC `ReportWindows`；spool + `epoch.json` 重启续传已进 E8 并验证 | 已修（E8-6） |
+| `docs/design/E8-sample-reporting-plan.md` §9/§10 | “E8-2 提交 `868a3d8`”“E8-4/E8-5/E8-6 未开始” | 按 PR #13/#18/#19/#20 与 main commit 重建；D7 保留策略标“未实现” | 已修（E8-6） |
+| `control-center/README.md:179-196` | “L3 尚未运行”“k3d 真机链路报告态、真机上报未打通” | PR #17 dispatch 首次实跑 PASS；E8-5 六步断言与 `truncated=PASS\|SKIP` | 已修（E8-6） |
+| `docs/STATUS.md:36-51` §6、`docs/backlog.md:28` | 门禁表停在 2026-12-02；E10 行“L3 尚未触发” | 补 2026-12-09 核对：e10 main push/dispatch 均 success，L3 PASS 含 `truncated=PASS` | 已修（E8-6） |
+| `verification/REPORT-e8.md:112,121`、`control-center/README.md:177-180` | “CI 的 L3 在 E8-5 后尚未再跑”“nightly 档 L3 尚未重跑” | CI L3 run 48106659294 PASS 已覆盖样本上报；剩余缺口改为真机重启 epoch | 已修（E8-6） |
+| `docs/design/E8-sample-reporting-plan.md` §11 | “CI nightly 未重跑” | CI L3 已实跑 PASS；缺口改为真机重启 epoch | 已修（E8-6） |
+| `docs/STATUS.md:20`、`docs/backlog.md:27` | “E8-6 文档收尾＝本 PR”（PR 未开） | 改“本分支（未合入，PR 待开）” | 已修（E8-6） |
 
 ## 4. 口径与所有权
 

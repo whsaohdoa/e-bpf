@@ -146,7 +146,7 @@ bash scripts/k3d-down.sh
   AckConfig / ReportWindows / GetCursor；契约见 `docs/Control-Agent-API-v1.md`，proto 在
   `probe/agent/proto/control.proto`），**还缺 `Watch`**（仍返回 `UNIMPLEMENTED`）；9090 已要求
   TLS `clientAuth=REQUIRE`（单一 CA，无吊销列表），**还缺**设备证书签发与 CN 绑定（S2）。
-  配套 schema 已就位（`control-006…010`：agent 侧列、`config_version.document` 改 `bytea`、
+  配套 schema 已就位（`control-006…011`：agent 侧列、`config_version.document` 改 `bytea`；`control-011` 给 `report_sample.key_hash` 加 32 字节 `CHECK`；
   report/report_window/report_sample/config_ack），结构断言在 `scripts/db-verify.sql`
 - 6 个负向验收用例（`Train0-Plan-6x1.md:36`）目前只有 `/api/machines` 一条形状断言
 - 种子里的 `password_hash` 是 `!pending` 占位，S1-2 换 Argon2id，不允许手写 hash
@@ -175,15 +175,24 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
   `scripts/up.sh`/`smoke.sh`/`audit-check.sh`；L3 只在 nightly/手动触发、`continue-on-error`
   **非阻断**，起 k3d + 特权 agent 并跑 `e10-check.sh`，把 `out/ci/e10/` 作为 artifact 留档。
   所以 CI 绿只代表 compose 栈能起；k3d 真机链路仍是报告态（S2 观察期，见 ADR-0015）。截至
-  2026-12-02 核对：L2 已在 main 绿（run 46682229662，四镜像 build → up → smoke → audit 全过），
-  L3 只在 nightly/手动触发、尚未运行。
-- **E8 接线 + E10 特权 agent 容器**：`probe-agent` 会说 gRPC（见 `probe/README.md` 的
-  「控制面通信」），`AgentControl` 服务端已就绪；k3d 侧现在有 `cc-agents` 命名空间
-  （`deploy/k3d/k8s/05-agents-namespace.yaml`）、两个 TLS secret（`scripts/k3d-certs.sh` 把
-  `dev-certs.sh` 的 PKI 发布为 `cc-train0/control-plane-tls` 与 `cc-agents/agent-tls`，含集群内
-  SAN）、单向 netpol（`deploy/k3d/k8s/75-agent-netpol.yaml`）与特权 Pod
-  （`deploy/k3d/k8s/80-agent-pod.yaml`：固定 `machine_id=probe-agent`、`veth1a` 挂 XDP、
-  同 Pod 的 `load` 容器从 `veth1b` 造流）；`scripts/env-up.sh --profile train0 --agent` 一条命令
-  拉起，`scripts/e10-check.sh` 断言 `report_window`/`report`/`report_sample` 三表入库与引用完整性。
-  **真机证据见 `docs/design/E10-review.md`（S1/S3/S4/S5 已回填，S2 待首次 L3）与
-  `verification/REPORT-e10.md`**，`Watch` 方法仍是 `UNIMPLEMENTED`（流式订阅留到后续迭代）。
+  2026-12-09 核对：L2 已在 main 绿（push 48100785371、PR #20 档均 success，四镜像 build → up →
+  smoke → audit 全过）；L3 经 PR #17 的 `workflow_dispatch`（run 46924833712）首次实跑 PASS，
+  E8-5 合入后 main 的 dispatch 档（run 48106659294）再次 PASS 并覆盖样本上报：
+  `PASS report_window=5 report=423 report_sample=23 truncated=PASS`。真机重启导致的 boot epoch
+  提升仍未验收（见 `verification/REPORT-e8.md` §4）。
+- **E8 样本上报 + E10 特权 agent 容器**：`probe-agent` 会说 gRPC 并上报窗口聚合与样本
+  （E8，见 `probe/README.md` 的「控制面通信」），`AgentControl` 服务端已就绪；k3d 侧有
+  `cc-agents` 命名空间（`deploy/k3d/k8s/05-agents-namespace.yaml`）、两个 TLS secret
+  （`scripts/k3d-certs.sh` 把 `dev-certs.sh` 的 PKI 发布为 `cc-train0/control-plane-tls` 与
+  `cc-agents/agent-tls`，含集群内 SAN）、单向 netpol（`deploy/k3d/k8s/75-agent-netpol.yaml`）
+  与特权 Pod（`deploy/k3d/k8s/80-agent-pod.yaml`：固定 `machine_id=probe-agent`、`veth1a` 挂
+  XDP、同 Pod 的 `load` 容器从 `veth1b` 造流）；`scripts/env-up.sh --profile train0 --agent`
+  一条命令拉起。样本经 `control-011` 的 32 B `key_hash` CHECK 落 `report_sample` 表；
+  `scripts/e10-check.sh` 六步断言：Pod Ready → 第一批上报 → 三表有行 → 引用完整性 0 orphan →
+  `report_sample` 与 `report` 字段级对账 0 mismatched → `truncated` 端到端（短命第二实例、
+  不同 `machine_id`、`--iface lo`、`--max-samples-per-window 1`）。汇总输出
+  `PASS report_window=N report=M report_sample=K truncated=PASS|SKIP`；Pod 不可用时 step6
+  输出 `truncated=SKIP`（SKIP 不伪造 PASS）。**E8-5 本地 k3d 实跑
+  `PASS report_window=8 report=433 report_sample=33 truncated=PASS` 且 0 mismatched**，
+  证据见 `verification/REPORT-e8.md` 与 `verification/REPORT-e10.md`，`Watch` 仍
+  `UNIMPLEMENTED`（流式订阅留到后续迭代）。

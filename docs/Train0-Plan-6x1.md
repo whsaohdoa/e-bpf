@@ -231,48 +231,27 @@ Train 0 的临时行为（正式语义不在本期验收）：
 - `direction` 在 Train 0 固定为 `ingress`。
 - 源地址聚合前缀默认 IPv4 `/24`、IPv6 `/64`，由配置下发。
 - ICMP 的 `dst_port` 固定为 0，用 protocol 区分。
-- `window_id = bpf_ktime_get_ns() / window_ns`，默认 10s；用户态用 boot time 换算墙钟时间。
+- eBPF 侧窗口计数按 `bpf_ktime_get_ns() / window_ns` 单调递增，默认 10s；用户态用 boot time 换算墙钟时间。该计数只是 `window_id` 的低位，跨 boot 的身份由 boot epoch 承担（位域见 `docs/Control-Agent-API-v1.md` §5.5.1）。
 
 ### 2.5 聚合、样本与上报
 
 - eBPF 每个 CPU 维护 `agg_map`，同一个 `(window_id, key)` 只累加 count，更新 first/last。
 - 用户态每秒扫描已关闭窗口，按 key 合并、删除，生成聚合记录。
 - 窗口关闭后保留 2s grace 再合并，避免边界包被拆成两条；grace 之后的迟到包计入 `late_dropped`，不重开窗口。
-- 每个 key 每窗口最多 1 条完整五元组样本；eBPF 只在首包尝试写 ringbuf，用户态按 key 去重。
-- ringbuf 满时置 `sample_dropped=1`，聚合 count 不受影响。
-- 拦截样本走 `rb_block`，放行样本走 `rb_pass`；上报端先排空 block，背压时先丢 pass 样本，并置 `degraded=1`。
+- 每个 `(window_id, key)` 每窗口最多 1 条完整五元组样本；eBPF 只在首包尝试写 ringbuf，用户态按 key 去重。
+- 每窗样本上限 1000 条、单窗上报 ≤3.5 MB；超出时按 block 优先、同组 `key_hash` 升序截断，并置 `truncated`，聚合不受影响。
+- ringbuf 满时置 `sample_dropped=1`，聚合 count 不受影响；样本缺失的任意原因统一记 `sample_dropped`。
+- 拦截样本走 `rb_block`，放行样本走 `rb_pass`；上报端先排空 block；spool 空间不足时从新到旧淘汰样本（不区分 pass/block），`degraded` 只表示分类降级，样本丢失一律记 `sample_dropped`。
 - 聚合记录字段：`window_start`、`window_end`、`count`、`first_seen`、`last_seen`、`sample_dropped`、`degraded`。
 
 上报：
 
-- agent 每秒检查；发现新关闭窗口立即批量 `POST /agent/v1/reports`，空闲时每 5s 发一次心跳；启动或重连后先取 `GET /agent/v1/reports/cursor`，补发该窗口之后的记录。
+- agent 每秒检查；发现新关闭窗口立即经 gRPC `ReportWindows` 批量上报，空闲时每 5s 发一次心跳；启动或重连后先调用 `GetCursor` 与对端对账，补发游标之后的窗口。
 - 控制中心以 `(agent_id, window_id, key_hash)` 为幂等键 upsert，重复上报不重复计数。
-- 游标只存内存；进程重启后的续传不在 Train 0 验收范围，但重复上报必须安全。
+- 游标与未上报窗口均持久化：`applied.json` 存最近被接受的游标，窗口落 spool（每窗 `.agg`/`.smp`，tmp→fsync→rename→fsync(dir)），`epoch.json` 记录 boot epoch；进程重启后从 spool 续传。
+- 上报 `window_id` 由 boot epoch 与单调窗口号编码，位域与约束见 `docs/Control-Agent-API-v1.md` §5.5.1，本文不复述。
 
-```json
-{
-  "agent_id": "agent-01",
-  "batch_id": "1f5c...",
-  "window": {"id": 1234567, "start": "2026-11-20T10:00:00Z", "end": "2026-11-20T10:00:10Z"},
-  "aggregates": [{
-    "key_hash": "9a2f...",
-    "direction": "ingress",
-    "src_prefix": "10.0.1.0/24",
-    "dst_addr": "10.0.2.5",
-    "dst_port": 8080,
-    "proto": "tcp",
-    "action": "block",
-    "rule_id": "r-8080",
-    "reason": null,
-    "count": 100,
-    "first_seen": "2026-11-20T10:00:02.113Z",
-    "last_seen": "2026-11-20T10:00:09.887Z",
-    "sample_dropped": false,
-    "degraded": false
-  }],
-  "samples": [{"five_tuple": "10.0.1.7:53124 -> 10.0.2.5:8080 tcp", "ts": "2026-11-20T10:00:02.113Z"}]
-}
-```
+上报报文为 protobuf：`ReportWindows` 请求内含 `WindowReport` 列表（窗口头、`aggregates`、`samples`），字段定义以 `agent/proto/control.proto` 为准，本文不重复。
 
 ### 2.6 Web 与 CLI
 
@@ -331,8 +310,12 @@ fwctl break-glass publish --proposal <id> --reason "P1 处置"
 | Agent | `GET /agent/v1/config` | 拉取全量配置 |
 | Agent | `POST /agent/v1/ack` | 应用结果 |
 | Agent | `POST /agent/v1/notify` | 控制中心 → agent 的通知回调 |
-| Agent | `POST /agent/v1/reports` | 聚合与样本上报 |
-| Agent | `GET /agent/v1/reports/cursor` | 断点游标 |
+| Agent | `ReportWindows`（gRPC） | 聚合与样本上报 |
+| Agent | `GetCursor`（gRPC） | 断点游标对账 |
+
+> 注：本表为计划期草案，`/agent/v1/*` 是当时的 HTTP 记法；agent ↔ 控制面的实际传输是 gRPC
+> `AgentControl`，注册/配置/心跳/拿到配置/上报/游标分别对应 `Register`/`GetConfig`/`Heartbeat`/
+> `AckConfig`/`ReportWindows`/`GetCursor`，字段与错误码一律以 `docs/Control-Agent-API-v1.md` 为准。
 
 ## 3. 团队、容量与节奏
 

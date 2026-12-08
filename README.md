@@ -7,7 +7,7 @@
 | `probe/` 数据面 | Rust（aya）+ eBPF（`bpfel-unknown-none`） | 本文件 | 可用：窗口聚合 + 两份 CSV，L0–L3 测试 |
 | `control-center/` 控制面 | Spring Boot 4.1.2 / Java 21 + Postgres 17 + Vite/React + compose/k3d | [`control-center/README.md`](control-center/README.md) | `control.agent.v1.AgentControl` gRPC 服务端已实现六个方法（`Watch` 仍 `UNIMPLEMENTED`），管理面 API 尚未实现 |
 
-两者**通道已接线、真机容器还差一段**：Rust 侧已经有会说 gRPC 的 agent（`probe-agent`，见「控制面通信（Train 0）」），`control-center/` 里也已有 gRPC 服务端（六个方法，`Watch` 未实现）；k3d 侧的控制面通道已由 E8 接线并验收（`control-center/scripts/k3d-agent-check.sh`：mTLS 握手校验通过，8080/9090 跨命名空间被拒），但真正跑 eBPF 的 agent 需要特权容器（E10），所以 agent 真机上报仍未打通，`control-mock` 仍是本地联调默认对端；CSV 仍然只由 `probe` 二进制写。逐项当前状态的唯一权威是 [`docs/STATUS.md`](docs/STATUS.md)。
+两者**已端到端打通**：Rust 侧 `probe-agent` 会说 gRPC 并上报聚合与窗口样本（E8，见「控制面通信（Train 0）」），`control-center/` 的 `AgentControl` 已实现六个方法（`Watch` 仍 `UNIMPLEMENTED`）；k3d 侧的 `cc-agents` 命名空间与特权 `probe-agent` Pod 已由 E8/E10 接线，E8-5 本地 k3d 实跑 `report_sample=33`（证据见 [`verification/REPORT-e8.md`](verification/REPORT-e8.md)）；`control-mock` 仍只用于本地联调（dev-only），不是生产控制面。`probe` 二进制本身仍只写本地 CSV、不上报。逐项当前状态的唯一权威是 [`docs/STATUS.md`](docs/STATUS.md)。
 改代码看 `CONTRIBUTING.md`（构建、测试分层、门禁、真机验证），硬性约定与禁区看 `AGENTS.md`。
 
 本文其余部分只讲 `probe/`。
@@ -415,12 +415,13 @@ ip link del veth0
 ip netns del aya-ns
 ```
 
-## 控制面通信（Train 0，E8 的前半）
+## 控制面通信（Train 0）
 
-**边界一句话**：agent 通过 gRPC + mTLS 连控制面，拿到的是一串**原始字节**外加版本号与
-sha256，自己校验、应用、回 ack。Train 0 交付 Rust 侧的全部能力（`agent/` crate 与
-`probe-agent` 二进制）加一个**进程内假控制面** `control-mock`；Spring 侧的真控制面在下一个
-分支，契约见仓库内 `docs/Control-Agent-API-v1.md`，proto 在 `agent/proto/control.proto`。
+**边界一句话**：agent 通过 gRPC + mTLS 连控制面，配置是一串**原始字节**外加版本号与
+sha256，agent 自己校验、应用、回 ack；窗口聚合与样本（E8）经 `ReportWindows` 上报，启动或
+对账时用 `GetCursor` 取权威游标。契约见仓库内 `docs/Control-Agent-API-v1.md`，proto 在
+`agent/proto/control.proto`；`control-mock` 是本地联调用的**进程内假控制面**，Spring 侧真
+控制面在 `control-center/`。
 
 ### 手工跑一遍
 
@@ -462,6 +463,27 @@ curl http://127.0.0.1:9091/state   # 游标、各 RPC 计数、上报的窗口�
 快捷路径直接 ack。要测真实生效，每轮必须发布不同字节（`run_control_demo.sh` 就是逐轮改
 `grace_ms` 那两个字节）。
 
+#### 样本上报场景（E8）
+
+样本上报默认开启：窗口先写 `--state-dir` 下的 spool，再由独立任务分批 `ReportWindows`
+（开关、配额与溢出策略见下文「样本上报（E8）」）。上面终端 2 那条命令已经带了
+`--state-dir .tmp/agent-state`，等价显式写法是再加 `--report-samples on --spool disk`：
+
+```bash
+sudo cargo run -p agent --bin probe-agent -- --iface lo \
+  --control-endpoint https://127.0.0.1:9090 \
+  --ca .tmp/certs/ca.pem --cert .tmp/certs/client-cert.pem --key .tmp/certs/client-key.pem \
+  --state-dir .tmp/agent-state --report-samples on --spool disk
+
+curl http://127.0.0.1:9091/state   # 控制面已收的游标与窗口号
+ls .tmp/agent-state                # applied.json、epoch.json、spool/
+```
+
+首次启动会在打开 spool 前原子写好 `epoch.json`（窗口号因此跨重启不回零），并在
+`Ctrl-C`（SIGINT/SIGTERM）时先 flush 未完成窗口、再做一次 2 s final report 并 fsync。
+**重启续传**：沿用 `epoch.json`，spool 里未上报的窗口继续投递，是否从 `cursor + 1` 接着报
+由控制面的 `GetCursor` 决定；离线且无 state、spool 为空时 agent 直接拒绝启动（fail-closed）。
+
 ### 配置文档
 
 契约 §6.4 的**文档 B**（63 字节，含 1 条 `r-8080` 规则）：
@@ -502,14 +524,60 @@ agent 只对**收到的字节**求哈希，**不重新序列化**：字节由控
 | `Heartbeat` | 保活，响应里带 `desired_version` 与心跳间隔 | 实现 |
 | `GetConfig` | 取 `ConfigEnvelope`：version + 原始字节 + sha256 + published_at | 实现 |
 | `AckConfig` | 回执：APPLIED/REJECTED + applied_at + apply_ms + degraded_features | 实现 |
-| `ReportWindows` | 上报窗口聚合批次（含 `key_hash`） | 实现 |
-| `GetCursor` | 重启时问「上次提交到哪个窗口」 | 实现 |
+| `ReportWindows` | 上报窗口聚合与样本批次（含 `key_hash`） | 实现（E8 起含样本） |
+| `GetCursor` | 启动/重连问「上次提交到哪个窗口」，并用于对账 | 实现 |
 | `Watch` | 服务端流：有新版本就推，省掉一次心跳延迟 | agent 实现；真控制面 `UNIMPLEMENTED` |
 
-真控制面（Spring）已实现上表六个方法（`Register`/`Heartbeat`/`GetConfig`/`AckConfig`/`ReportWindows`/`GetCursor`），
-`Watch` 仍返回 `UNIMPLEMENTED`；k3d 侧通道已由 E8 接线并验收（`control-center/scripts/k3d-agent-check.sh`），
-但特权 agent 容器属 E10，所以 `control-mock` 仍是本地联调与 L4 用例的默认对端
-——它是给人和脚本手工戳 agent 用的，不是生产控制面。
+真控制面（Spring）已实现上表六个方法（`Register`/`Heartbeat`/`GetConfig`/`AckConfig`/
+`ReportWindows`/`GetCursor`），`Watch` 仍返回 `UNIMPLEMENTED`；k3d 侧通道由 E8 接线、
+E10 的特权 `probe-agent` Pod 实跑验收（`control-center/scripts/k3d-agent-check.sh` 与
+`e10-check.sh`）。`control-mock` 仍是本地联调与 L4 用例的默认对端——它是给人和脚本手工戳
+agent 用的，不是生产控制面。
+
+### 样本上报（E8）
+
+E8 在既有窗口聚合上报之上补上**样本**，并把发送侧做完整：关闭的窗口（聚合 + 样本）先落
+spool，再由独立上报任务分批走 `ReportWindows`；重启与对账由 `epoch.json` + `GetCursor` 兜住。
+开关与默认值（`probe-agent --help` 实测）：
+
+| 开关 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--report-samples` | `PROBE_AGENT_REPORT_SAMPLES` | `on` | `off` 只报聚合，样本连转换都不做 |
+| `--max-samples-per-window` | `PROBE_AGENT_MAX_SAMPLES_PER_WINDOW` | `1000` | 每窗样本上限；每 `(window_id, key_hash)` 至多 1 条，block 优先、同组 `key_hash` 升序 |
+| `--report-max-window-bytes` | `PROBE_AGENT_REPORT_MAX_WINDOW_BYTES` | `3500000` | 单窗 wire bytes 上限；先保聚合再配样本 |
+| `--spool` | `PROBE_AGENT_SPOOL` | `disk` | `disk` 重启可续传；`memory` 只用于测试/演示 |
+| `--spool-dir` | `PROBE_AGENT_SPOOL_DIR` | `<state-dir>/spool` | spool 目录 |
+| `--spool-max-bytes` | `PROBE_AGENT_SPOOL_MAX_BYTES` | `268435456` | spool 总大小上限（256 MiB） |
+| `--spool-max-windows` | `PROBE_AGENT_SPOOL_MAX_WINDOWS` | `8640` | 缓存窗口数上限 |
+| `--spool-reserve-bytes` | `PROBE_AGENT_SPOOL_RESERVE_BYTES` | `67108864` | 为墓碑预留的空间（64 MiB） |
+| `--spool-overflow` | `PROBE_AGENT_SPOOL_OVERFLOW` | `drop-newest` | 满时把新窗口降级为墓碑；`drop-oldest` 需显式开启 |
+| `--spool-legacy` | `PROBE_AGENT_SPOOL_LEGACY` | `claim` | E8-4 前无 epoch 的旧窗口：`claim` 原样投递，`quarantine` 移入 `<spool-dir>/quarantine/` |
+| `--state-dir` | `PROBE_AGENT_STATE_DIR` | `/var/lib/probe-agent` | `applied.json`、`epoch.json` 与默认 spool 的根 |
+
+`--state-dir` 里有什么：
+
+- `applied.json`：上次**优雅退出**时应用的配置版本与内容 sha256（原子替换；崩溃或拒绝的配置
+  不写）。权威游标不存本地，启动/对账时问控制面的 `GetCursor`；
+- `epoch.json`：boot epoch，在打开 spool 前原子落盘；`window_id` 高 24 位是 epoch、低位是
+  单调窗口号（契约 `docs/Control-Agent-API-v1.md` §5.5.1）。无 state、spool 为空且控制面
+  不可达时 **fail-closed 不启动**，不猜 epoch；
+- `spool/`：每窗一个 `.agg`（元数据+聚合+flag）与一个 `.smp`（样本），先 `.smp` 后 `.agg`，
+  tmp→fsync→rename 落盘；另有 `quarantine/` 与 deadletter 文件。
+
+**溢出与保留**：空间不足时先淘汰样本（新→旧，实现**不区分** pass/block，与设计 §6.3 的
+“新→旧、pass→block”不同），再把新窗口降级为墓碑（`truncated=true`、聚合与样本皆空），最后
+整窗丢弃并计数；默认 `drop-newest` 绝不删最旧未上报窗口。上报只有
+`accepted + duplicates + rejected == n` 才按响应删窗；不一致（`response_mismatch`）不删窗并
+重新 `GetCursor` 对账；`batch_too_large` 先拆窗再拆字节预算；INTERNAL 有限重试后**留在
+spool**（不进 deadletter），UNKNOWN 3 次才 deadletter。`truncated` 覆盖聚合或样本任一被省略，
+`sample_dropped` 覆盖样本缺失的任意原因。
+
+**report_sample 的保留/清理未实现**（设计 §10 D7）：样本目前没有独立 TTL/清理，生产默认开
+样本（D8）前需先落保留策略并做容量评估；建议口径（按天 TTL/分区 drop、样本先删、容量监控与
+告警、D8 放行 checklist）见 [`docs/design/E8-sample-reporting-plan.md`](docs/design/E8-sample-reporting-plan.md) §10.1。E8 的已知限制：设计 §6.3 的 pass/block 淘汰次序未
+实现；`--spool memory` 重启即丢；跨 boot 的窗口不合并、已上报历史不回改。完整状态与实跑
+证据见 [`docs/design/E8-sample-reporting-plan.md`](docs/design/E8-sample-reporting-plan.md) §9
+与 [`verification/REPORT-e8.md`](verification/REPORT-e8.md)。
 
 ### 已知限制
 
@@ -519,7 +587,7 @@ agent 只对**收到的字节**求哈希，**不重新序列化**：字节由控
 | --- | --- | --- |
 | L1 | 数据面恒放行，没有 XDP drop 路径 | 实际行为是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 |
 | L2 | `rules` 不在 agent 执行 | 带规则的配置只能降级应用，ack 里必须出现 `degraded_features:["rules"]` |
-| L3 | `window_id` 来自 `CLOCK_MONOTONIC` | 宿主重启后回零，会 upsert 覆盖上一段运行的同号行；只承诺进程重启续传 |
+| L3 | `window_id` 高 24 位是 boot epoch、低位是单调窗口号（E8-4） | 宿主重启回零已由 boot epoch 解决；跨 boot 的窗口不合并、已上报历史不回改；`epoch.json` 丢失且离线时 fail-closed 不启动 |
 | L4 | 真控制面的 `Watch` 返回 `UNIMPLEMENTED` | 配置生效延迟退化为心跳间隔（落后 1s / 追平 5s）；推送路径只在 stub 上被测过 |
 | L5 | 单一 CA、无吊销列表 | 吊销只靠 `control.agent.status`，不校验 CRL/OCSP；证书轮换不做 |
 | L6 | 无发布 API 的端到端链路 | G1 只能以 stub 为基准测「推送/心跳 → 拉取 → 校验 → ack」，不是计划 :30 的「发布 API 200 → ack」 |
@@ -534,16 +602,17 @@ ack，并把 `rules` 放进 `degraded_features`，让控制面和 Web 能看见�
   这一点（L1）。
 - `--out` / `--agg-out` 那两份 CSV 仍然只有 `probe` 二进制写。`probe-agent` 默认不写 CSV，
   给了 `--csv-dir DIR` 才写 `DIR/packets.csv` 与 `DIR/aggregates.csv`（同样的 7/16 列、
-  追加模式），此时窗口不再上报。
+  追加模式）；**CSV 与上报可同时启用**（E8-1 起 `TeeAggSink` 把同一窗口同时喂给 CSV 与上报）。
 - `probe-agent` 复用 `probe/src/driver.rs` 的门面 attach XDP：先按 `--window-ms` 等
   bootstrap 参数跑，第一个 `GetConfig` 到达后换成控制面文档。
 
 ## 已知限制
 
 - **无规则匹配（E6 未实现）**：`action` 恒为 `pass`、`rule_id = 0`、`reason = 0`，
-  不读 `default_action`，不做丢弃。E8 两端各自已实现且 k3d 通道已接线：`probe-agent` 能连控制面
-  拉配置、回 ack（见上节），`control-center/` 也已有 `AgentControl` 六个方法（`Watch` 未实现）；
-  但特权 agent 容器（E10）尚未落地，**真机上报仍未打通**，`probe` 二进制本身仍然只写本地 CSV、不上报。
+  不读 `default_action`，不做丢弃。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
+  聚合与样本上报（见上节），`control-center/` 的 `AgentControl` 六个方法已就绪（`Watch` 未实现）；
+  E10 的特权 agent Pod 已在本地 k3d 实跑，E8-5 验收输出 `report_sample=33`；CI 的 L3 档在
+  main 上亦已实跑 PASS（2026-12-09 核对，证据：`verification/REPORT-e8.md` §2.5）。`probe` 二进制本身仍然只写本地 CSV、不上报。
 - **IPv6 扩展头不遍历**：`protocol` 取 base header 的 Next Header；遇到
   Hop-by-Hop(0)/Routing(43)/Fragment(44)/DestOpts(60)/AH(51) 时该列可能不是最终 L4
   协议（例如 MLDv2 显示 `0`），此时端口为 0。
