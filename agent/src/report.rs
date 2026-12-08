@@ -1402,12 +1402,14 @@ mod tests {
     fn aggregate_dimensions_come_from_the_aggregate_key() {
         // IPv4, ingress, a blocked rule hit: the readable dimensions must come
         // from the same `AggKey` that produced `key_hash` (§4.5).
-        let mut ipv4 = AggKey::default();
-        ipv4.direction = DIRECTION_INGRESS;
-        ipv4.family = FAMILY_IPV4;
-        ipv4.action = ACTION_BLOCK;
-        ipv4.reason = 7;
-        ipv4.rule_id = 42;
+        let mut ipv4 = AggKey {
+            direction: DIRECTION_INGRESS,
+            family: FAMILY_IPV4,
+            action: ACTION_BLOCK,
+            reason: 7,
+            rule_id: 42,
+            ..Default::default()
+        };
         ipv4.src_prefix[..4].copy_from_slice(&[10, 1, 2, 0]);
         ipv4.dst_addr[..4].copy_from_slice(&[10, 9, 8, 7]);
         ipv4.dst_port = 8_080_u16.to_be();
@@ -1415,22 +1417,24 @@ mod tests {
         let ipv4_hash = keyhash::key_hash(&ipv4);
 
         // IPv6, egress, TCP: the full 16-byte addresses pass through unchanged.
-        let mut ipv6 = AggKey::default();
-        ipv6.direction = DIRECTION_EGRESS;
-        ipv6.family = FAMILY_IPV6;
-        ipv6.action = ACTION_PASS;
-        ipv6.src_prefix = [
-            0x20, 0x01, 0x0d, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
-        ];
-        ipv6.dst_addr = [
-            0x20, 0x01, 0x0d, 0xb8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-        ];
-        ipv6.dst_port = 443_u16.to_be();
-        ipv6.protocol = 17; // UDP
+        let ipv6 = AggKey {
+            direction: DIRECTION_EGRESS,
+            family: FAMILY_IPV6,
+            action: ACTION_PASS,
+            src_prefix: [
+                0x20, 0x01, 0x0d, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+            ],
+            dst_addr: [
+                0x20, 0x01, 0x0d, 0xb8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+            ],
+            dst_port: 443_u16.to_be(),
+            protocol: 17, // UDP
+            ..Default::default()
+        };
 
         // Unspecified direction/family/action must not become a garbage enum
         // value: each falls back to its explicitly documented zero value.
-        let mut unknown = AggKey::default();
+        let unknown = AggKey::default();
 
         let mut sink = sink();
         AggSink::write_rows(
