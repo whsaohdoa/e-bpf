@@ -1,10 +1,11 @@
-# Agent ↔ 控制中心 接口契约 v1（gRPC，Train 0）
+# Agent ↔ 控制中心 接口契约 v2（gRPC，Train 0）
 
-- 状态：Rust 侧（§13.1）已落地并有验收证据；Spring 侧（§13.2）待下一分支
-- 日期：2026-11-14（同日首版为 REST + JSON，后改判 gRPC，依据见 §14）
+- 状态：v2 是**破坏性升级**后的现行契约，§4 的 proto 为规范形状；实现进度以 `docs/STATUS.md` 为准，本文不声明进度。
+- 日期：v2 2026-12-09；v1 2026-11-14（同日首版为 REST + JSON，后改判 gRPC，依据见 §14）
 - 适用：`probe` 仓库的 Rust agent 与 `control-center` 的 Spring 控制面，Train 0
-- 上游文档：`docs/Train0-Plan-6x1.md`。冲突时以本文 §11 为准，§11 逐条说明为什么改。
+- 上游文档：`docs/Train0-Plan-6x1.md`（历史计划）与 `control-center/docs/plan-proto-v2.md`（v2 字段/迁移/验收的唯一来源）。冲突时以本文 §11 为准，§11 逐条说明为什么改。
 - **结构以 §4 的 `control.proto` 为准，语义以本文其余部分为准。**
+- v2 变更范围：包名 `control.agent.v2` / Java 包 `io.probe.control.agent.v2`；`WindowReport` 增加窗口级 `config_version` 与两个源前缀长度；`Aggregate` 扩为 15 字段（新增 `Direction` 枚举）；上报库破坏性迁移 `control-015-report-v2`（§16）。配置文档 schema 仍为 `schema_version=1`，字段不变。
 
 本文只定义 agent ↔ 控制面这一条链路。管理面 `/api/*` 与管理→控制 `/internal/v1/*` 不在范围。
 
@@ -58,7 +59,8 @@ REST 首版让 agent 在 register 里自报 `cert_fingerprint_sha256`，本版�
 
 ### 2.1 proto 与演进
 
-- proto3，包名 `control.agent.v1`。
+- proto3，包名 `control.agent.v2`；Java 包名 `io.probe.control.agent.v2`（`java_multiple_files = true`，`java_outer_classname = "AgentControlProto"`）。
+- **v2 是破坏性升级**：不保留 v1 字段号占位、不双读、不写旧 agent 兼容分支；v1 agent 调用 v2 控制面会得到 gRPC `UNIMPLEMENTED`（方法不存在），这是预期行为。control 与 agent 必须同版本**成对部署**，不承诺混合版本互通（§16）。
 - 字段号一旦发布**不可复用、不可改类型**；删字段必须 `reserved <n>; reserved "name";`。
 - 新增字段必须可缺省（proto3 标量天然缺省；需要区分「未设置」时用 `optional`）。控制面不得依赖 agent 尚不理解的字段。
 - 枚举只能追加值；收到未知枚举值按 `UNSPECIFIED` 处理并记日志，不得 panic（proto3 会保留原值，两侧都要防「未来值把当前版本搞崩」）。
@@ -158,17 +160,19 @@ protoc --proto_path=. --descriptor_set_out=/dev/null control.proto
 ```proto
 syntax = "proto3";
 
-package control.agent.v1;
+package control.agent.v2;
 
 import "google/protobuf/timestamp.proto";
 
-option java_package = "io.probe.control.agent.v1";
+option java_package = "io.probe.control.agent.v2";
 option java_multiple_files = true;
 option java_outer_classname = "AgentControlProto";
 
-// Agent <-> control-center contract, Train 0 / v1.
+// Agent <-> control-center contract, Train 0 / v2.
 // Transport: HTTP/2 + mutual TLS on a dedicated port (9090).
-// Semantics live in docs/Control-Agent-API-v1.md; this file is the normative shape.
+// v2 is a breaking upgrade: there is no v1 compatibility layer (no deprecated
+// field numbers, no dual read). Control and agent must be deployed in pairs.
+// Semantics live in docs/Control-Agent-API-v2.md; this file is the normative shape.
 service AgentControl {
   rpc Register(RegisterRequest) returns (RegisterResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
@@ -204,6 +208,14 @@ enum L4Protocol {
 enum Action {
   ACTION_PASS = 0;
   ACTION_BLOCK = 1;
+}
+
+// Mirrors AggKey.direction. 0 is rejected by the control plane; the Train 0
+// data plane only produces ingress traffic (egress is reserved).
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_INGRESS = 1;
+  DIRECTION_EGRESS = 2;
 }
 
 // Mirrors ProbeConfig.default_action (pass = 0, drop = 1).
@@ -406,15 +418,26 @@ message WindowReport {
   // Estimated wall clock of the window start (send-time wall clock minus the
   // monotonic offset). For display only; alignment always uses window_id.
   google.protobuf.Timestamp window_start = 4;
-  repeated Aggregate aggregates = 5;
   // Set when the agent omitted at least one aggregate row or sample from this
   // window to stay within the per-window wire byte budget or batch limits. Not
   // set for orphan samples (no matching aggregate key in this window) or when
   // sample reporting is locally disabled (`--report-samples=off`).
   // `truncated = true` with no aggregates means the agent explicitly declares
   // the window's data was dropped (tombstone/gap, used from E8-3 on).
-  bool truncated = 6;
-  repeated Sample samples = 7;
+  bool truncated = 5;
+  // Version of the config that was in effect for the whole window; 0 = no
+  // published config (default config). Window-level: the agent delays applying
+  // a new config until the current window closes, so every aggregate row in
+  // this window shares it. The control plane stores it once on the window.
+  uint64 config_version = 6;
+  // Source prefix length actually applied by the data plane for this window,
+  // from ProbeConfig.src_prefix_v4 / src_prefix_v6. 0 = unknown/not applicable
+  // (a window may contain only one family). Required so the control plane can
+  // render a masked 16-byte src_prefix as CIDR without re-deriving the mask.
+  uint32 src_prefix_v4_bits = 7;
+  uint32 src_prefix_v6_bits = 8;
+  repeated Aggregate aggregates = 9;
+  repeated Sample samples = 10;
 }
 
 message Aggregate {
@@ -432,6 +455,28 @@ message Aggregate {
   bool sample_dropped = 5;
   // AggValue.degraded (classification degraded, unrelated to ack.degraded_features)
   bool degraded = 6;
+  // Mirrors AggKey.direction; DIRECTION_UNSPECIFIED is rejected.
+  Direction direction = 7;
+  // Mirrors AggKey.family (FAMILY_IPV4 = 4, FAMILY_IPV6 = 6).
+  Family family = 8;
+  // Mirrors AggKey.action (ACTION_PASS = 0, ACTION_BLOCK = 1).
+  Action action = 9;
+  // AggKey.reason, 0..255; 0 = no reason. E6 owns the meaning.
+  uint32 reason = 10;
+  // AggKey.rule_id mapped to the contract's 1-based rule index; 0 = no rule.
+  // Relates to WindowReport.config_version, not to a mandatory lookup.
+  uint32 rule_index = 11;
+  // 16 bytes, network order, already masked by the window's src_prefix bits:
+  // IPv4 is left-aligned with the trailing 12 bytes zero. The control plane
+  // must not mask again.
+  bytes src_prefix = 12;
+  // 16 bytes, network order, full destination address; IPv4 left-aligned.
+  bytes dst_addr = 13;
+  // Host-order destination port, 0..65535; ICMP reports 0.
+  uint32 dst_port = 14;
+  // IANA protocol number, 0..255; 0 = other/unknown. Never interpreted as
+  // L4Protocol.ANY (that enum only describes config matching).
+  uint32 protocol = 15;
 }
 
 message Sample {
@@ -490,14 +535,74 @@ message ConfigNotification {
 
 | proto 枚举 | 取值 | 对应 |
 | --- | --- | --- |
-| `Family` | `ANY=0, IPV4=4, IPV6=6` | `AggKey.family` |
-| `L4Protocol` | `ANY=0, ICMP=1, TCP=6, UDP=17, ICMPV6=58` | `AggKey.protocol`（IANA 号） |
-| `Action` | `PASS=0, BLOCK=1` | `AggKey.action` |
-| `DefaultAction` | `PASS=0, DROP=1` | `ProbeConfig.default_action` |
+| `Family` | `FAMILY_ANY=0, FAMILY_IPV4=4, FAMILY_IPV6=6` | `AggKey.family` |
+| `L4Protocol` | `L4_PROTOCOL_ANY=0, ICMP=1, TCP=6, UDP=17, ICMPV6=58` | **仅配置匹配**（`RuleMatch.protocol`）；不用于 `Aggregate.protocol` |
+| `Action` | `ACTION_PASS=0, ACTION_BLOCK=1` | `AggKey.action` |
+| `Direction`（v2 新增） | `DIRECTION_UNSPECIFIED=0`（非法）、`DIRECTION_INGRESS=1`、`DIRECTION_EGRESS=2`（预留） | `AggKey.direction`；Train 0 数据面只产生 ingress（§4.5） |
+| `DefaultAction` | `DEFAULT_ACTION_PASS=0, DEFAULT_ACTION_DROP=1` | `ProbeConfig.default_action` |
 
 刻意用 ABI 数值而不是 1..n：`document → ProbeConfig` 与 `key_hash` 的字节填充都成为恒等映射，少一层转换表，也少一类「映射表抄错」的 bug。
 
 另有三个枚举（`AgentStatus` / `ConfigState` / `AckResult`）用 `UNSPECIFIED=0`，因为它们的「未设置」必须能被发现——尤其 `AckResult`：若 0 表示 APPLIED，agent 漏填一个字段就会变成**假成功**。
+
+`Direction` 的 `0` 同样是非法值（不是「未设置」）；它和 `Family`/`Action` 一样镜像 `AggKey` 的 ABI 数值。注意 `Aggregate.protocol` 是 `uint32` 的 IANA 协议号（`0` = other/unknown），**不复用** `L4Protocol`，避免 `L4_PROTOCOL_ANY=0` 的歧义（§4.4）。
+
+### 4.3 `WindowReport` 字段（v2）
+
+| # | 字段 | 类型 | 必填 | 语义 |
+|---:|---|---|---|---|
+| 1 | `window_id` | `uint64` | 是 | 单调窗口号 `ts_ns / window_ns`，不是 wall clock |
+| 2 | `window_ms` | `uint32` | 是 | 该窗口的窗口长度 |
+| 3 | `complete` | `bool` | 是 | `false` = shutdown/grace 截断的 partial window |
+| 4 | `window_start` | `Timestamp` | 否 | 仅展示；对齐一律用 `window_id` |
+| 5 | `truncated` | `bool` | 是 | 因 wire 预算/批次限制丢行；`true` 且无 `aggregates` = 显式声明整窗数据被丢弃（墓碑/缺口） |
+| 6 | `config_version` | `uint64` | 是 | 该窗口生效的配置版本；`0` = 无已发布配置/默认配置；**窗口级**，窗口内所有 `Aggregate` 共享 |
+| 7 | `src_prefix_v4_bits` | `uint32` | 是 | IPv4 源前缀长度 1..32；`0` = 未知/不适用（仅 family=6 的窗口可为 0） |
+| 8 | `src_prefix_v6_bits` | `uint32` | 是 | IPv6 源前缀长度 1..128；`0` = 未知/不适用（仅 family=4 的窗口可为 0） |
+| 9 | `aggregates` | `repeated Aggregate` | 是 | 本窗口聚合行（§4.4） |
+| 10 | `samples` | `repeated Sample` | 是 | 本窗口首包样本（display-only）；字段保持 3 个，不变 |
+
+窗口级元数据的强制语义见 §5.5.2。
+
+### 4.4 `Aggregate` 字段与维度语义（v2）
+
+| # | 字段 | 类型 | 必填 | 语义 / 来源 |
+|---:|---|---|---|---|
+| 1 | `key_hash` | `bytes` | 是 | 32 B 不透明聚合标识；SHA-256(56 B 布局)，agent 生成；控制面**不重算**（§7） |
+| 2 | `packets` | `uint64` | 是 | 本窗口该 key 的包数（`AggValue.count`） |
+| 3 | `first_seen_offset_ns` | `uint64` | 是 | 相对 `window_id * window_ms` |
+| 4 | `last_seen_offset_ns` | `uint64` | 是 | 同上 |
+| 5 | `sample_dropped` | `bool` | 是 | 该 key 的样本缺失（内核/用户态丢失、窗口内截断、spool 淘汰）；与 `degraded` 无关 |
+| 6 | `degraded` | `bool` | 是 | 分类降级；与 `sample_dropped` 无关 |
+| 7 | `direction` | `Direction` | 是 | `1`=ingress；`2`=egress（预留，Train 0 不产生）；`0` 非法（§4.5） |
+| 8 | `family` | `Family` | 是 | `4`=IPv4；`6`=IPv6；`0`/其他非法 |
+| 9 | `action` | `Action` | 是 | `0`=PASS；`1`=BLOCK（E6 前恒 0） |
+| 10 | `reason` | `uint32` | 是 | 原因码 0..255；`0` = 无原因（字节布局里是 u8） |
+| 11 | `rule_index` | `uint32` | 是 | `0` = 无规则；否则 1-based，对应 `config_version` 的 `rules` |
+| 12 | `src_prefix` | `bytes` | 是 | 16 B，网络序；IPv4 左对齐、后 12 B 为 0；**已按窗口 bits mask，控制面不得再 mask** |
+| 13 | `dst_addr` | `bytes` | 是 | 16 B，完整目的地址；IPv4 左对齐、后 12 B 为 0 |
+| 14 | `dst_port` | `uint32` | 是 | 目的端口 0..65535（host 数值；ICMP 为 0） |
+| 15 | `protocol` | `uint32` | 是 | IANA 协议号 0..255；`0` = other/unknown，不能用 `L4_PROTOCOL_ANY=0` 的语义解释 |
+
+- 维度字段与 `key_hash` 来自同一个聚合键（`AggKey`）：`direction/family/action/reason/rule_index` 是键里的分类/规则维度，`src_prefix/dst_addr/dst_port/protocol` 是键里地址/端口/协议的显式化。agent 由同一个 `row.key` 同时生成 hash 与这些字段；控制面只做形状与值域校验，**不用维度字段重算 `key_hash`**（§7）。
+- `rule_index` 是 1-based、指向窗口 `config_version` 所指配置文档的 `rules`；`0` = 未命中规则。查询可用窗口的 `config_version` 关联配置文档显示规则名，关联不到就只显示编号——配置缺失**不**导致上报被拒收。
+- `src_prefix` 已按窗口级 bits 掩码，控制面**不得再次掩码**；IPv4 左对齐、尾 12 B 为 0，`dst_addr` 用同一表示。`dst_port` 是 host 数值；`protocol` 是 IANA 号。
+- 查询粒度为**源前缀级**：不提供 `src_addr`/`src_port` 精确过滤或分组。`Sample` 不新增维度列；按前缀筛样本时用 `(agent_id, window_id, key_hash)` join `report`，不解析 `five_tuple`。
+
+### 4.5 `Direction` 枚举（v2 新增）
+
+```proto
+// 0 非法；当前数据面只有 ingress。
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_INGRESS = 1;
+  DIRECTION_EGRESS = 2;   // reserved; Train 0 不产生
+}
+```
+
+- `Aggregate.direction` 必须为 `DIRECTION_INGRESS(1)` 或 `DIRECTION_EGRESS(2)`；收到 `0` 视为非法，控制面按 `report.malformed` 整窗拒绝。
+- `DIRECTION_EGRESS` 是预留值，Train 0 数据面不产生；不要因为「没有 egress」把它改成 UNSPECIFIED 语义。
+- `Family`/`Action` 沿用 v1 数值，语义仍是「0 是真实 ABI 值」（`FAMILY_ANY=0`、`ACTION_PASS=0`），不要改成 `UNSPECIFIED`；这与 `Direction`/`AgentStatus` 等「0 = 未设置」的枚举是两套约定。
 
 ---
 
@@ -555,6 +660,8 @@ message ConfigNotification {
 - `truncated`：只表示 agent 为满足**单窗线上字节预算（3,500,000 字节）或批上限**，在本窗略去了至少一条聚合行或样本。因「样本 `key_hash` 不在本窗聚合集合中」而丢弃的孤儿样本**不计入**（不是预算截断）；本地显式关闭样本上报（`--report-samples=off`）也**不计入**。截断时聚合优先保留（block 优先、同组按 `key_hash` 升序），再按同一顺序配样本；聚合被略去的 key，其样本一并丢弃；每 `(window_id, key_hash)` 至多 1 条样本，每窗样本上限 1000。控制面 4 MiB 收包上限是**批级**上限，不是单窗上限。
 - `truncated=true` 且 `aggregates` 为空：agent 主动声明该窗口的数据被丢弃（墓碑/缺口，E8-3 使用），用于区分「没流量」与「agent 丢数据」。
 - `sample_dropped`：该聚合 key 的样本缺失，覆盖**任意原因**——内核 ringbuf 丢、userspace 丢、窗口内截断、spool 淘汰。它与 `degraded` 无关：`degraded` 只表示分类降级，不用于表达样本丢失。`--report-samples=off` 时不因「有意不报样本」而置位，只透传内核/管线已观测到的 `sample_dropped`。
+- v2 起每行还携带 `direction/family/action/reason/rule_index/src_prefix/dst_addr/dst_port/protocol` 九个维度字段（§4.4），与 `key_hash` 由同一个聚合键生成；控制面只校验形状/值域，不重算 hash。
+- 控制面做窗口形状校验（V7）：非法 `direction`/`family`/`src_prefix`、`dst_addr` 长度/`dst_port`/`protocol`/窗口 bits，或缺窗口级字段 → 整窗拒绝（`report.malformed`），**不写入部分行**。
 
 #### 5.5.1 窗口号与 boot epoch（原「宿主重启回零」局限）
 
@@ -564,6 +671,23 @@ message ConfigNotification {
 - **宿主重启**（mono 回零）由 agent 提升 `boot_epoch` 解决：epoch 持久化在 agent 的 state 目录（原子写、跨开机单调递增；**不在 spool 目录**，避免清 spool 重置 epoch），新窗口号必然大于控制面游标，不再 `window_too_old`。`Register.boot_id` 仍每次进程随机、只用于日志串联，不参与窗口号。
 - 兼容：E8-4 之前的 agent 写 `boot_epoch=0`（裸 mono id）。升级时 agent 对 spool 中 `0<window_id<2^40` 的遗留窗口按裸 id「认领」发送（默认），`window_id==0` 或 `>=2^40` 的隔离不发送；旧 backlog 仍可补发，且天然排在 epoch≥1 的窗口之前。
 - 控制面：`report_window.window_id` 仍 `bigint`，主键语义不变；「落后游标超 1000 拒绝」的防御保留，但比较必须写成溢出安全形式（等价于 `cursor.saturating_sub(1000)`），不能直接用 `window_id + 1000 < cursor`（wire 可达 2^63-1）。SPA/JSON 展示超过 2^53 的 `window_id` 时需按字符串/BigInt 处理，不能依赖 JS number 精度。
+
+#### 5.5.2 窗口级元数据与配置延迟应用（v2）
+
+`WindowReport.config_version`（字段 6）与两个前缀长度（字段 7/8）是**窗口级**元数据：只在窗口关闭时写入，同一窗口只允许一个版本/一组 bits，窗口内所有 `Aggregate` 行共享；控制面只把这三个值存在 `report_window`，不逐行存版本。
+
+- `config_version = 0` = 该窗口没有已发布配置（默认配置）。
+- 两个 bits 来自该窗口生效的 `ProbeConfig.src_prefix_v4/v6`；默认配置时为默认配置实际写入 data path 的值，**不允许凭空填 0**。`0` 只表示未知/不适用（如只含 IPv6 行的窗口，v4 bits 为 0）。
+- 若 agent 无法确定（例如回读失败），应把该窗口标 `truncated=true` 或不上报，而不是上报猜测值。
+
+**配置延迟应用**（agent 必须遵守）：
+
+- `sync_config` 拿到新 envelope 后，若当前有未关闭窗口（data plane 仍持有该窗口），先挂起为 pending，等当前窗口关闭后再 apply，然后才更新 `applied_version` 并 `AckConfig(APPLIED)`。等待期间 heartbeat 的 `config_state` 保持 `APPLYING`，**不得提前 ACK APPLIED**。
+- 没有未关闭窗口（无流量/尚未开窗）时立即应用，避免空闲 agent 长时间不生效。
+- `window_ms` 变更也走延迟应用：先让旧窗口按旧 `window_ms` 关闭，再让新窗口使用新 `window_ms`。
+- 该行为不改变 data plane ABI，只改 agent 应用配置的时机；最长等待一个窗口 + grace。
+
+同一窗口混用多个配置版本属于违规：agent 必须靠延迟应用保证（V4）；控制面按窗口级读取，不提供逐行版本语义。
 
 ### 5.6 `GetCursor`
 
@@ -580,7 +704,9 @@ message ConfigNotification {
 
 ---
 
-## 6. 配置文档 v1
+## 6. 配置文档（`schema_version = 1`）
+
+> proto 包升级到 `control.agent.v2` **不**改变配置文档 schema：`ConfigDocument.schema_version` 仍为 `1`，字段与值域不变；§6.4 的字节/哈希向量与附录 B 的字段号登记继续有效。
 
 ### 6.1 信封
 
@@ -677,7 +803,7 @@ content_sha256 = c3e4eea7f545643b966956fbea32fbbc3fb44acc019999dd5ed9552940b3d30
 
 计划 :258 只给了 `"9a2f..."` 的示意。用文本拼五元组会踩格式差异：Rust `Ipv6Addr::fmt` 按 RFC 5952 压缩，Java `Inet6Address.getHostAddress()` **不压缩**（`2001:db8:0:0:0:0:0:1` vs `2001:db8::1`），两侧算出的 hash 必然不同，幂等直接失效。所以哈希输入是**定长字节**，不含任何人类可读格式。
 
-这一条不受传输方式影响，gRPC 版与 REST 版完全相同。
+这一条不受传输方式影响，gRPC 版与 REST 版完全相同。v2 只是 proto 包升级，**不**升级 hash 算法：布局与魔数保持 `probe.agg.v1`（56 B 不变），`Aggregate` 的维度字段与 `key_hash` 来自同一个聚合键；将来改 56 B 布局才引入 `probe.agg.v2`。
 
 ### 7.2 字节布局（56 B）
 
@@ -750,6 +876,8 @@ key_hash = lowercase_hex( sha256( 上述 56 B ) )
 
 不可重入点：`applyConfig` 与 `GetConfig` 互斥；上报与心跳可并行，但上报失败不能阻塞心跳。
 
+v2 的配置应用时机（§5.5.2）：`sync_config` 必须等当前未关闭窗口关闭后再 apply，再 `AckConfig(APPLIED)`；等待期间 heartbeat 保持 `config_state=APPLYING`。没有未关闭窗口时立即应用。
+
 ### 8.1 `fail-closed` 的现状（必须写进报告，不能含糊）
 
 计划 :190 要求「配置未加载时数据面 fail-closed 全丢」。**Rust 侧 Train 0 做不到**：`probe/README.md:540-543` 明确 `action` 恒 `pass`、`rule_id=0`、`reason=0`、不读 `default_action`，E6/E7 未实现，没有 XDP drop 路径。
@@ -783,10 +911,11 @@ key_hash = lowercase_hex( sha256( 上述 56 B ) )
 | --- | --- | --- | --- |
 | L1 | 数据面恒放行，没有 XDP drop 路径 | 实际行为是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 | §8.1 |
 | L2 | `rules` 不在 agent 执行 | 带规则的配置只能降级应用，ack 里必须出现 `degraded_features:["rules"]` | §6.3 |
-| L3 | `window_id` 来自 `CLOCK_MONOTONIC` | 宿主重启后回零，会 upsert 覆盖上一段运行的同号行；只承诺进程重启续传 | §5.5.1 |
+| L3 | `window_id` 低 40 位来自 `CLOCK_MONOTONIC` | 宿主重启后 mono 回零；E8-4 起高 24 位 `boot_epoch`（state 目录持久化递增）保证窗口号单调，不再覆盖旧行；spool 中无 epoch 的遗留窗口按 §5.5.1 处理 | §5.5.1 |
 | L4 | 真控制面的 `Watch` 返回 `UNIMPLEMENTED` | 配置生效延迟退化为心跳间隔（落后 1s / 追平 5s）；推送路径只在 stub 上被测过 | §3、§9 |
 | L5 | 单一 CA、无吊销列表 | 吊销只靠 `control.agent.status`，不校验 CRL/OCSP；证书轮换不做 | §1.2 |
 | L6 | 无发布 API 的端到端链路 | G1 只能以 stub 为基准测「推送/心跳 → 拉取 → 校验 → ack」，不是计划 :30 的「发布 API 200 → ack」 | §9、§11 |
+| L7 | v2 与 v1 不互通（无兼容层） | 不能混合版本部署；必须 control/agent 成对切换，回滚 = 恢复库快照 + 退回 v1 镜像 | §16 |
 
 Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metadata 行为差异），在本节追加一行日期 + 原因，不要直接改正文而不留痕。
 
@@ -796,7 +925,7 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 
 | 计划 | 本文 | 理由 |
 | --- | --- | --- |
-| `/agent/v1/*` HTTP + JSON 接口表（:315-336） | gRPC `control.agent.v1.AgentControl`，独立端口 9090 | 用户决策；proto 单一 schema + 推送 + 免规范化（§14） |
+| `/agent/v1/*` HTTP + JSON 接口表（:315-336） | gRPC `control.agent.v2.AgentControl`，独立端口 9090 | 用户决策；proto 单一 schema + 推送 + 免规范化（§14） |
 | notify 回调，500ms × 3（:176、:333） | `Watch` 服务端流；Train 0 控制面可返回 `UNIMPLEMENTED`，agent 回退轮询 | 回调要求 agent 监听入站端口；流式推送没有这个代价，且 `70-netpol.yaml` 只放行 mgmt→control。实测（mock 支持 Watch）：推送路径 5 次 5–22 ms；不支持 Watch 时纯轮询 934–977 ms |
 | 每 10s 心跳（:179） | 落后 1s / 追平 5s，由响应下发 | 覆盖「通知丢失」的时效；写死不如下发 |
 | 空闲 5s 心跳（:248） | 同右（合并口径） | 原文两处矛盾，取 5s 为追平态 |
@@ -845,7 +974,7 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 | `config.too_large` | `INVALID_ARGUMENT` | `document` > 64 KiB | 发布侧配置错误 |
 | `config.invalid_document` | `INVALID_ARGUMENT` | 值域非法 / `rule_index` 不连续 / `priority` 重复 | 发布侧配置错误 |
 | `report.batch_too_large` | `RESOURCE_EXHAUSTED` | 超 1000 窗口或 4 MiB | 拆批重发 |
-| `report.malformed` | `INVALID_ARGUMENT` | 窗口号回退 / 窗口字段缺失 | 丢弃该批并记错（不重试同一批） |
+| `report.malformed` | `INVALID_ARGUMENT` | 窗口号回退 / 窗口字段缺失 / 维度非法（`direction`、`family`、16 B 长度、`dst_port`、`protocol`、窗口 bits） | 丢弃该批并记错（不重试同一批） |
 | `report.window_too_old` | （响应字段） | 窗口号早于游标 1000 以上 | 记 `rejected_windows`，跳过 |
 | `server.busy` | `RESOURCE_EXHAUSTED` | 控制面过载 | 按 `x-retry-after-ms` 退避 |
 | `server.error` | `INTERNAL` | 未预期异常 | 按 §2.6 退避重试 |
@@ -866,30 +995,32 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 
 ---
 
-## 13. 两侧落地清单
+## 13. 两侧落地清单（v1 基线）
 
-### 13.1 本分支已完成（Rust，`probe/agent/`）
+> 本节保留 v1 阶段的落地清单作为能力基线；v2 的包名/字段/迁移变更见 §16 与 `control-center/docs/plan-proto-v2.md`。逐项当前状态以 `docs/STATUS.md` 为准，本文不声明进度。
 
-| 项 | 产出 | 状态 |
-| --- | --- | --- |
-| 构建 | `build.rs` 用 `tonic-build` 编 proto；容器镜像加 `protobuf-compiler`（aya-dev 里已确认可装 `libprotoc 3.21.12`） | 本分支已完成 |
-| 纯逻辑（L0） | `ConfigDocument` 解码 + §5.3 六步校验 + 换算 `ProbeConfig`；`content_sha256`（§6.4 两向量）；`key_hash`（§7.3 三向量）；错误码枚举 | 本分支已完成 |
-| 客户端 | `ControlClient` trait + tonic 实现（mTLS）；deadline / 退避 / 单飞；`Watch` 客户端与回退 | 本分支已完成 |
-| 状态机 | Register → GetCursor → GetConfig → validate → apply → Ack → 心跳/上报循环（§8） | 本分支已完成 |
-| 进程 | `probe-agent` bin：CLI/env、Session 门面、SIGTERM partial 窗口 | 本分支已完成 |
-| 门禁 | `probe/Cargo.toml` members / default-members；`xtask` 新增 `--layer agent`（`-p agent --tests`）并纳入 `--layer all`；`.github/workflows/ci.yml` 的 rust paths-filter 加 `agent/**` | 本分支已完成 |
-| 证据 | `probe/verification/run_control_demo.sh`（真 `probe-agent` + 假控制面，10 次发布→ack）与 `probe/verification/REPORT-control-plane.md` | 本分支已完成 |
-
-### 13.2 下一分支待做（Spring，`control-center/`）
+### 13.1 Rust 侧（`probe/agent/`）
 
 | 项 | 产出 | 状态 |
 | --- | --- | --- |
-| 依赖 | `spring-grpc` starter + protobuf gradle 插件（构建期下 protoc）+ `grpc-services`（reflection，仅开发环境） | 下一分支待做 |
-| 端口 | 9090 只在 `cc.role=control` 启用；TLS + `clientAuth(REQUIRE)` | 下一分支待做 |
-| 存储 | `control.agent` 增 `agent_version` / `boot_id` / `applied_version` / `applied_at`（Liquibase 变更集）；`config_version.document` 用 `bytea` 存**编码后的字节**；`report` upsert 用 `(agent_id, window_id, key_hash)` | 下一分支待做 |
-| 接口 | 6 个 RPC 实现，`Watch` 先返回 `UNIMPLEMENTED`；`desired_version = max(version) where group_id = ?` | 下一分支待做 |
-| 校验 | 发布时把 `ConfigDocument` 编码一次、算 `content_sha256`、原样落库；**读回不重算**（存的是字节，不存在 jsonb 键序漂移） | 下一分支待做 |
-| 观测 | `received_at` / `applied_at` 双时间落库，G1 取前者；Micrometer gRPC metrics | 下一分支待做 |
+| 构建 | `build.rs` 用 `tonic-build` 编 proto；容器镜像加 `protobuf-compiler`（aya-dev 里已确认可装 `libprotoc 3.21.12`） | v1 基线已完成 |
+| 纯逻辑（L0） | `ConfigDocument` 解码 + §5.3 六步校验 + 换算 `ProbeConfig`；`content_sha256`（§6.4 两向量）；`key_hash`（§7.3 三向量）；错误码枚举 | v1 基线已完成 |
+| 客户端 | `ControlClient` trait + tonic 实现（mTLS）；deadline / 退避 / 单飞；`Watch` 客户端与回退 | v1 基线已完成 |
+| 状态机 | Register → GetCursor → GetConfig → validate → apply → Ack → 心跳/上报循环（§8） | v1 基线已完成 |
+| 进程 | `probe-agent` bin：CLI/env、Session 门面、SIGTERM partial 窗口 | v1 基线已完成 |
+| 门禁 | `probe/Cargo.toml` members / default-members；`xtask` 新增 `--layer agent`（`-p agent --tests`）并纳入 `--layer all`；`.github/workflows/ci.yml` 的 rust paths-filter 加 `agent/**` | v1 基线已完成 |
+| 证据 | `probe/verification/run_control_demo.sh`（真 `probe-agent` + 假控制面，10 次发布→ack）与 `probe/verification/REPORT-control-plane.md` | v1 基线已完成 |
+
+### 13.2 Spring 侧（`control-center/`）
+
+| 项 | 产出 | 状态 |
+| --- | --- | --- |
+| 依赖 | `spring-grpc` starter + protobuf gradle 插件（构建期下 protoc）+ `grpc-services`（reflection，仅开发环境） | v1 阶段待做（当前状态见 STATUS） |
+| 端口 | 9090 只在 `cc.role=control` 启用；TLS + `clientAuth(REQUIRE)` | v1 阶段待做（当前状态见 STATUS） |
+| 存储 | `control.agent` 增 `agent_version` / `boot_id` / `applied_version` / `applied_at`（Liquibase 变更集）；`config_version.document` 用 `bytea` 存**编码后的字节**；`report` upsert 用 `(agent_id, window_id, key_hash)` | v1 阶段待做（当前状态见 STATUS） |
+| 接口 | 6 个 RPC 实现，`Watch` 先返回 `UNIMPLEMENTED`；`desired_version = max(version) where group_id = ?` | v1 阶段待做（当前状态见 STATUS） |
+| 校验 | 发布时把 `ConfigDocument` 编码一次、算 `content_sha256`、原样落库；**读回不重算**（存的是字节，不存在 jsonb 键序漂移） | v1 阶段待做（当前状态见 STATUS） |
+| 观测 | `received_at` / `applied_at` 双时间落库，G1 取前者；Micrometer gRPC metrics | v1 阶段待做（当前状态见 STATUS） |
 
 ### 13.3 部署
 
@@ -897,11 +1028,11 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 | --- | --- |
 | `deploy/k3d/k8s/70-netpol.yaml` 新增 `allow-control-grpc-from-agents`（control 的 9090 ingress 只放行 `cc-agents` 命名空间；8080 的 `allow-control-from-mgmt-only` 未放宽） | 已完成（E8） |
 | `deploy/k3d/k8s/05-agents-namespace.yaml` + `75-agent-netpol.yaml` + `scripts/k3d-certs.sh`：`cc-agents` 命名空间、`control-plane-tls`/`agent-tls` secret、agent 只能出向 9090 | 已完成（E8） |
-| `compose.yaml` 的 cc-control 发布 `127.0.0.1:${CC_CONTROL_GRPC_PORT:-9090}`；`deploy/k3d/k8s/40-control.yaml` 的 Service/容器加 `grpc/9090` | 本分支已完成 |
-| readiness：`grpc-services` 自带的 gRPC health，或沿用现有 HTTP health | 下一分支待做（Train 0 沿用 HTTP，少一处变更） |
+| `compose.yaml` 的 cc-control 发布 `127.0.0.1:${CC_CONTROL_GRPC_PORT:-9090}`；`deploy/k3d/k8s/40-control.yaml` 的 Service/容器加 `grpc/9090` | v1 基线已完成 |
+| readiness：`grpc-services` 自带的 gRPC health，或沿用现有 HTTP health | v1 阶段未做（Train 0 沿用 HTTP，少一处变更；当前状态见 STATUS） |
 
-端口最初是**预留**；截至 2026-11-18，`control` 角色已在 9090 提供 `control.agent.v1.AgentControl`
-（六个方法，`Watch` 仍 `UNIMPLEMENTED`，mTLS `clientAuth=REQUIRE`），见 `control-center/README.md` §6。
+`control` 角色在 9090 提供 `control.agent.v2.AgentControl`
+（六个方法，`Watch` 仍 `UNIMPLEMENTED`，mTLS `clientAuth=REQUIRE`），见 `control-center/README.md` §6；v1 包已随本升级删除（§16）。
 两端在 k3d 侧已接线（E8）：`cc-agents` 命名空间的 agent 客户端可用 mTLS 连上 9090，反向与
 8080 均被 netpol 拒绝，验收脚本 `control-center/scripts/k3d-agent-check.sh`；特权 agent 容器
 与真机上报属 E10，逐项状态以 `docs/STATUS.md` 为准。
@@ -946,9 +1077,61 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 
 ---
 
+## 16. 破坏性迁移 `control-015-report-v2`（v1 → v2）
+
+v2 的上报库迁移是**破坏性**的：cutover 先清空 `report`/`report_window`/`report_sample`，再按 v2 必填列重建；不保留 v1 数据、不提供反向迁移、不做旧 agent 兼容（`control-center/docs/plan-proto-v2.md` §2.3、§5.1）。
+
+### 16.1 上线前预检（任一不满足即暂停）
+
+| 检查 | 期望 | 不满足时 |
+| --- | --- | --- |
+| `control.agent` | 无已登记/已上报 agent | 暂停，人工盘点；不接受混合集群 |
+| `report` / `report_window` / `report_sample` | 为空，或已确认数据可丢弃 | 暂停，人工确认后快照，不做自动删除 |
+| 备份 | 控制库快照 + 当前 v1 control/agent 镜像 tag 已记录 | 补齐后再继续 |
+
+### 16.2 cutover 做什么
+
+1. 预检通过后执行 cutover 脚本（**不是** changeset，需人工确认）：`TRUNCATE control.report, control.report_sample, control.report_window;`
+2. Liquibase changeset `control-015-report-v2`：
+   - `report_window` 增加 `config_version bigint NOT NULL`、`src_prefix_v4_bits smallint NOT NULL`、`src_prefix_v6_bits smallint NOT NULL`；
+   - `report` 增加 `direction`/`family`/`action`/`reason`/`rule_index`/`src_prefix`/`dst_addr`/`dst_port`/`protocol` 九列，全部 `NOT NULL`（无「旧 agent 为 NULL」语义）；
+   - check 约束：`src_prefix`/`dst_addr` 必须 16 字节，`direction IN (1,2)`，`family IN (4,6)`，`action IN (0,1)`，`dst_port 0..65535`，`protocol 0..255`；`report_window` 的 bits 范围（v4 0..32、v6 0..128）；
+   - 索引（最小集）：`report(agent_id, action)`、`report(agent_id, rule_index)`、`report(agent_id, dst_port)`、`report(agent_id, src_prefix)`；`report_window(agent_id, window_start)`。大表按 `CREATE INDEX CONCURRENTLY` + `runInTransaction:false` 规范写。
+3. 两份 proto 切到 v2（逐字节一致），control 与 agent **成对部署**；切换后立即跑 V1–V8 验收（`plan-proto-v2.md` §8）。
+
+`control-016` 的样本分区/保留策略不变；`report_sample` 不新增维度列；迁移只出现在 `db/control/changelog.sql`，不改 mgmt 库。
+
+### 16.3 入库映射
+
+| proto 字段 | 列 | 说明 |
+| --- | --- | --- |
+| `WindowReport.config_version` | `report_window.config_version` | 窗口级；不写 `report` 行 |
+| `WindowReport.src_prefix_v4_bits` / `src_prefix_v6_bits` | `report_window.src_prefix_v4_bits` / `src_prefix_v6_bits` | 窗口级 |
+| `Aggregate.direction` | `direction` | smallint |
+| `Aggregate.family` | `family` | smallint |
+| `Aggregate.action` | `action` | smallint |
+| `Aggregate.reason` | `reason` | integer |
+| `Aggregate.rule_index` | `rule_index` | integer |
+| `Aggregate.src_prefix` | `src_prefix` | bytea(16) |
+| `Aggregate.dst_addr` | `dst_addr` | bytea(16) |
+| `Aggregate.dst_port` | `dst_port` | integer |
+| `Aggregate.protocol` | `protocol` | smallint |
+| `Aggregate.key_hash` | `key_hash` | 不变；`(agent_id, window_id, key_hash)` 仍是幂等冲突键 |
+
+- 窗口级字段只写 `report_window`，不下放到每个 `report` 行；`report` 行只存行级维度。
+- `ReportRepository.WindowPayload` 增加 `configVersion`/`prefixV4Bits`/`prefixV6Bits`；`AggregatePayload` 增加 9 个维度字段；`on conflict (agent_id, window_id, key_hash) do nothing` 不变。
+
+### 16.4 回滚
+
+- 恢复数据库快照 + 把 control/agent 镜像退回 v1 tag；v1 代码只在 git tag/旧镜像，不在当前分支。
+- **不**尝试把 v2 数据迁回 v1；不做逐 agent 灰度，失败整体回退。
+- 混合版本不可用：v2 control 只接受 `control.agent.v2`，v1 agent 得到 `UNIMPLEMENTED`（预期行为）。
+
+---
+
 ## 附录 A：如何复算测试向量
 
-`aya-dev` **镜像里默认没有 protoc**；本次是在运行中的容器里 `apt-get install -y protobuf-compiler` 装的（`libprotoc 3.21.12`）。换新容器先确认 `protoc --version`，否则下文命令会失败。把 §4 的 proto 存成 `control.proto`，再写两个 text-format 输入：
+`aya-dev` **镜像里默认没有 protoc**；本次是在运行中的容器里 `apt-get install -y protobuf-compiler` 装的（`libprotoc 3.21.12`）。换新容器先确认 `protoc --version`，否则下文命令会失败。把 §4 的 proto 存成 `control.proto`，再写两个 text-format 输入。v2 只改包名，`ConfigDocument` 的字段与编码不变，下列向量与 v1 相同，命令里的包名已改为 `control.agent.v2`：
 
 `doc_a.txt`
 
@@ -989,18 +1172,18 @@ rules {
 复算：
 
 ```
-protoc --proto_path=. --encode=control.agent.v1.ConfigDocument control.proto < doc_a.txt | sha256sum
+protoc --proto_path=. --encode=control.agent.v2.ConfigDocument control.proto < doc_a.txt | sha256sum
 # 971d3944b510ab8ea6cbc469ccae565c9ad0a60f27801e9cad052adbe4253c05  -
 
-protoc --proto_path=. --encode=control.agent.v1.ConfigDocument control.proto < doc_b.txt | sha256sum
+protoc --proto_path=. --encode=control.agent.v2.ConfigDocument control.proto < doc_b.txt | sha256sum
 # c3e4eea7f545643b966956fbea32fbbc3fb44acc019999dd5ed9552940b3d30f  -
 
 # 看字节（63 字节那条）
-protoc --proto_path=. --encode=control.agent.v1.ConfigDocument control.proto < doc_b.txt | od -An -tx1 -v | tr -d ' \n'
+protoc --proto_path=. --encode=control.agent.v2.ConfigDocument control.proto < doc_b.txt | od -An -tx1 -v | tr -d ' \n'
 
 # 反向验证：字节能解回同一份 text-format
-protoc --proto_path=. --encode=control.agent.v1.ConfigDocument control.proto < doc_b.txt \
-  | protoc --proto_path=. --decode=control.agent.v1.ConfigDocument control.proto
+protoc --proto_path=. --encode=control.agent.v2.ConfigDocument control.proto < doc_b.txt \
+  | protoc --proto_path=. --decode=control.agent.v2.ConfigDocument control.proto
 ```
 
 `sha256sum` 输出的就是 `content_sha256`，不带 `-` 后缀；`protoc` 的编码是规范化的（同一份消息、同一字段号 → 同一字节），所以这一步可复现。

@@ -39,7 +39,9 @@ use agent::{
     driver::AttachedProbe,
     epoch::{self, EpochInputs, EpochState, EpochStateMeta},
     pb,
-    report::{MAX_BATCH_BYTES, MAX_SAMPLES_PER_WINDOW, MAX_WINDOW_WIRE_BYTES, ReportSink},
+    report::{
+        MAX_BATCH_BYTES, MAX_SAMPLES_PER_WINDOW, MAX_WINDOW_WIRE_BYTES, ReportSink, WindowMeta,
+    },
     spool::{
         DEFAULT_MAX_BYTES, DEFAULT_MAX_WINDOWS, DEFAULT_RESERVE_BYTES, DiskSpool, LegacyPolicy,
         MemorySpool, Overflow, Spool, SpoolConfig, SpoolIdentity, scan_max_epoch,
@@ -522,7 +524,7 @@ async fn run(opt: Opt) -> Result<()> {
     let spool = open_spool(&settings, &boot)?;
 
     let options = settings.probe_options(clock);
-    let (sink, agg_sink, sample_sink) = build_sinks(
+    let (sink, agg_sink, sample_sink, window_meta) = build_sinks(
         &settings,
         &options,
         &report_clock,
@@ -561,7 +563,8 @@ async fn run(opt: Opt) -> Result<()> {
     ))?;
     let mut agent = AgentLoop::new(client, attached, agent_config)
         .with_spool(spool)
-        .with_clock(report_clock);
+        .with_clock(report_clock)
+        .with_window_meta(window_meta);
 
     let result = agent.run(shutdown_signal()).await;
     // The loop shut the data plane down itself before its final report, so the
@@ -604,11 +607,13 @@ async fn run(opt: Opt) -> Result<()> {
     result.map_err(|error| anyhow!("agent loop stopped: {error}"))
 }
 
-/// The packet sink, the aggregate sink and the report-sample sink.
+/// The packet sink, the aggregate sink, the report-sample sink and the
+/// window-metadata handle shared with the agent loop (§4.2).
 type Sinks = (
     Box<dyn Sink + Send>,
     Box<dyn AggSink + Send>,
     Box<dyn SampleSink + Send>,
+    WindowMeta,
 );
 
 /// Builds the sinks that feed the spool-draining reporter.
@@ -627,13 +632,18 @@ fn build_sinks(
     spool: Arc<dyn Spool>,
     epoch: u64,
 ) -> Result<Sinks> {
+    // Version 0 = no configuration published by the control plane yet; the loop
+    // updates this handle after every successful apply.  The prefix lengths are
+    // the bootstrap values actually written to the data path, never placeholders.
+    let window_meta = WindowMeta::new(0, &settings.bootstrap_config());
     let report = ReportSink::new(*report_clock, settings.window_ns, spool)
         .with_limits(
             settings.max_samples_per_window,
             settings.report_max_window_bytes,
         )
         .expect_samples(settings.report_samples)
-        .with_epoch(epoch);
+        .with_epoch(epoch)
+        .with_window_meta(window_meta.clone());
     let samples: Box<dyn SampleSink + Send> = if settings.report_samples {
         Box::new(report.clone())
     } else {
@@ -660,6 +670,7 @@ fn build_sinks(
                 sink,
                 Box::new(TeeAggSink::new(vec![agg_sink, Box::new(report)])),
                 samples,
+                window_meta,
             ))
         }
         None => {
@@ -667,7 +678,7 @@ fn build_sinks(
                 "reporting windows ({sample_mode}) to '{}'",
                 settings.endpoint
             );
-            Ok((Box::new(NullSink), Box::new(report), samples))
+            Ok((Box::new(NullSink), Box::new(report), samples, window_meta))
         }
     }
 }

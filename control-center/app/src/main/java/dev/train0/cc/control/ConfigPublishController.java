@@ -3,7 +3,7 @@ package dev.train0.cc.control;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.TextFormat;
 import io.grpc.Status;
-import io.probe.control.agent.v1.ConfigDocument;
+import io.probe.control.agent.v2.ConfigDocument;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;

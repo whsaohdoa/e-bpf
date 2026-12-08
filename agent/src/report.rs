@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -32,7 +32,9 @@ use probe::{
     aggregate::AggRecord,
     sink::{AggSink, ReportSample, SampleSink},
 };
-use probe_common::ACTION_BLOCK;
+use probe_common::{
+    ACTION_BLOCK, ACTION_PASS, DIRECTION_INGRESS, FAMILY_IPV4, FAMILY_IPV6, ProbeConfig,
+};
 use prost::Message as _;
 
 use crate::{clock::ClockOffset, epoch, keyhash, pb, spool::Spool};
@@ -78,7 +80,13 @@ pub struct ReportSink {
     spool: Arc<dyn Spool>,
     samples: SampleStash,
     clock: ClockOffset,
-    window_ns: u64,
+    /// Window-level metadata stamped into every emitted window (§4.2, §4.6).
+    ///
+    /// The pipeline writes through *clones* of this sink, so the applied
+    /// configuration is shared through a handle instead of being copied into
+    /// each clone: the next window sees the configuration that is in effect
+    /// when it is assembled.
+    meta: WindowMeta,
     /// Boot epoch stamped into every wire window id (E8-4 D9).  It is never
     /// zero: windows are always reported under a resolvable epoch.
     epoch: u64,
@@ -116,6 +124,104 @@ struct Counters {
     truncated_five_tuples: Arc<AtomicU64>,
 }
 
+/// Window-level metadata shared between the data-path sink and the agent loop.
+///
+/// v2 requires `config_version`, `src_prefix_v4_bits` and `src_prefix_v6_bits`
+/// on every `WindowReport` (§4.2), and every aggregate row inside a window must
+/// share them.  The agent applies a new configuration only after the open window
+/// closes (§4.6), so one snapshot per window is enough: it is published exactly
+/// once, right after `Probe::apply_config` flushed the rows bucketed with the old
+/// width.
+///
+/// The pipeline writes through clones of the same [`ReportSink`], so the values
+/// live behind one shared handle rather than being copied into each clone.  All
+/// reads and writes happen on the agent-loop thread that also drives the
+/// pipeline, and an update is bracketed between window emissions, so a window
+/// never observes a half-updated snapshot; relaxed orderings are therefore
+/// enough.
+#[derive(Clone, Debug)]
+pub struct WindowMeta {
+    shared: Arc<WindowMetaShared>,
+}
+
+#[derive(Debug)]
+struct WindowMetaShared {
+    config_version: AtomicU64,
+    window_ns: AtomicU64,
+    src_prefix_v4_bits: AtomicU32,
+    src_prefix_v6_bits: AtomicU32,
+}
+
+/// One read of [`WindowMeta`], taken once per emitted window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowMetadata {
+    /// Envelope version of the configuration in effect; `0` = default config.
+    pub config_version: u64,
+    /// Window width of that configuration, used for `window_ms` and offsets.
+    pub window_ns: u64,
+    /// `ProbeConfig.ipv4_prefix_len` written to the data path.
+    pub src_prefix_v4_bits: u32,
+    /// `ProbeConfig.ipv6_prefix_len` written to the data path.
+    pub src_prefix_v6_bits: u32,
+}
+
+impl WindowMeta {
+    /// Metadata of a configuration that has not been published yet: version `0`
+    /// (the contract's "default configuration") with the *real* prefix lengths
+    /// the data path was bootstrapped with — never invented zeroes.
+    pub fn new(config_version: u64, config: &ProbeConfig) -> Self {
+        let meta = Self::from_window_ns(config.window_ns);
+        meta.publish(config_version, config);
+        meta
+    }
+
+    /// Metadata without a known prefix configuration (`new`, and sinks used by
+    /// unit tests that do not exercise the metadata fields).
+    fn from_window_ns(window_ns: u64) -> Self {
+        Self {
+            shared: Arc::new(WindowMetaShared {
+                config_version: AtomicU64::new(0),
+                window_ns: AtomicU64::new(window_ns),
+                src_prefix_v4_bits: AtomicU32::new(0),
+                src_prefix_v6_bits: AtomicU32::new(0),
+            }),
+        }
+    }
+
+    /// Publishes the configuration that is now in effect in the data path.
+    ///
+    /// Called after a successful apply; the windows already flushed by that
+    /// apply were assembled with the previous snapshot.
+    pub fn update(&self, config_version: u64, config: &ProbeConfig) {
+        self.publish(config_version, config);
+    }
+
+    fn publish(&self, config_version: u64, config: &ProbeConfig) {
+        self.shared
+            .config_version
+            .store(config_version, Ordering::Relaxed);
+        self.shared
+            .window_ns
+            .store(config.window_ns, Ordering::Relaxed);
+        self.shared
+            .src_prefix_v4_bits
+            .store(u32::from(config.ipv4_prefix_len), Ordering::Relaxed);
+        self.shared
+            .src_prefix_v6_bits
+            .store(u32::from(config.ipv6_prefix_len), Ordering::Relaxed);
+    }
+
+    /// The snapshot an emitted window is stamped with.
+    pub fn snapshot(&self) -> WindowMetadata {
+        WindowMetadata {
+            config_version: self.shared.config_version.load(Ordering::Relaxed),
+            window_ns: self.shared.window_ns.load(Ordering::Relaxed),
+            src_prefix_v4_bits: self.shared.src_prefix_v4_bits.load(Ordering::Relaxed),
+            src_prefix_v6_bits: self.shared.src_prefix_v6_bits.load(Ordering::Relaxed),
+        }
+    }
+}
+
 impl ReportSink {
     /// `window_ns` is the window length of the *applied* configuration; it is
     /// part of the wire format (`window_ms`) and of the offset arithmetic.
@@ -124,7 +230,11 @@ impl ReportSink {
             spool,
             samples: SampleStash::default(),
             clock,
-            window_ns,
+            // The bootstrap window width; the binary replaces the version and
+            // prefix lengths from the configuration actually written to the
+            // data path through `with_window_meta`, so a window never carries
+            // guessed metadata.
+            meta: WindowMeta::from_window_ns(window_ns),
             // E8-4: tests and any caller that does not know the epoch yet use
             // the first real epoch.  Zero is the legacy (E8-3) marker and must
             // never be stamped by this sink.
@@ -152,6 +262,22 @@ impl ReportSink {
     /// The epoch this sink stamps into wire window ids.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Replaces the window-level metadata stamped into new windows (§4.2).
+    ///
+    /// The binary creates the handle from the bootstrap configuration and passes
+    /// a clone to the agent loop, which updates it after every successful apply:
+    /// the sink the pipeline writes through is a different clone, so both see
+    /// the new values.
+    pub fn with_window_meta(mut self, meta: WindowMeta) -> Self {
+        self.meta = meta;
+        self
+    }
+
+    /// The shared handle the agent loop updates after a configuration apply.
+    pub fn window_meta(&self) -> WindowMeta {
+        self.meta.clone()
     }
 
     /// Overrides the per-window selection limits.
@@ -284,7 +410,12 @@ impl AggSink for ReportSink {
         if rows.is_empty() {
             return Ok(());
         }
-        let window_ms = (self.window_ns / NANOS_PER_MS) as u32;
+        // One snapshot for the whole batch: the rows handed to `write_rows`
+        // belong to windows assembled with the configuration in effect now, and
+        // a mid-window configuration change is deferred until the window closes
+        // (§4.6), so a single window can never mix two snapshots.
+        let meta = self.meta.snapshot();
+        let window_ms = (meta.window_ns / NANOS_PER_MS) as u32;
         // Rows for one window are usually adjacent, but nothing in the pipeline
         // promises it.  Sort once with an explicit total order -- window id, then
         // block rows, then key_hash -- so the wire content never depends on the
@@ -294,7 +425,7 @@ impl AggSink for ReportSink {
             .iter()
             .map(|row| {
                 let wire_window = epoch::wire_window_id(self.epoch, row.window_id);
-                let window_start_mono = epoch::window_start_ns(wire_window, self.window_ns);
+                let window_start_mono = epoch::window_start_ns(wire_window, meta.window_ns);
                 let key_hash = keyhash::key_hash(&row.key);
                 PreparedRow {
                     window_id: wire_window,
@@ -311,6 +442,20 @@ impl AggSink for ReportSink {
                         last_seen_offset_ns: row.last_seen.saturating_sub(window_start_mono),
                         sample_dropped: row.sample_dropped,
                         degraded: row.degraded,
+                        // v2 dimensions come from the same `AggKey` that produced
+                        // `key_hash` (§4.5): the hash layout must not change, only
+                        // the contract gains readable dimensions.
+                        direction: wire_direction(row.key.direction),
+                        family: wire_family(row.key.family),
+                        action: wire_action(row.key.action),
+                        reason: u32::from(row.key.reason),
+                        rule_index: row.key.rule_id,
+                        src_prefix: row.key.src_prefix.to_vec(),
+                        dst_addr: row.key.dst_addr.to_vec(),
+                        // The data path stores the port in network byte order,
+                        // the contract carries the host-order number (§4.3).
+                        dst_port: u32::from(u16::from_be(row.key.dst_port)),
+                        protocol: u32::from(row.key.protocol),
                     },
                 }
             })
@@ -356,8 +501,14 @@ impl AggSink for ReportSink {
                 // multiplication runs on the monotonic part (§4.2).
                 window_start: Some(
                     self.clock
-                        .timestamp(epoch::window_start_ns(prepared.window_id, self.window_ns)),
+                        .timestamp(epoch::window_start_ns(prepared.window_id, meta.window_ns)),
                 ),
+                // Window-level metadata of the configuration that produced the
+                // rows: the apply that changes it flushes the old window first
+                // (§4.6), so one snapshot covers the whole window.
+                config_version: meta.config_version,
+                src_prefix_v4_bits: meta.src_prefix_v4_bits,
+                src_prefix_v6_bits: meta.src_prefix_v6_bits,
                 aggregates: vec![prepared.aggregate],
                 truncated: false,
                 samples: Vec::new(),
@@ -399,6 +550,8 @@ impl ReportSink {
     /// #17); a single `encoded_len` re-check at the end proves the invariant.
     fn assemble_window(&self, window: &mut pb::WindowReport, stashed: Vec<ReportSample>) {
         let limits = self.limits;
+        // Clamping uses the window width the rows were bucketed with.
+        let meta = self.meta.snapshot();
         // Header size with the worst-case `truncated` flag, so the incremental
         // accounting below can only over-estimate, never under-estimate.
         let header = pb::WindowReport {
@@ -406,6 +559,9 @@ impl ReportSink {
             window_ms: window.window_ms,
             complete: window.complete,
             window_start: window.window_start,
+            config_version: window.config_version,
+            src_prefix_v4_bits: window.src_prefix_v4_bits,
+            src_prefix_v6_bits: window.src_prefix_v6_bits,
             aggregates: Vec::new(),
             samples: Vec::new(),
             truncated: true,
@@ -478,7 +634,7 @@ impl ReportSink {
                 truncate_five_tuple(&sample.five_tuple, &self.counters.truncated_five_tuples);
             let ts_offset_ns = clamp_offset(
                 sample.ts_offset_ns,
-                self.window_ns,
+                meta.window_ns,
                 &self.counters.clamped_offsets,
             );
             let out = pb::Sample {
@@ -523,6 +679,64 @@ impl ReportSink {
                 limits.max_window_bytes
             );
             fit_window(window, limits.max_window_bytes);
+        }
+    }
+}
+
+/// Direction byte value 2 of the ABI/key contract (`DIRECTION_EGRESS`).
+///
+/// `probe-common` only defines and emits `DIRECTION_INGRESS` (Train 0 observes
+/// ingress only); the value is pinned here so an egress key produced by a
+/// future data path still maps onto `DIRECTION_EGRESS` instead of degrading to
+/// "unspecified".
+const DIRECTION_EGRESS: u8 = 2;
+
+/// Maps the data-path direction byte onto the v2 enum (§4.3).
+///
+/// Anything that is neither ingress nor egress cannot be mapped honestly, so it
+/// is reported as `DIRECTION_UNSPECIFIED` (which the control plane rejects) and
+/// logged, instead of silently becoming a plausible direction that would be
+/// wrong in the other direction.
+fn wire_direction(direction: u8) -> i32 {
+    match direction {
+        DIRECTION_INGRESS => pb::Direction::Ingress as i32,
+        DIRECTION_EGRESS => pb::Direction::Egress as i32,
+        other => {
+            log::warn!(
+                "aggregate key carries unknown direction {other}; reporting DIRECTION_UNSPECIFIED"
+            );
+            pb::Direction::Unspecified as i32
+        }
+    }
+}
+
+/// Maps the data-path family byte (the `AF_INET`/`AF_INET6` numbering used by
+/// the ABI) onto the v2 enum (§4.3).  `FAMILY_ANY` is a real ABI value and stays
+/// zero.
+fn wire_family(family: u8) -> i32 {
+    match family {
+        FAMILY_IPV4 => pb::Family::Ipv4 as i32,
+        FAMILY_IPV6 => pb::Family::Ipv6 as i32,
+        other => {
+            log::warn!(
+                "aggregate key carries unknown address family {other}; reporting FAMILY_ANY"
+            );
+            pb::Family::Any as i32
+        }
+    }
+}
+
+/// Maps the data-path action byte onto the v2 enum (§4.3).  The ABI values are
+/// already 0/1, so `ACTION_PASS` -> `ACTION_PASS` and `ACTION_BLOCK` ->
+/// `ACTION_BLOCK`; an unknown byte is logged and reported as pass, the only
+/// safe default for an observer.
+fn wire_action(action: u8) -> i32 {
+    match action {
+        ACTION_BLOCK => pb::Action::Block as i32,
+        ACTION_PASS => pb::Action::Pass as i32,
+        other => {
+            log::warn!("aggregate key carries unknown action {other}; reporting ACTION_PASS");
+            pb::Action::Pass as i32
         }
     }
 }
@@ -1108,8 +1322,9 @@ mod tests {
 
     #[test]
     fn sample_byte_budget_drops_samples_and_flags_the_aggregates() {
-        // 3 aggregates fit, then only one ~100-byte sample fits.
-        let mut sink = sink().with_limits(MAX_SAMPLES_PER_WINDOW, 330);
+        // The v2 rows and header are ~315 bytes for 3 aggregates; 500 leaves
+        // room for exactly one ~160-byte sample.
+        let mut sink = sink().with_limits(MAX_SAMPLES_PER_WINDOW, 500);
         let rows: Vec<AggRecord> = (0..3).map(|n| row(9, n)).collect();
         let filler = "t".repeat(100);
         let samples: Vec<ReportSample> = rows
@@ -1181,5 +1396,127 @@ mod tests {
         let batch = take_batch(&sink).expect("one batch");
         assert_eq!(batch.windows[0].samples[0].five_tuple.len(), 128);
         assert_eq!(sink.truncated_five_tuples(), 1);
+    }
+
+    #[test]
+    fn aggregate_dimensions_come_from_the_aggregate_key() {
+        // IPv4, ingress, a blocked rule hit: the readable dimensions must come
+        // from the same `AggKey` that produced `key_hash` (§4.5).
+        let mut ipv4 = AggKey::default();
+        ipv4.direction = DIRECTION_INGRESS;
+        ipv4.family = FAMILY_IPV4;
+        ipv4.action = ACTION_BLOCK;
+        ipv4.reason = 7;
+        ipv4.rule_id = 42;
+        ipv4.src_prefix[..4].copy_from_slice(&[10, 1, 2, 0]);
+        ipv4.dst_addr[..4].copy_from_slice(&[10, 9, 8, 7]);
+        ipv4.dst_port = 8_080_u16.to_be();
+        ipv4.protocol = 6;
+        let ipv4_hash = keyhash::key_hash(&ipv4);
+
+        // IPv6, egress, TCP: the full 16-byte addresses pass through unchanged.
+        let mut ipv6 = AggKey::default();
+        ipv6.direction = DIRECTION_EGRESS;
+        ipv6.family = FAMILY_IPV6;
+        ipv6.action = ACTION_PASS;
+        ipv6.src_prefix = [
+            0x20, 0x01, 0x0d, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        ];
+        ipv6.dst_addr = [
+            0x20, 0x01, 0x0d, 0xb8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ];
+        ipv6.dst_port = 443_u16.to_be();
+        ipv6.protocol = 17; // UDP
+
+        // Unspecified direction/family/action must not become a garbage enum
+        // value: each falls back to its explicitly documented zero value.
+        let mut unknown = AggKey::default();
+
+        let mut sink = sink();
+        AggSink::write_rows(
+            &mut sink,
+            &[row_of(5, ipv4), row_of(6, ipv6), row_of(7, unknown)],
+        )
+        .expect("write_rows");
+        let batch = take_batch(&sink).expect("one batch");
+        assert_eq!(batch.windows.len(), 3);
+
+        let row = &batch.windows[0].aggregates[0];
+        assert_eq!(
+            row.key_hash,
+            ipv4_hash.to_vec(),
+            "the hash must stay the existing keyhash output"
+        );
+        assert_eq!(row.direction, pb::Direction::Ingress as i32);
+        assert_eq!(row.family, pb::Family::Ipv4 as i32);
+        assert_eq!(row.action, pb::Action::Block as i32);
+        assert_eq!(row.reason, 7);
+        assert_eq!(row.rule_index, 42);
+        assert_eq!(row.src_prefix.len(), 16);
+        assert_eq!(&row.src_prefix[..4], &[10, 1, 2, 0]);
+        assert!(
+            row.src_prefix[4..].iter().all(|byte| *byte == 0),
+            "an IPv4 prefix must be expanded with a zero tail"
+        );
+        assert_eq!(row.dst_addr.len(), 16);
+        assert_eq!(&row.dst_addr[..4], &[10, 9, 8, 7]);
+        assert_eq!(row.dst_port, 8_080, "network order becomes the host number");
+        assert_eq!(row.protocol, 6);
+
+        let row = &batch.windows[1].aggregates[0];
+        assert_eq!(row.direction, pb::Direction::Egress as i32);
+        assert_eq!(row.family, pb::Family::Ipv6 as i32);
+        assert_eq!(row.action, pb::Action::Pass as i32);
+        assert_eq!(row.src_prefix, ipv6.src_prefix.to_vec());
+        assert_eq!(row.dst_addr, ipv6.dst_addr.to_vec());
+        assert_eq!(row.dst_port, 443);
+        assert_eq!(row.protocol, 17);
+
+        let row = &batch.windows[2].aggregates[0];
+        assert_eq!(row.direction, pb::Direction::Unspecified as i32);
+        assert_eq!(row.family, pb::Family::Any as i32);
+        assert_eq!(row.action, pb::Action::Pass as i32);
+
+        // IPv4 addresses never carry a stray tail even when the key is IPv6-sized.
+        assert!(batch
+            .windows
+            .iter()
+            .flat_map(|window| window.aggregates.iter())
+            .all(|aggregate| aggregate.src_prefix.len() == 16 && aggregate.dst_addr.len() == 16));
+    }
+
+    #[test]
+    fn window_metadata_tracks_the_applied_configuration() {
+        let mut config = ProbeConfig {
+            version: 4,
+            window_ns: 1_000_000_000,
+            ipv4_prefix_len: 24,
+            ipv6_prefix_len: 56,
+            ..ProbeConfig::default()
+        };
+        let meta = WindowMeta::new(4, &config);
+        let mut sink = sink_with(Arc::new(MemorySpool::new())).with_window_meta(meta.clone());
+
+        AggSink::write_rows(&mut sink, &[row(7, 1)]).expect("write_rows");
+        let batch = take_batch(&sink).expect("one batch");
+        let window = &batch.windows[0];
+        assert_eq!(window.window_ms, 1_000);
+        assert_eq!(window.config_version, 4);
+        assert_eq!(window.src_prefix_v4_bits, 24);
+        assert_eq!(window.src_prefix_v6_bits, 56);
+
+        // A later apply publishes a new snapshot: the next window carries it, and
+        // its `window_ms` follows the new configuration.
+        config.version = 5;
+        config.window_ns = 2_000_000_000;
+        config.ipv4_prefix_len = 16;
+        meta.update(5, &config);
+        AggSink::write_rows(&mut sink, &[row(9, 2)]).expect("write_rows");
+        let batch = take_batch(&sink).expect("second batch");
+        let window = &batch.windows[0];
+        assert_eq!(window.window_ms, 2_000);
+        assert_eq!(window.config_version, 5);
+        assert_eq!(window.src_prefix_v4_bits, 16);
+        assert_eq!(window.src_prefix_v6_bits, 56);
     }
 }

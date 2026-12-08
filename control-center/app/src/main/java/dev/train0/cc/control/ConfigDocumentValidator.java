@@ -1,10 +1,10 @@
 package dev.train0.cc.control;
 
 import io.grpc.Status;
-import io.probe.control.agent.v1.ConfigDocument;
-import io.probe.control.agent.v1.DefaultAction;
-import io.probe.control.agent.v1.Rule;
-import io.probe.control.agent.v1.RuleMatch;
+import io.probe.control.agent.v2.ConfigDocument;
+import io.probe.control.agent.v2.DefaultAction;
+import io.probe.control.agent.v2.Rule;
+import io.probe.control.agent.v2.RuleMatch;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.regex.Pattern;

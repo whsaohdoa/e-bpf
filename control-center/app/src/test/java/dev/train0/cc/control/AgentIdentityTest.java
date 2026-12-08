@@ -9,7 +9,7 @@ import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.Status;
-import io.probe.control.agent.v1.AgentControlGrpc;
+import io.probe.control.agent.v2.AgentControlGrpc;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.lang.reflect.Proxy;

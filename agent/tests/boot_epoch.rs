@@ -373,7 +373,10 @@ fn boot_hash_of(os_boot_id: Option<&str>) -> [u8; 16] {
 /// magic(8) version(1) flags(1) boot_hash(16) epoch(8) window_id(8)
 /// window_ms(4) aggregate_len(4), then the protobuf `WindowReport`.
 const AGG_MAGIC: &[u8; 8] = b"PRSPAGG1";
-const AGG_VERSION: u8 = 1;
+/// Mirrors `agent/src/spool.rs` `VERSION`.  The legacy fixtures below vary the
+/// header epoch, not the spill payload format, so they always write the current
+/// version; an older format version is rejected as unsupported.
+const AGG_VERSION: u8 = 2;
 const FLAG_COMPLETE: u8 = 1;
 
 /// Writes an aggregate file with an explicit header epoch, bypassing the commit

@@ -127,7 +127,7 @@ bash scripts/k3d-down.sh
 
 已有：两个角色共用一个 jar（`CC_ROLE=mgmt|control`）、健康/就绪探针、SPA 只读视图、
 种子数据（admin/aud/alice/bob/carol、g1/g2、m1/m2）、审计只追加、outbox 表结构、
-两库物理隔离、compose + k3d 两套部署、全程 UTC、`control.agent.v1.AgentControl` gRPC
+两库物理隔离、compose + k3d 两套部署、全程 UTC、`control.agent.v2.AgentControl` gRPC
 服务端（9090，mTLS `clientAuth=REQUIRE`；Watch 仍 `UNIMPLEMENTED`）、k3d 的 `cc-agents`
 命名空间 + 两个 TLS secret + 9090 单向放行（E8，`scripts/k3d-agent-check.sh` 验收）+
 特权 `probe-agent` Pod（E10：固定 machine_id、Pod 内 veth 对、`e10-check.sh` 断言三表入库）、
@@ -142,8 +142,8 @@ bash scripts/k3d-down.sh
   `POST /internal/v1/config-versions`（只在 `cc.role=control` 注册，靠 netpol 与 loopback 限制，
   是计划 §12-D3 的备选分支）；`/agent/v1/*` 这个
   REST 形态不会再做，agent 通道已改为 gRPC（见下一行）
-- gRPC `control.agent.v1.AgentControl`：六个方法已实现（Register / Heartbeat / GetConfig /
-  AckConfig / ReportWindows / GetCursor；契约见 `docs/Control-Agent-API-v1.md`，proto 在
+- gRPC `control.agent.v2.AgentControl`：六个方法已实现（Register / Heartbeat / GetConfig /
+  AckConfig / ReportWindows / GetCursor；契约见 `docs/Control-Agent-API-v2.md`，proto 在
   `probe/agent/proto/control.proto`），**还缺 `Watch`**（仍返回 `UNIMPLEMENTED`）；9090 已要求
   TLS `clientAuth=REQUIRE`（单一 CA，无吊销列表），**还缺**设备证书签发与 CN 绑定（S2）。
   配套 schema 已就位（`control-006…011`：agent 侧列、`config_version.document` 改 `bytea`；`control-011` 给 `report_sample.key_hash` 加 32 字节 `CHECK`；

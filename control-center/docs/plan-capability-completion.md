@@ -254,7 +254,7 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 | A5 | Watch | 发布后 ≤500ms 推送；关闭开关回 UNIMPLEMENTED 且 agent 轮询正常 |
 | A6 | 保留 | dry-run 只报告；drop 30 天前分区；查询跨分区无回归 |
 | A7 | 观测/readiness | 指标存在；DB/gRPC/watch readiness 正确 |
-| A8 | 契约/回归 | v2 两副本一致；全仓无 `control.agent.v1`；G1 P95≤3s；G2 写入语义不变 |
+| A8 | 契约/回归 | v2 两副本一致；全仓无 v1 proto 包名（`control.agent` 的 v1 命名空间，已被 v2 取代）；G1 P95≤3s；G2 写入语义不变 |
 
 ### 8.3 E6 与 G3 口径
 

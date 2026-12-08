@@ -83,6 +83,15 @@ fn window_with_aggregates(window_id: u64, count: u8) -> pb::WindowReport {
                 last_seen_offset_ns: 1_000,
                 sample_dropped: false,
                 degraded: false,
+                direction: pb::Direction::Ingress as i32,
+                family: pb::Family::Ipv4 as i32,
+                action: pb::Action::Pass as i32,
+                reason: 0,
+                rule_index: 0,
+                src_prefix: vec![10, 0, 0, index, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                dst_addr: vec![10, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                dst_port: 8_080,
+                protocol: u32::from(pb::L4Protocol::Tcp as i32 as u8),
             }
         })
         .collect();

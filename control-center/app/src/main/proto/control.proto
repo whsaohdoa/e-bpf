@@ -1,16 +1,18 @@
 syntax = "proto3";
 
-package control.agent.v1;
+package control.agent.v2;
 
 import "google/protobuf/timestamp.proto";
 
-option java_package = "io.probe.control.agent.v1";
+option java_package = "io.probe.control.agent.v2";
 option java_multiple_files = true;
 option java_outer_classname = "AgentControlProto";
 
-// Agent <-> control-center contract, Train 0 / v1.
+// Agent <-> control-center contract, Train 0 / v2.
 // Transport: HTTP/2 + mutual TLS on a dedicated port (9090).
-// Semantics live in docs/Control-Agent-API-v1.md; this file is the normative shape.
+// v2 is a breaking upgrade: there is no v1 compatibility layer (no deprecated
+// field numbers, no dual read). Control and agent must be deployed in pairs.
+// Semantics live in docs/Control-Agent-API-v2.md; this file is the normative shape.
 service AgentControl {
   rpc Register(RegisterRequest) returns (RegisterResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
@@ -46,6 +48,14 @@ enum L4Protocol {
 enum Action {
   ACTION_PASS = 0;
   ACTION_BLOCK = 1;
+}
+
+// Mirrors AggKey.direction. 0 is rejected by the control plane; the Train 0
+// data plane only produces ingress traffic (egress is reserved).
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_INGRESS = 1;
+  DIRECTION_EGRESS = 2;
 }
 
 // Mirrors ProbeConfig.default_action (pass = 0, drop = 1).
@@ -248,15 +258,26 @@ message WindowReport {
   // Estimated wall clock of the window start (send-time wall clock minus the
   // monotonic offset). For display only; alignment always uses window_id.
   google.protobuf.Timestamp window_start = 4;
-  repeated Aggregate aggregates = 5;
   // Set when the agent omitted at least one aggregate row or sample from this
   // window to stay within the per-window wire byte budget or batch limits. Not
   // set for orphan samples (no matching aggregate key in this window) or when
   // sample reporting is locally disabled (`--report-samples=off`).
   // `truncated = true` with no aggregates means the agent explicitly declares
   // the window's data was dropped (tombstone/gap, used from E8-3 on).
-  bool truncated = 6;
-  repeated Sample samples = 7;
+  bool truncated = 5;
+  // Version of the config that was in effect for the whole window; 0 = no
+  // published config (default config). Window-level: the agent delays applying
+  // a new config until the current window closes, so every aggregate row in
+  // this window shares it. The control plane stores it once on the window.
+  uint64 config_version = 6;
+  // Source prefix length actually applied by the data plane for this window,
+  // from ProbeConfig.src_prefix_v4 / src_prefix_v6. 0 = unknown/not applicable
+  // (a window may contain only one family). Required so the control plane can
+  // render a masked 16-byte src_prefix as CIDR without re-deriving the mask.
+  uint32 src_prefix_v4_bits = 7;
+  uint32 src_prefix_v6_bits = 8;
+  repeated Aggregate aggregates = 9;
+  repeated Sample samples = 10;
 }
 
 message Aggregate {
@@ -274,6 +295,28 @@ message Aggregate {
   bool sample_dropped = 5;
   // AggValue.degraded (classification degraded, unrelated to ack.degraded_features)
   bool degraded = 6;
+  // Mirrors AggKey.direction; DIRECTION_UNSPECIFIED is rejected.
+  Direction direction = 7;
+  // Mirrors AggKey.family (FAMILY_IPV4 = 4, FAMILY_IPV6 = 6).
+  Family family = 8;
+  // Mirrors AggKey.action (ACTION_PASS = 0, ACTION_BLOCK = 1).
+  Action action = 9;
+  // AggKey.reason, 0..255; 0 = no reason. E6 owns the meaning.
+  uint32 reason = 10;
+  // AggKey.rule_id mapped to the contract's 1-based rule index; 0 = no rule.
+  // Relates to WindowReport.config_version, not to a mandatory lookup.
+  uint32 rule_index = 11;
+  // 16 bytes, network order, already masked by the window's src_prefix bits:
+  // IPv4 is left-aligned with the trailing 12 bytes zero. The control plane
+  // must not mask again.
+  bytes src_prefix = 12;
+  // 16 bytes, network order, full destination address; IPv4 left-aligned.
+  bytes dst_addr = 13;
+  // Host-order destination port, 0..65535; ICMP reports 0.
+  uint32 dst_port = 14;
+  // IANA protocol number, 0..255; 0 = other/unknown. Never interpreted as
+  // L4Protocol.ANY (that enum only describes config matching).
+  uint32 protocol = 15;
 }
 
 message Sample {

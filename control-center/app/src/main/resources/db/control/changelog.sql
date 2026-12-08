@@ -197,3 +197,86 @@ CREATE TABLE control.config_ack (
 ALTER TABLE control.report_sample
     ADD CONSTRAINT report_sample_key_hash_32b CHECK (octet_length(key_hash) = 32);
 --rollback ALTER TABLE control.report_sample DROP CONSTRAINT report_sample_key_hash_32b;
+
+--changeset train0:control-015-report-v2 runInTransaction:false
+-- Breaking report contract v2 (docs/plan-proto-v2.md §5.1): the aggregate rows now carry the
+-- query dimensions explicitly, and the window carries the config version and the applied source
+-- prefix lengths. There is no v1 compatibility: every new column is NOT NULL and there is no
+-- "old agent sent NULL" semantics.
+--
+-- PRECONDITION (enforced by scripts/preflight-report-v2.sh, not by this changeset): no agent is
+-- enrolled and report/report_window/report_sample are empty. The cutover truncates those three
+-- tables BEFORE this changeset runs; a non-empty table would make the NOT NULL ADD COLUMN fail,
+-- which is the intended hard stop. The TRUNCATE is deliberately NOT part of this file: deleting
+-- rows is not a migration, destroying report data must stay an explicit, approved cutover step.
+--
+-- The changeset is non-transactional only so the indexes can be built with CREATE INDEX
+-- CONCURRENTLY (platform convention for report tables, see plan-capability-completion.md §5).
+-- The tables are empty at this point, so a failure here leaves a half-applied schema but no data
+-- at risk; recovery is the documented snapshot restore.
+ALTER TABLE control.report_window
+    ADD COLUMN config_version     bigint   NOT NULL,
+    ADD COLUMN src_prefix_v4_bits smallint NOT NULL,
+    ADD COLUMN src_prefix_v6_bits smallint NOT NULL;
+--rollback ALTER TABLE control.report_window DROP COLUMN IF EXISTS src_prefix_v6_bits;
+--rollback ALTER TABLE control.report_window DROP COLUMN IF EXISTS src_prefix_v4_bits;
+--rollback ALTER TABLE control.report_window DROP COLUMN IF EXISTS config_version;
+
+ALTER TABLE control.report
+    ADD COLUMN direction  smallint NOT NULL,
+    ADD COLUMN family     smallint NOT NULL,
+    ADD COLUMN action     smallint NOT NULL,
+    ADD COLUMN reason     integer  NOT NULL,
+    ADD COLUMN rule_index integer  NOT NULL,
+    ADD COLUMN src_prefix bytea    NOT NULL,
+    ADD COLUMN dst_addr   bytea    NOT NULL,
+    ADD COLUMN dst_port   integer  NOT NULL,
+    ADD COLUMN protocol   smallint NOT NULL;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS protocol;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS dst_port;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS dst_addr;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS src_prefix;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS rule_index;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS reason;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS action;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS family;
+--rollback ALTER TABLE control.report DROP COLUMN IF EXISTS direction;
+
+-- The CHECK constraints mirror AgentControlService validation; the service rejects the whole
+-- window first, these are the last line of defence for rows inserted by anything else.
+ALTER TABLE control.report
+    ADD CONSTRAINT report_src_prefix_len CHECK (octet_length(src_prefix) = 16),
+    ADD CONSTRAINT report_dst_addr_len   CHECK (octet_length(dst_addr) = 16),
+    ADD CONSTRAINT report_direction      CHECK (direction IN (1, 2)),
+    ADD CONSTRAINT report_family         CHECK (family IN (4, 6)),
+    ADD CONSTRAINT report_action         CHECK (action IN (0, 1)),
+    ADD CONSTRAINT report_dst_port       CHECK (dst_port BETWEEN 0 AND 65535),
+    ADD CONSTRAINT report_protocol       CHECK (protocol BETWEEN 0 AND 255);
+--rollback ALTER TABLE control.report DROP CONSTRAINT IF EXISTS report_protocol;
+--rollback ALTER TABLE control.report DROP CONSTRAINT IF EXISTS report_dst_port;
+--rollback ALTER TABLE control.report DROP CONSTRAINT IF EXISTS report_action;
+--rollback ALTER TABLE control.report DROP CONSTRAINT IF EXISTS report_family;
+--rollback ALTER TABLE control.report DROP CONSTRAINT IF EXISTS report_direction;
+--rollback ALTER TABLE control.report DROP CONSTRAINT IF EXISTS report_dst_addr_len;
+--rollback ALTER TABLE control.report DROP CONSTRAINT IF EXISTS report_src_prefix_len;
+
+ALTER TABLE control.report_window
+    ADD CONSTRAINT report_window_prefix_bits CHECK (
+        (src_prefix_v4_bits BETWEEN 0 AND 32) AND
+        (src_prefix_v6_bits BETWEEN 0 AND 128));
+--rollback ALTER TABLE control.report_window DROP CONSTRAINT IF EXISTS report_window_prefix_bits;
+
+-- Minimal index set for the source-prefix query path (plan-proto-v2.md §5.1). The report table
+-- is empty after the cutover, but the convention is kept so a later re-run on a populated table
+-- cannot lock writes.
+CREATE INDEX CONCURRENTLY report_agent_action_idx ON control.report (agent_id, action);
+--rollback DROP INDEX IF EXISTS control.report_agent_action_idx;
+CREATE INDEX CONCURRENTLY report_agent_rule_index_idx ON control.report (agent_id, rule_index);
+--rollback DROP INDEX IF EXISTS control.report_agent_rule_index_idx;
+CREATE INDEX CONCURRENTLY report_agent_dst_port_idx ON control.report (agent_id, dst_port);
+--rollback DROP INDEX IF EXISTS control.report_agent_dst_port_idx;
+CREATE INDEX CONCURRENTLY report_agent_src_prefix_idx ON control.report (agent_id, src_prefix);
+--rollback DROP INDEX IF EXISTS control.report_agent_src_prefix_idx;
+CREATE INDEX CONCURRENTLY report_window_agent_start_idx
+    ON control.report_window (agent_id, window_start);
+--rollback DROP INDEX IF EXISTS control.report_window_agent_start_idx;

@@ -5,12 +5,12 @@ import static dev.train0.cc.control.TestFixtures.GROUP_G1;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.grpc.ManagedChannel;
-import io.probe.control.agent.v1.AgentControlGrpc;
-import io.probe.control.agent.v1.GetCursorRequest;
-import io.probe.control.agent.v1.GetCursorResponse;
-import io.probe.control.agent.v1.ReportWindowsRequest;
-import io.probe.control.agent.v1.ReportWindowsResponse;
-import io.probe.control.agent.v1.WindowReport;
+import io.probe.control.agent.v2.AgentControlGrpc;
+import io.probe.control.agent.v2.GetCursorRequest;
+import io.probe.control.agent.v2.GetCursorResponse;
+import io.probe.control.agent.v2.ReportWindowsRequest;
+import io.probe.control.agent.v2.ReportWindowsResponse;
+import io.probe.control.agent.v2.WindowReport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;

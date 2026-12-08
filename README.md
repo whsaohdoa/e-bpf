@@ -5,7 +5,7 @@
 | 部分 | 技术栈 | 入口 | 状态 |
 |---|---|---|---|
 | `probe/` 数据面 | Rust（aya）+ eBPF（`bpfel-unknown-none`） | 本文件 | 可用：窗口聚合 + 两份 CSV，L0–L3 测试 |
-| `control-center/` 控制面 | Spring Boot 4.1.2 / Java 21 + Postgres 17 + Vite/React + compose/k3d | [`control-center/README.md`](control-center/README.md) | `control.agent.v1.AgentControl` gRPC 服务端已实现六个方法（`Watch` 仍 `UNIMPLEMENTED`），管理面 API 尚未实现 |
+| `control-center/` 控制面 | Spring Boot 4.1.2 / Java 21 + Postgres 17 + Vite/React + compose/k3d | [`control-center/README.md`](control-center/README.md) | `control.agent.v2.AgentControl` gRPC 服务端已实现六个方法（`Watch` 仍 `UNIMPLEMENTED`），管理面 API 尚未实现 |
 
 两者**已端到端打通**：Rust 侧 `probe-agent` 会说 gRPC 并上报聚合与窗口样本（E8，见「控制面通信（Train 0）」），`control-center/` 的 `AgentControl` 已实现六个方法（`Watch` 仍 `UNIMPLEMENTED`）；k3d 侧的 `cc-agents` 命名空间与特权 `probe-agent` Pod 已由 E8/E10 接线，E8-5 本地 k3d 实跑 `report_sample=33`（证据见 [`verification/REPORT-e8.md`](verification/REPORT-e8.md)）；`control-mock` 仍只用于本地联调（dev-only），不是生产控制面。`probe` 二进制本身仍只写本地 CSV、不上报。逐项当前状态的唯一权威是 [`docs/STATUS.md`](docs/STATUS.md)。
 改代码看 `CONTRIBUTING.md`（构建、测试分层、门禁、真机验证），硬性约定与禁区看 `AGENTS.md`。
@@ -419,7 +419,7 @@ ip netns del aya-ns
 
 **边界一句话**：agent 通过 gRPC + mTLS 连控制面，配置是一串**原始字节**外加版本号与
 sha256，agent 自己校验、应用、回 ack；窗口聚合与样本（E8）经 `ReportWindows` 上报，启动或
-对账时用 `GetCursor` 取权威游标。契约见仓库内 `docs/Control-Agent-API-v1.md`，proto 在
+对账时用 `GetCursor` 取权威游标。契约见仓库内 `docs/Control-Agent-API-v2.md`，proto 在
 `agent/proto/control.proto`；`control-mock` 是本地联调用的**进程内假控制面**，Spring 侧真
 控制面在 `control-center/`。
 
@@ -559,7 +559,7 @@ spool，再由独立上报任务分批走 `ReportWindows`；重启与对账由 `
 - `applied.json`：上次**优雅退出**时应用的配置版本与内容 sha256（原子替换；崩溃或拒绝的配置
   不写）。权威游标不存本地，启动/对账时问控制面的 `GetCursor`；
 - `epoch.json`：boot epoch，在打开 spool 前原子落盘；`window_id` 高 24 位是 epoch、低位是
-  单调窗口号（契约 `docs/Control-Agent-API-v1.md` §5.5.1）。无 state、spool 为空且控制面
+  单调窗口号（契约 `docs/Control-Agent-API-v2.md` §5.5.1）。无 state、spool 为空且控制面
   不可达时 **fail-closed 不启动**，不猜 epoch；
 - `spool/`：每窗一个 `.agg`（元数据+聚合+flag）与一个 `.smp`（样本），先 `.smp` 后 `.agg`，
   tmp→fsync→rename 落盘；另有 `quarantine/` 与 deadletter 文件。

@@ -11,11 +11,14 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.NettyChannelBuilder;
 import io.netty.handler.ssl.SslContextBuilder;
-import io.probe.control.agent.v1.Aggregate;
-import io.probe.control.agent.v1.AgentControlGrpc;
-import io.probe.control.agent.v1.ConfigDocument;
-import io.probe.control.agent.v1.Sample;
-import io.probe.control.agent.v1.WindowReport;
+import io.probe.control.agent.v2.Action;
+import io.probe.control.agent.v2.Aggregate;
+import io.probe.control.agent.v2.AgentControlGrpc;
+import io.probe.control.agent.v2.ConfigDocument;
+import io.probe.control.agent.v2.Direction;
+import io.probe.control.agent.v2.Family;
+import io.probe.control.agent.v2.Sample;
+import io.probe.control.agent.v2.WindowReport;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -169,10 +172,39 @@ final class TestFixtures {
         return ByteString.copyFrom(bytes);
     }
 
-    static Aggregate aggregate(int keySeed, long packets, long firstSeenOffsetNs,
-            long lastSeenOffsetNs) {
+    /** Default window metadata: no published config, IPv4 /24 source-prefix mask. */
+    static final long CONFIG_VERSION = 0L;
+    static final int SRC_PREFIX_V4_BITS = 24;
+
+    /** A 16-byte network-order address with an IPv4 address left-aligned (contract ABI). */
+    static byte[] ipv4(int a, int b, int c, int d) {
+        byte[] bytes = new byte[16];
+        bytes[0] = (byte) a;
+        bytes[1] = (byte) b;
+        bytes[2] = (byte) c;
+        bytes[3] = (byte) d;
+        return bytes;
+    }
+
+    /**
+     * A valid aggregate for the given key seed: an ingress IPv4 pass row with every v2 dimension
+     * populated, so a test only overrides the field it is probing.
+     */
+    static Aggregate.Builder aggregateBuilder(int keySeed) {
         return Aggregate.newBuilder()
                 .setKeyHash(keyHash(keySeed))
+                .setDirection(Direction.DIRECTION_INGRESS)
+                .setFamily(Family.FAMILY_IPV4)
+                .setAction(Action.ACTION_PASS)
+                .setSrcPrefix(ByteString.copyFrom(ipv4(10, 0, 0, 0)))
+                .setDstAddr(ByteString.copyFrom(ipv4(10, 0, 0, 2)))
+                .setDstPort(80)
+                .setProtocol(6);
+    }
+
+    static Aggregate aggregate(int keySeed, long packets, long firstSeenOffsetNs,
+            long lastSeenOffsetNs) {
+        return aggregateBuilder(keySeed)
                 .setPackets(packets)
                 .setFirstSeenOffsetNs(firstSeenOffsetNs)
                 .setLastSeenOffsetNs(lastSeenOffsetNs)
@@ -187,12 +219,19 @@ final class TestFixtures {
                 .build();
     }
 
-    static WindowReport window(long windowId) {
+    /** A complete IPv4 window with the v2 window-level metadata filled in. */
+    static WindowReport.Builder windowBuilder(long windowId) {
         return WindowReport.newBuilder()
                 .setWindowId(windowId)
                 .setWindowMs(1000)
                 .setComplete(true)
-                .build();
+                .setConfigVersion(CONFIG_VERSION)
+                .setSrcPrefixV4Bits(SRC_PREFIX_V4_BITS)
+                .setSrcPrefixV6Bits(0);
+    }
+
+    static WindowReport window(long windowId) {
+        return windowBuilder(windowId).build();
     }
 
     static Timestamp millis(long epochMillis) {

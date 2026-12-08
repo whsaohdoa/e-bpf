@@ -110,7 +110,9 @@ mvn -q -B dependency:tree -Dincludes=org.springframework:spring-core,org.springf
 
 - 源文件落在 `app/src/main/proto/control.proto`，**与 `agent/proto/control.proto` 逐字节相同**。
   唯一来源仍是 Rust 侧那份；同步方式：`cp agent/proto/control.proto control-center/app/src/main/proto/`。
-- 生成物包名由 proto 的 `java_package` 决定：`io.probe.control.agent.v1`（`java_multiple_files=true`），
+- 生成物包名由 proto 的 `java_package` 决定，破坏性 proto v2 起为 `io.probe.control.agent.v2`
+  （见 [Control-Agent-API v2](../../docs/Control-Agent-API-v2.md)；v1 期的旧包名已删除），
+  `java_multiple_files=true`，
   产出 `AgentControlGrpc`、`RegisterRequest` … `WatchRequest`。`java_outer_classname` 在 multiple_files 下
   只用于 descriptor 容器，不要引它。
 - 编译期禁用 `-Werror` 类严格检查前，先确认生成代码无警告噪音；protoc 必须与 `protobuf-java` 同版

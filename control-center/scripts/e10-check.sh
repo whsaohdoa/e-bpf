@@ -16,6 +16,10 @@
 #      no report_sample row without the matching report row; plus field-level
 #      reconcile: every sample has a 32-byte key_hash, finds its aggregate by
 #      (agent_id, window_id, key_hash) and keeps ts_offset_ns inside the window
+#   4b. v2 dimension reconcile: every report row's direction/family/action/
+#      dst_port/protocol are inside the contract ranges, src_prefix/dst_addr are
+#      16 B, IPv4 rows leave the tail 12 B zero, and the row's window carries
+#      src_prefix_v{4,6}_bits usable for that row's family
 #   5. idempotency: send a second batch, assert the window count grows, the new
 #      window ids are strictly newer, and the old windows were neither rewritten
 #      nor duplicated
@@ -327,6 +331,127 @@ if orphans="$(psql_scalar "select
 else
     die "referential integrity query failed"
 fi
+
+# ------------------------------------------------------------------------------
+# step 4b: v2 dimension reconcile -- contract ranges, IPv4 zero padding and
+#          window-level prefix bits
+# ------------------------------------------------------------------------------
+# Contract v2 (changelog `train0:control-015-report-v2`) makes every query
+# dimension an explicit column on control.report and adds the applied source
+# prefix lengths to control.report_window. The CHECK constraints already reject
+# bad rows at insert time; this step asserts the STORED rows still match the
+# contract, so a dropped constraint or a bad proto->row mapping is caught here.
+# All three queries below are read-only: e10 never writes the report tables.
+#
+# reason and rule_index are plain integers in the schema (unsigned rule ids), so
+# they have no range to assert; the columns that do carry a range are the CHECKed
+# ones plus the two 16-byte address columns.
+log "4b/6 checking v2 report dimensions (direction/family/action/prefix)"
+
+# v2_assert LABEL COUNT_SQL SAMPLE_SQL -- count violating rows and, when the count
+# is non-zero, die with up to five offending rows (one per line).
+v2_assert() {
+    local label=$1 count_sql=$2 sample_sql=$3 bad sample
+    if bad="$(psql_scalar "$count_sql" 2>/dev/null)"; then
+        [[ "$bad" =~ ^[0-9]+$ ]] || die "unexpected $label count: '$bad'; SQL: $count_sql"
+        if [ "$bad" -eq 0 ]; then
+            ok "$label: 0 violations"
+            return 0
+        fi
+        sample="$(psql_query "$sample_sql" 2>&1 | head -n 5)" || sample=""
+        die "$bad row(s) violate $label; offending rows (max 5, one per line):
+${sample:-<sample query failed>}
+SQL: $count_sql"
+    fi
+    die "$label query failed; SQL: $count_sql"
+}
+
+# Row-level contract ranges: direction 1=INGRESS/2=EGRESS, family 4=IPv4/6=IPv6,
+# action 0/1, dst_port a host port, protocol an IP protocol number, and both
+# address columns exactly 16 B (IPv4 is left-aligned, see the padding check).
+V2_RANGE_SQL="select count(*) from control.report r
+ where r.direction not in (1, 2)
+    or r.family not in (4, 6)
+    or r.action not in (0, 1)
+    or r.dst_port not between 0 and 65535
+    or r.protocol not between 0 and 255
+    or octet_length(r.src_prefix) <> 16
+    or octet_length(r.dst_addr) <> 16"
+V2_RANGE_SAMPLE="select r.agent_id, r.window_id, encode(r.key_hash, 'hex'),
+       r.direction, r.family, r.action, r.reason, r.rule_index, r.dst_port,
+       r.protocol, octet_length(r.src_prefix), octet_length(r.dst_addr)
+  from control.report r
+ where r.direction not in (1, 2)
+    or r.family not in (4, 6)
+    or r.action not in (0, 1)
+    or r.dst_port not between 0 and 65535
+    or r.protocol not between 0 and 255
+    or octet_length(r.src_prefix) <> 16
+    or octet_length(r.dst_addr) <> 16
+ limit 5"
+
+# IPv4 rows: the agent masks the address and sends 16 network-order bytes, so the
+# tail 12 bytes of both src_prefix and dst_addr must be zero. IPv6 uses all 16.
+# The length is re-checked in the CASE arm because get_byte() raises on an
+# out-of-range index; a wrong length is already a range violation above.
+V2_PAD_SQL="select count(*) from control.report r
+ where r.family = 4
+   and case when octet_length(r.src_prefix) = 16 and octet_length(r.dst_addr) = 16 then
+          get_byte(r.src_prefix, 4) <> 0  or get_byte(r.src_prefix, 5) <> 0
+       or get_byte(r.src_prefix, 6) <> 0  or get_byte(r.src_prefix, 7) <> 0
+       or get_byte(r.src_prefix, 8) <> 0  or get_byte(r.src_prefix, 9) <> 0
+       or get_byte(r.src_prefix, 10) <> 0 or get_byte(r.src_prefix, 11) <> 0
+       or get_byte(r.src_prefix, 12) <> 0 or get_byte(r.src_prefix, 13) <> 0
+       or get_byte(r.src_prefix, 14) <> 0 or get_byte(r.src_prefix, 15) <> 0
+       or get_byte(r.dst_addr, 4) <> 0   or get_byte(r.dst_addr, 5) <> 0
+       or get_byte(r.dst_addr, 6) <> 0   or get_byte(r.dst_addr, 7) <> 0
+       or get_byte(r.dst_addr, 8) <> 0   or get_byte(r.dst_addr, 9) <> 0
+       or get_byte(r.dst_addr, 10) <> 0  or get_byte(r.dst_addr, 11) <> 0
+       or get_byte(r.dst_addr, 12) <> 0  or get_byte(r.dst_addr, 13) <> 0
+       or get_byte(r.dst_addr, 14) <> 0  or get_byte(r.dst_addr, 15) <> 0
+        else false end"
+V2_PAD_SAMPLE="select r.agent_id, r.window_id, encode(r.key_hash, 'hex'),
+       encode(r.src_prefix, 'hex'), encode(r.dst_addr, 'hex')
+  from control.report r
+ where r.family = 4
+   and case when octet_length(r.src_prefix) = 16 and octet_length(r.dst_addr) = 16 then
+          get_byte(r.src_prefix, 4) <> 0  or get_byte(r.src_prefix, 5) <> 0
+       or get_byte(r.src_prefix, 6) <> 0  or get_byte(r.src_prefix, 7) <> 0
+       or get_byte(r.src_prefix, 8) <> 0  or get_byte(r.src_prefix, 9) <> 0
+       or get_byte(r.src_prefix, 10) <> 0 or get_byte(r.src_prefix, 11) <> 0
+       or get_byte(r.src_prefix, 12) <> 0 or get_byte(r.src_prefix, 13) <> 0
+       or get_byte(r.src_prefix, 14) <> 0 or get_byte(r.src_prefix, 15) <> 0
+       or get_byte(r.dst_addr, 4) <> 0   or get_byte(r.dst_addr, 5) <> 0
+       or get_byte(r.dst_addr, 6) <> 0   or get_byte(r.dst_addr, 7) <> 0
+       or get_byte(r.dst_addr, 8) <> 0   or get_byte(r.dst_addr, 9) <> 0
+       or get_byte(r.dst_addr, 10) <> 0  or get_byte(r.dst_addr, 11) <> 0
+       or get_byte(r.dst_addr, 12) <> 0  or get_byte(r.dst_addr, 13) <> 0
+       or get_byte(r.dst_addr, 14) <> 0  or get_byte(r.dst_addr, 15) <> 0
+        else false end
+ limit 5"
+
+# Window-level metadata: a row's prefix can only be interpreted with the prefix
+# length the agent applied for that family in that window. A 0 bit length means
+# the agent reported no usable prefix for that family, which must never be paired
+# with a row of that family (the DB CHECK allows 0, the contract does not).
+V2_WINDOW_SQL="select count(*) from control.report r
+  join control.report_window w
+    on w.agent_id = r.agent_id and w.window_id = r.window_id
+ where (r.family = 4 and w.src_prefix_v4_bits not between 1 and 32)
+    or (r.family = 6 and w.src_prefix_v6_bits not between 1 and 128)"
+V2_WINDOW_SAMPLE="select r.agent_id, r.window_id, encode(r.key_hash, 'hex'),
+       r.family, w.src_prefix_v4_bits, w.src_prefix_v6_bits
+  from control.report r
+  join control.report_window w
+    on w.agent_id = r.agent_id and w.window_id = r.window_id
+ where (r.family = 4 and w.src_prefix_v4_bits not between 1 and 32)
+    or (r.family = 6 and w.src_prefix_v6_bits not between 1 and 128)
+ limit 5"
+
+v2_assert "v2 report row dimensions" "$V2_RANGE_SQL" "$V2_RANGE_SAMPLE"
+v2_assert "IPv4 zero-padded addresses" "$V2_PAD_SQL" "$V2_PAD_SAMPLE"
+v2_assert "v2 window prefix bits" "$V2_WINDOW_SQL" "$V2_WINDOW_SAMPLE"
+ok "v2 dimension reconcile passed (3 read-only assertions, 0 violations)"
 
 # ------------------------------------------------------------------------------
 # step 5: idempotency -- a second batch only appends newer windows

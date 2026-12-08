@@ -5,9 +5,9 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 import com.google.protobuf.TextFormat;
 import io.grpc.Status;
-import io.probe.control.agent.v1.ConfigDocument;
-import io.probe.control.agent.v1.Rule;
-import io.probe.control.agent.v1.RuleMatch;
+import io.probe.control.agent.v2.ConfigDocument;
+import io.probe.control.agent.v2.Rule;
+import io.probe.control.agent.v2.RuleMatch;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;

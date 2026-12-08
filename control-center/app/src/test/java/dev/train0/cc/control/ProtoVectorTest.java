@@ -3,7 +3,7 @@ package dev.train0.cc.control;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.google.protobuf.TextFormat;
-import io.probe.control.agent.v1.ConfigDocument;
+import io.probe.control.agent.v2.ConfigDocument;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;

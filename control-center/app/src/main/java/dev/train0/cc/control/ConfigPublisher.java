@@ -1,7 +1,7 @@
 package dev.train0.cc.control;
 
 import io.grpc.Status;
-import io.probe.control.agent.v1.ConfigDocument;
+import io.probe.control.agent.v2.ConfigDocument;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
