@@ -4,7 +4,7 @@
 > 全部合入 main 并端到端验证，状态见 `docs/design/E8-sample-reporting-plan.md` §9 与
 > `verification/REPORT-e8.md`；本文保留为「Rust 侧能力 + 进程内假控制面」阶段的验收留档。
 
-对应计划 `Train0-Plan-6x1.md` 的 E8 前半与 S1-7 验收（`:466`），契约 `docs/Control-Agent-API-v1.md`。
+对应计划 `Train0-Plan-6x1.md` 的 E8 前半与 S1-7 验收（`:466`），契约 `docs/Control-Agent-API-v2.md`。
 本分支只交付 **Rust 侧能力 + 进程内假控制面**，Spring 侧真控制面在下一分支（契约 §13.2）。
 
 ## 1. 结论
@@ -161,7 +161,7 @@ G1 取这个，契约 §9）、`content_sha256`（agent 对**收到的字节**�
 
 | # | 计划口径 | 本分支实际 | 影响 |
 | --- | --- | --- | --- |
-| 1 | `/agent/v1/*` HTTP + JSON | gRPC `control.agent.v1.AgentControl`，独立 9090（用户决策） | 需要 proto 工具链；换来单一 schema 与原生流 |
+| 1 | `/agent/v1/*` HTTP + JSON | gRPC `control.agent.v2.AgentControl`，独立 9090（用户决策） | 需要 proto 工具链；换来单一 schema 与原生流 |
 | 2 | notify 回调，500 ms × 3 | `Watch` 服务端流 + 回退轮询（用户决策：不监听入站端口） | 真控制面未实现，退化为心跳间隔（L4） |
 | 3 | 每 10 s 心跳 | 落后 1 s / 追平 5 s，由响应下发 | 实测落后 970 ms、空闲 4955 ms，符合下发值 |
 | 4 | 空闲 5 s 心跳 | 同右（合并原文两处矛盾） | 空闲态最坏等 5 s，L4 |

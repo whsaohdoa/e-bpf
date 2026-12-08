@@ -8,29 +8,33 @@ import dev.train0.cc.control.repo.ConfigRepository;
 import dev.train0.cc.control.repo.ReportRepository;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
-import io.probe.control.agent.v1.AckConfigRequest;
-import io.probe.control.agent.v1.AckConfigResponse;
-import io.probe.control.agent.v1.AckResult;
-import io.probe.control.agent.v1.AgentControlGrpc;
-import io.probe.control.agent.v1.AgentStatus;
-import io.probe.control.agent.v1.Capabilities;
-import io.probe.control.agent.v1.ConfigEnvelope;
-import io.probe.control.agent.v1.ConfigNotification;
-import io.probe.control.agent.v1.ConfigState;
-import io.probe.control.agent.v1.DefaultAction;
-import io.probe.control.agent.v1.GetConfigRequest;
-import io.probe.control.agent.v1.GetConfigResponse;
-import io.probe.control.agent.v1.GetCursorRequest;
-import io.probe.control.agent.v1.GetCursorResponse;
-import io.probe.control.agent.v1.HeartbeatRequest;
-import io.probe.control.agent.v1.HeartbeatResponse;
-import io.probe.control.agent.v1.RegisterRequest;
-import io.probe.control.agent.v1.RegisterResponse;
-import io.probe.control.agent.v1.RejectedWindow;
-import io.probe.control.agent.v1.ReportWindowsRequest;
-import io.probe.control.agent.v1.ReportWindowsResponse;
-import io.probe.control.agent.v1.WatchRequest;
-import io.probe.control.agent.v1.WindowReport;
+import io.probe.control.agent.v2.AckConfigRequest;
+import io.probe.control.agent.v2.AckConfigResponse;
+import io.probe.control.agent.v2.AckResult;
+import io.probe.control.agent.v2.Action;
+import io.probe.control.agent.v2.AgentControlGrpc;
+import io.probe.control.agent.v2.AgentStatus;
+import io.probe.control.agent.v2.Aggregate;
+import io.probe.control.agent.v2.Capabilities;
+import io.probe.control.agent.v2.ConfigEnvelope;
+import io.probe.control.agent.v2.ConfigNotification;
+import io.probe.control.agent.v2.ConfigState;
+import io.probe.control.agent.v2.DefaultAction;
+import io.probe.control.agent.v2.Direction;
+import io.probe.control.agent.v2.Family;
+import io.probe.control.agent.v2.GetConfigRequest;
+import io.probe.control.agent.v2.GetConfigResponse;
+import io.probe.control.agent.v2.GetCursorRequest;
+import io.probe.control.agent.v2.GetCursorResponse;
+import io.probe.control.agent.v2.HeartbeatRequest;
+import io.probe.control.agent.v2.HeartbeatResponse;
+import io.probe.control.agent.v2.RegisterRequest;
+import io.probe.control.agent.v2.RegisterResponse;
+import io.probe.control.agent.v2.RejectedWindow;
+import io.probe.control.agent.v2.ReportWindowsRequest;
+import io.probe.control.agent.v2.ReportWindowsResponse;
+import io.probe.control.agent.v2.WatchRequest;
+import io.probe.control.agent.v2.WindowReport;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -74,6 +78,12 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
             .build();
 
     private static final int MAX_ERROR_DETAIL_CHARS = 512;
+
+    /** Fixed width of the opaque aggregate key hash (contract §4.5 / plan-proto-v2.md §4.5). */
+    private static final int KEY_HASH_BYTES = 32;
+
+    /** Fixed width of the raw address columns; IPv4 is left-aligned, never re-encoded. */
+    private static final int ADDRESS_BYTES = 16;
 
     private final AgentRepository agents;
     private final AckRepository acks;
@@ -273,19 +283,114 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
     }
 
     /**
-     * Batch-level validation from design §6.5: both failures reject the whole batch before any row
-     * is written, so the caller sees either a total failure or the complete per-window accounting.
+     * Full v2 shape validation for every window of the batch (plan-proto-v2.md §4.2, §4.3, §5.2).
+     *
+     * <p>Everything is checked here, before {@link ReportRepository#recordWindows} opens its
+     * transaction, so one bad field rejects the whole RPC with {@code INVALID_ARGUMENT} against a
+     * database that was never touched: no window of the batch can be left partially written
+     * (acceptance V7). Dimensions are validated, never derived - {@code key_hash} stays opaque and
+     * the control plane does not parse the 5-tuple.
      */
-    private static void validateWindowShape(List<WindowReport> windows) {
+    static void validateWindowShape(List<WindowReport> windows) {
         long previousWindowId = 0;
         for (WindowReport window : windows) {
             if (window.getWindowId() <= 0 || window.getWindowMs() <= 0
                     || window.getWindowId() <= previousWindowId) {
-                throw new AgentRpcException(Status.Code.INVALID_ARGUMENT, "report.malformed",
-                        "window_id and window_ms must be positive and window_id strictly increasing");
+                throw malformed("window_id and window_ms must be positive and window_id strictly "
+                        + "increasing");
             }
             previousWindowId = window.getWindowId();
+            // proto3 uint64 reaches Java as a signed long, so a value above 2^63-1 arrives negative
+            // and would be stored as an illegal "huge" version instead of the intended one.
+            if (window.getConfigVersion() < 0) {
+                throw malformed(window.getWindowId() + ": config_version must be non-negative");
+            }
+            // Window metadata is stored once and drives the CIDR rendering of src_prefix; an
+            // out-of-range length is a protocol error, not something to clamp.
+            requireUnsignedAtMost(window.getWindowId(), window.getSrcPrefixV4Bits(), 32,
+                    "src_prefix_v4_bits");
+            requireUnsignedAtMost(window.getWindowId(), window.getSrcPrefixV6Bits(), 128,
+                    "src_prefix_v6_bits");
+            boolean hasIpv4 = false;
+            boolean hasIpv6 = false;
+            for (Aggregate aggregate : window.getAggregatesList()) {
+                validateAggregate(window.getWindowId(), aggregate);
+                if (aggregate.getFamilyValue() == Family.FAMILY_IPV4_VALUE) {
+                    hasIpv4 = true;
+                } else {
+                    hasIpv6 = true;
+                }
+                if (hasIpv4 && hasIpv6) {
+                    throw malformed(window.getWindowId()
+                            + ": all aggregates of one window must share one family");
+                }
+            }
+            // §4.2: the shared prefix length is 1..32 (v4) / 1..128 (v6) when that family is
+            // present, and may be 0 only for a window that has no aggregate of that family.
+            if (hasIpv4 && window.getSrcPrefixV4Bits() == 0) {
+                throw malformed(window.getWindowId()
+                        + ": src_prefix_v4_bits must be 1..32 for a window with IPv4 aggregates");
+            }
+            if (hasIpv6 && window.getSrcPrefixV6Bits() == 0) {
+                throw malformed(window.getWindowId()
+                        + ": src_prefix_v6_bits must be 1..128 for a window with IPv6 aggregates");
+            }
         }
+    }
+
+    /**
+     * Aggregate dimension validation. Enum fields are checked by number so an unknown wire value
+     * (surfaced by protobuf-java as {@code UNRECOGNIZED}) is rejected too, and neither
+     * {@code DIRECTION_UNSPECIFIED} nor {@code FAMILY_ANY} can reach a report row.
+     */
+    private static void validateAggregate(long windowId, Aggregate aggregate) {
+        int direction = aggregate.getDirectionValue();
+        if (direction != Direction.DIRECTION_INGRESS_VALUE
+                && direction != Direction.DIRECTION_EGRESS_VALUE) {
+            throw malformed(windowId + ": aggregate.direction must be DIRECTION_INGRESS or "
+                    + "DIRECTION_EGRESS");
+        }
+        int family = aggregate.getFamilyValue();
+        if (family != Family.FAMILY_IPV4_VALUE && family != Family.FAMILY_IPV6_VALUE) {
+            throw malformed(windowId + ": aggregate.family must be FAMILY_IPV4 or FAMILY_IPV6");
+        }
+        int action = aggregate.getActionValue();
+        if (action != Action.ACTION_PASS_VALUE && action != Action.ACTION_BLOCK_VALUE) {
+            throw malformed(windowId + ": aggregate.action must be ACTION_PASS or ACTION_BLOCK");
+        }
+        // The key hash is opaque and never recomputed; only its width is checked so the
+        // report/report_window key contract cannot be violated by a malformed agent.
+        if (aggregate.getKeyHash().size() != KEY_HASH_BYTES) {
+            throw malformed(windowId + ": aggregate.key_hash must be " + KEY_HASH_BYTES + " bytes");
+        }
+        // reason is a uint32 on the wire but a 0..255 code in the contract.
+        requireUnsignedAtMost(windowId, aggregate.getReason(), 255, "aggregate.reason");
+        // rule_index is 0 = no rule, otherwise 1-based; values above 2^31-1 arrive as a negative
+        // int and do not fit the signed integer column.
+        if (aggregate.getRuleIndex() < 0) {
+            throw malformed(windowId + ": aggregate.rule_index must fit a signed 32-bit integer");
+        }
+        // Raw 16-byte network-order addresses, already masked by the agent: stored verbatim.
+        if (aggregate.getSrcPrefix().size() != ADDRESS_BYTES) {
+            throw malformed(windowId + ": aggregate.src_prefix must be " + ADDRESS_BYTES
+                    + " bytes");
+        }
+        if (aggregate.getDstAddr().size() != ADDRESS_BYTES) {
+            throw malformed(windowId + ": aggregate.dst_addr must be " + ADDRESS_BYTES + " bytes");
+        }
+        requireUnsignedAtMost(windowId, aggregate.getDstPort(), 65535, "aggregate.dst_port");
+        requireUnsignedAtMost(windowId, aggregate.getProtocol(), 255, "aggregate.protocol");
+    }
+
+    /** Rejects a proto3 {@code uint32} value above {@code max}; the getter may be negative. */
+    private static void requireUnsignedAtMost(long windowId, int value, long max, String field) {
+        if (Integer.toUnsignedLong(value) > max) {
+            throw malformed(windowId + ": " + field + " must be <= " + max);
+        }
+    }
+
+    private static AgentRpcException malformed(String detail) {
+        return new AgentRpcException(Status.Code.INVALID_ARGUMENT, "report.malformed", detail);
     }
 
     private static List<ReportRepository.WindowPayload> toPayloads(List<WindowReport> windows) {
@@ -293,11 +398,16 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
         for (WindowReport window : windows) {
             List<ReportRepository.AggregatePayload> aggregates = new ArrayList<>(
                     window.getAggregatesCount());
-            for (var aggregate : window.getAggregatesList()) {
+            for (Aggregate aggregate : window.getAggregatesList()) {
                 aggregates.add(new ReportRepository.AggregatePayload(
                         aggregate.getKeyHash().toByteArray(), aggregate.getPackets(),
                         aggregate.getFirstSeenOffsetNs(), aggregate.getLastSeenOffsetNs(),
-                        aggregate.getSampleDropped(), aggregate.getDegraded()));
+                        aggregate.getSampleDropped(), aggregate.getDegraded(),
+                        aggregate.getDirectionValue(), aggregate.getFamilyValue(),
+                        aggregate.getActionValue(), aggregate.getReason(),
+                        aggregate.getRuleIndex(), aggregate.getSrcPrefix().toByteArray(),
+                        aggregate.getDstAddr().toByteArray(), aggregate.getDstPort(),
+                        aggregate.getProtocol()));
             }
             List<ReportRepository.SamplePayload> samples = new ArrayList<>(window.getSamplesCount());
             for (var sample : window.getSamplesList()) {
@@ -307,7 +417,9 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
             payloads.add(new ReportRepository.WindowPayload(window.getWindowId(),
                     window.getWindowMs(), window.getComplete(),
                     instantOrNull(window.hasWindowStart(), window.getWindowStart()),
-                    window.getTruncated(), aggregates, samples));
+                    window.getTruncated(), window.getConfigVersion(),
+                    window.getSrcPrefixV4Bits(), window.getSrcPrefixV6Bits(),
+                    aggregates, samples));
         }
         return payloads;
     }

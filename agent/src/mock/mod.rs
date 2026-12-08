@@ -1208,6 +1208,13 @@ impl ConfigApply for RecordingApply {
     fn config_state(&self) -> pb::ConfigState {
         self.lock().state.unwrap_or(pb::ConfigState::Missing)
     }
+
+    fn set_config_state(&mut self, state: pb::ConfigState) {
+        // The loop parks a config while a window is open and must keep reporting
+        // APPLYING (§4.6); this double records the state so heartbeat assertions
+        // see the same transition as the real [`crate::driver::AttachedProbe`].
+        self.lock().state = Some(state);
+    }
 }
 
 impl crate::driver::DataPlane for RecordingApply {
@@ -1238,15 +1245,24 @@ impl crate::driver::DataPlane for RecordingApply {
 }
 
 /// A window report with one synthetic aggregate, for tests that only care
-/// about window ids and batching.
+/// about window ids and batching.  The v2 metadata mirrors [`config_document`]
+/// (`src_prefix_v4 = 32`, `src_prefix_v6 = 128`) and the row is a valid IPv4/TCP
+/// record, so the report satisfies the §4.3 validation rules.
 pub fn window_report(window_id: u64, window_ms: u32) -> pb::WindowReport {
     let mut key_hash = [0_u8; 32];
     key_hash[..8].copy_from_slice(&window_id.to_be_bytes());
+    let mut src_prefix = [0_u8; 16];
+    src_prefix[..4].copy_from_slice(&[192, 0, 2, 1]);
+    let mut dst_addr = [0_u8; 16];
+    dst_addr[..4].copy_from_slice(&[198, 51, 100, 1]);
     pb::WindowReport {
         window_id,
         window_ms,
         complete: true,
         window_start: now_timestamp(),
+        config_version: 0,
+        src_prefix_v4_bits: 32,
+        src_prefix_v6_bits: 128,
         aggregates: vec![pb::Aggregate {
             key_hash: key_hash.to_vec(),
             packets: window_id + 1,
@@ -1256,6 +1272,15 @@ pub fn window_report(window_id: u64, window_ms: u32) -> pb::WindowReport {
                 .saturating_sub(1),
             sample_dropped: false,
             degraded: false,
+            direction: pb::Direction::Ingress as i32,
+            family: pb::Family::Ipv4 as i32,
+            action: pb::Action::Pass as i32,
+            reason: 0,
+            rule_index: 0,
+            src_prefix: src_prefix.to_vec(),
+            dst_addr: dst_addr.to_vec(),
+            dst_port: 443,
+            protocol: pb::L4Protocol::Tcp as i32 as u32,
         }],
         truncated: false,
         samples: Vec::new(),

@@ -12,7 +12,7 @@ ADR 不写进度。能力"有没有实现、实现到哪"只看 `docs/STATUS.md`
 
 - **不可逆**：一旦发布就难回退，例如 proto 字段号、CSV 列序、数据库主键、证书信任模型。
 - **影响契约**：改 `agent/proto/control.proto`、`control-center/.../control.proto`、
-  `Control-Agent-API-v1.md`、`probe-common/src/lib.rs` 的 ABI、CSV schema。
+  `Control-Agent-API-v2.md`、`probe-common/src/lib.rs` 的 ABI、CSV schema。
 - **影响多人协作**：分支/合并/评审/CI 门禁/文档入口这类所有人每天都踩的规则。
 - **推翻既定**：改已接受 ADR 的结论，或改计划里已冻结的范围与日期。
 

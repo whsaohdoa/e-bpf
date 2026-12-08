@@ -16,7 +16,7 @@
 | `docs/adr/` | 架构决策记录 | 决策的不可变记录 | 每出现一个新决策 | 不改旧 ADR；只能新增并用 supersede 关联 |
 | `docs/design/` | 评审前的设计草案与评审记录（如 E10 环境与真机链路） | 设计评审对象与结论的留档 | 新增设计草案、完成评审 | 不写状态、不写命令细节、不替代 ADR（评审通过后转 ADR 并回链） |
 | `docs/Train0-Plan-6x1.md` | 六周计划、G1–G5、验收剧本、DoD | 计划与验收口径 | PO 批准的范围/日期变更 | 不写状态、不回填复选框、不贴提交号 |
-| `docs/Control-Agent-API-v1.md` | agent ↔ 控制面线协议、配置文档、错误码 | 契约的唯一来源 | proto 字段/语义变更 | 不与 `agent/proto/control.proto` 双向漂移 |
+| `docs/Control-Agent-API-v2.md` | agent ↔ 控制面线协议、配置文档、错误码 | 契约的唯一来源 | proto 字段/语义变更 | 不与 `agent/proto/control.proto` 双向漂移 |
 | `CONTRIBUTING.md` | 构建、容器、测试分层、门禁、e2e | 命令的唯一来源 | 命令、门禁、环境变更 | 不写架构与状态 |
 | `AGENTS.md` | 硬性约束、禁区、工具通道（`gh` skill / `docker_*`）、文档索引 | agent/新人的入口与红线 | 约束变化 | 不复制命令细节、不写 git 事实 |
 | `README.md` | 外部用法、架构、ABI/map/CSV、产品级限制 | 产品面的唯一来源 | 行为、ABI、CSV 变更 | 不写内部计划与进度 |
@@ -36,7 +36,7 @@
 | 计划、范围、排期 | `docs/Train0-Plan-6x1.md`、`control-center/docs/plan-control-plane-impl.md` | 在 `docs/backlog.md` 登记来源行 |
 | 协作纪律（分支/评审/合并） | `docs/PROCESS.md` | `CONTRIBUTING.md` 如有命令变化一并改 |
 | 架构决策 | 新增 `docs/adr/NNNN-*.md` | 在 `docs/STATUS.md` 或 backlog 回链 |
-| 控制面契约 | `docs/Control-Agent-API-v1.md` | `agent/proto/control.proto` 同源校验 |
+| 控制面契约 | `docs/Control-Agent-API-v2.md` | `agent/proto/control.proto` 同源校验 |
 
 ## 3. 近期漂移修正（2026-11-18 文档基线）
 

@@ -83,28 +83,37 @@ public class ReportRepository {
                 continue;
             }
 
+            // Window metadata (config_version and the two source-prefix lengths) is written once,
+            // on the window row only; the aggregate rows below carry only their own dimensions.
             int headerRows = jdbc.update("""
                     insert into control.report_window
-                        (agent_id, window_id, window_ms, complete, window_start, truncated)
-                    values (?, ?, ?, ?, ?::timestamptz, ?)
+                        (agent_id, window_id, window_ms, complete, window_start, truncated,
+                         config_version, src_prefix_v4_bits, src_prefix_v6_bits)
+                    values (?, ?, ?, ?, ?::timestamptz, ?, ?, ?, ?)
                     on conflict (agent_id, window_id) do nothing
                     """,
                     agentId, window.windowId(), window.windowMs(), window.complete(),
                     window.windowStart() == null ? null : Timestamp.from(window.windowStart()),
-                    window.truncated());
+                    window.truncated(), window.configVersion(), window.srcPrefixV4Bits(),
+                    window.srcPrefixV6Bits());
 
             int aggregateRows = 0;
             for (AggregatePayload aggregate : window.aggregates()) {
                 aggregateRows += jdbc.update("""
                         insert into control.report
                             (agent_id, window_id, key_hash, packets, first_seen_offset_ns,
-                             last_seen_offset_ns, sample_dropped, degraded)
-                        values (?, ?, ?, ?, ?, ?, ?, ?)
+                             last_seen_offset_ns, sample_dropped, degraded,
+                             direction, family, action, reason, rule_index,
+                             src_prefix, dst_addr, dst_port, protocol)
+                        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         on conflict (agent_id, window_id, key_hash) do nothing
                         """,
                         agentId, window.windowId(), aggregate.keyHash(), aggregate.packets(),
                         aggregate.firstSeenOffsetNs(), aggregate.lastSeenOffsetNs(),
-                        aggregate.sampleDropped(), aggregate.degraded());
+                        aggregate.sampleDropped(), aggregate.degraded(), aggregate.direction(),
+                        aggregate.family(), aggregate.action(), aggregate.reason(),
+                        aggregate.ruleIndex(), aggregate.srcPrefix(), aggregate.dstAddr(),
+                        aggregate.dstPort(), aggregate.protocol());
             }
 
             int sampleRows = 0;
@@ -153,16 +162,25 @@ public class ReportRepository {
 
     /**
      * One window as sent by the agent, already converted out of the protobuf message so this class
-     * never depends on the generated types.
+     * never depends on the generated types. {@code configVersion} and the two prefix lengths are
+     * window-level facts: they are written to {@code report_window} and never copied into
+     * {@code report} rows (plan-proto-v2.md §5.2).
      *
      * @param windowStart display-only wall clock of the window start; may be {@code null}
      */
     public record WindowPayload(long windowId, int windowMs, boolean complete, Instant windowStart,
-            boolean truncated, List<AggregatePayload> aggregates, List<SamplePayload> samples) {}
+            boolean truncated, long configVersion, int srcPrefixV4Bits, int srcPrefixV6Bits,
+            List<AggregatePayload> aggregates, List<SamplePayload> samples) {}
 
-    /** One aggregate row; {@code keyHash} is exactly the 32 opaque bytes from the contract. */
+    /**
+     * One aggregate row; {@code keyHash} is exactly the 32 opaque bytes from the contract, and the
+     * dimension fields are query columns on {@code report}. {@code srcPrefix}/{@code dstAddr} are
+     * 16 raw network-order bytes, already masked by the agent (never re-masked here).
+     */
     public record AggregatePayload(byte[] keyHash, long packets, long firstSeenOffsetNs,
-            long lastSeenOffsetNs, boolean sampleDropped, boolean degraded) {}
+            long lastSeenOffsetNs, boolean sampleDropped, boolean degraded, int direction,
+            int family, int action, int reason, int ruleIndex, byte[] srcPrefix, byte[] dstAddr,
+            int dstPort, int protocol) {}
 
     /** One sample row; absent or empty {@code keyHash} is stored as sent. */
     public record SamplePayload(byte[] keyHash, String fiveTuple, long tsOffsetNs) {}

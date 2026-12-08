@@ -149,7 +149,7 @@ probe/tests/csv_schema.rs # L1：CLI/CSV 列序契约
 probe/tests/pipeline.rs   # L2：进程内管线用例
 probe/tests/e2e.rs        # L3：特权真机用例（L0–L2 不跑）
 probe/src/driver.rs       # 可驱动门面：attach/替换配置，`probe` 与 `probe-agent` 共用
-agent/proto/control.proto # 控制面 gRPC 契约（proto 是唯一 schema；说明文档在 docs/Control-Agent-API-v1.md）
+agent/proto/control.proto # 控制面 gRPC 契约（proto 是唯一 schema；说明文档在 docs/Control-Agent-API-v2.md）
 agent/src/agent_loop.rs   # 状态机：Register→GetCursor→GetConfig→校验→apply→Ack→心跳/上报/Watch
 agent/src/client/         # `ControlClient`：mTLS 通道与七个 RPC 的类型化封装
 agent/src/mock/           # 进程内假控制面：TLS 服务端、rcgen 证书、HTTP admin（dev-only）

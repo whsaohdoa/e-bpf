@@ -4,12 +4,12 @@ import static dev.train0.cc.control.TestFixtures.GROUP_G1;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.grpc.ManagedChannel;
-import io.probe.control.agent.v1.AgentControlGrpc;
-import io.probe.control.agent.v1.ConfigDocument;
-import io.probe.control.agent.v1.GetConfigRequest;
-import io.probe.control.agent.v1.GetConfigResponse;
-import io.probe.control.agent.v1.HeartbeatRequest;
-import io.probe.control.agent.v1.HeartbeatResponse;
+import io.probe.control.agent.v2.AgentControlGrpc;
+import io.probe.control.agent.v2.ConfigDocument;
+import io.probe.control.agent.v2.GetConfigRequest;
+import io.probe.control.agent.v2.GetConfigResponse;
+import io.probe.control.agent.v2.HeartbeatRequest;
+import io.probe.control.agent.v2.HeartbeatResponse;
 import java.util.Arrays;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;

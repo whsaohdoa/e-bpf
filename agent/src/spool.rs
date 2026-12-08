@@ -48,7 +48,14 @@ const AGG_MAGIC: &[u8; 8] = b"PRSPAGG1";
 /// Magic prefix of a sample file.
 const SMP_MAGIC: &[u8; 8] = b"PRSPSMP1";
 /// On-disk format version.
-const VERSION: u8 = 1;
+///
+/// Bumped to 2 for the proto v2 window payload: v1 used protobuf fields 6/7 for
+/// `aggregates`/`samples`, while v2 assigns 6/7/8 to
+/// `config_version`/`src_prefix_v4_bits`/`src_prefix_v6_bits` and moves the rows
+/// to 9/10.  Decoding a v1 file as v2 would therefore mis-read the payload, so
+/// v1 files are rejected as "unsupported spool version" — there is deliberately
+/// no dual-read / v1-compat branch.
+const VERSION: u8 = 2;
 const FLAG_COMPLETE: u8 = 0b0000_0001;
 const FLAG_TOMBSTONE: u8 = 0b0000_0010;
 const FLAG_SAMPLES_EXPECTED: u8 = 0b0000_0100;
@@ -766,11 +773,18 @@ impl DiskSpool {
             tombstone: true,
             samples_expected: false,
         };
+        // A tombstone records a window whose rows were lost.  It carries no
+        // aggregate rows, so the per-row dimensions and the prefix lengths are
+        // not observable; `config_version = 0` with zero bits is the documented
+        // "lost before the configuration could be recorded" marker (§4.2).
         let report = pb::WindowReport {
             window_id,
             window_ms,
             complete,
             window_start: None,
+            config_version: 0,
+            src_prefix_v4_bits: 0,
+            src_prefix_v6_bits: 0,
             aggregates: Vec::new(),
             samples: Vec::new(),
             truncated: true,
@@ -1451,11 +1465,18 @@ impl Spool for MemorySpool {
     }
 
     fn tombstone(&self, window_id: u64, window_ms: u32, complete: bool) -> Result<CommitOutcome> {
+        // A tombstone records a window whose rows were lost.  It carries no
+        // aggregate rows, so the per-row dimensions and the prefix lengths are
+        // not observable; `config_version = 0` with zero bits is the documented
+        // "lost before the configuration could be recorded" marker (§4.2).
         let report = pb::WindowReport {
             window_id,
             window_ms,
             complete,
             window_start: None,
+            config_version: 0,
+            src_prefix_v4_bits: 0,
+            src_prefix_v6_bits: 0,
             aggregates: Vec::new(),
             samples: Vec::new(),
             truncated: true,
@@ -1555,6 +1576,15 @@ mod tests {
             last_seen_offset_ns: 900,
             sample_dropped: false,
             degraded: false,
+            direction: pb::Direction::Ingress as i32,
+            family: pb::Family::Ipv4 as i32,
+            action: pb::Action::Pass as i32,
+            reason: 0,
+            rule_index: 0,
+            src_prefix: vec![10, 0, 0, key, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            dst_addr: vec![10, 0, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            dst_port: 8_080,
+            protocol: u32::from(pb::L4Protocol::Tcp as i32 as u8),
         }
     }
 
@@ -1572,6 +1602,9 @@ mod tests {
             window_ms: 1_000,
             complete: true,
             window_start: None,
+            config_version: 1,
+            src_prefix_v4_bits: 32,
+            src_prefix_v6_bits: 128,
             aggregates,
             samples: Vec::new(),
             truncated: false,

@@ -261,6 +261,10 @@ mod tests {
             window_ms: 1_000,
             complete: true,
             window_start: None,
+            // No aggregate rows, so the metadata is only carried for wire shape.
+            config_version: 0,
+            src_prefix_v4_bits: 32,
+            src_prefix_v6_bits: 128,
             aggregates: Vec::new(),
             samples: Vec::new(),
             truncated: false,

@@ -40,7 +40,7 @@ pub mod mock;
 /// `prost-build` names the output file after the proto package and does not
 /// wrap it in a module, so it is included inside this one.
 pub mod pb {
-    include!(concat!(env!("OUT_DIR"), "/control.agent.v1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/control.agent.v2.rs"));
 }
 
 /// Small helpers shared by the unit tests of this crate.

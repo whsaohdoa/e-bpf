@@ -6,10 +6,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.grpc.ManagedChannel;
-import io.probe.control.agent.v1.AgentControlGrpc;
-import io.probe.control.agent.v1.ReportWindowsRequest;
-import io.probe.control.agent.v1.ReportWindowsResponse;
-import io.probe.control.agent.v1.WindowReport;
+import io.probe.control.agent.v2.AgentControlGrpc;
+import io.probe.control.agent.v2.ReportWindowsRequest;
+import io.probe.control.agent.v2.ReportWindowsResponse;
+import io.probe.control.agent.v2.WindowReport;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
@@ -197,12 +197,15 @@ class ReportSamplesTest {
     }
 
     private void insertAggregate(int keyHashLength) {
+        // Every v2 dimension is NOT NULL, so the schema probe has to supply legal values; only the
+        // key-hash width varies, which is what the CHECK constraint under test rejects.
         jdbc.update("""
                 insert into control.report
                     (agent_id, window_id, key_hash, packets, first_seen_offset_ns,
-                     last_seen_offset_ns)
-                values (?, ?, ?, 0, 0, 0)
-                """, AGENT_ID, WINDOW_ID, new byte[keyHashLength]);
+                     last_seen_offset_ns, direction, family, action, reason, rule_index,
+                     src_prefix, dst_addr, dst_port, protocol)
+                values (?, ?, ?, 0, 0, 0, 1, 4, 0, 0, 0, ?, ?, 0, 0)
+                """, AGENT_ID, WINDOW_ID, new byte[keyHashLength], new byte[16], new byte[16]);
     }
 
     private void insertSample(int keyHashLength) {

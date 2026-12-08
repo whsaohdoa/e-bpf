@@ -4,7 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.google.protobuf.TextFormat;
 import io.grpc.Status;
-import io.probe.control.agent.v1.ConfigDocument;
+import io.probe.control.agent.v2.ConfigDocument;
 import org.junit.jupiter.api.Test;
 
 /**

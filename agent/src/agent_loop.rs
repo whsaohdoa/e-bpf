@@ -43,7 +43,7 @@ use crate::{
     error::{AckErrorCode, ServerErrorCode},
     pb,
     reconcile::{deadletter_batch, reconcile_cursor},
-    report::{MAX_BATCH_BYTES, MAX_WINDOWS_PER_BATCH},
+    report::{MAX_BATCH_BYTES, MAX_WINDOWS_PER_BATCH, WindowMeta},
     spool::Spool,
 };
 
@@ -57,6 +57,11 @@ pub const SHUTDOWN_REPORT_DEADLINE: Duration = Duration::from_secs(2);
 /// let the ring overflow, so the data path is pumped five times per second even
 /// while the loop is waiting for the control plane.
 const DATA_PLANE_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How often the loop wakes up while a configuration is parked behind the open
+/// window (§4.6), so the apply happens right after the window boundary even when
+/// the next heartbeat is seconds away.
+const PENDING_CONFIG_POLL: Duration = Duration::from_millis(50);
 
 /// Last-resort heartbeat cadence, used only until the first `Register` response
 /// arrives; §5.2 says the server always supplies both values.
@@ -199,6 +204,14 @@ pub trait ConfigApply: Send {
 
     /// `MISSING` / `APPLYING` / `APPLIED` / `REJECTED`, reported verbatim.
     fn config_state(&self) -> pb::ConfigState;
+
+    /// Updates what the next heartbeat reports while an envelope is deferred.
+    ///
+    /// The loop parks a validated configuration when the data path still has an
+    /// open window (§4.6) and reports `APPLYING` until the deferred apply ran and
+    /// was ACKed; it restores the previous state if that apply fails.  The
+    /// default keeps the state unchanged so test doubles stay simple.
+    fn set_config_state(&mut self, _state: pb::ConfigState) {}
 }
 
 /// Why applying an otherwise valid configuration failed (§5.4 `FAILED`).
@@ -343,6 +356,29 @@ fn random_boot_id() -> String {
     )
 }
 
+/// A configuration that arrived while the data path still had an open window.
+///
+/// §4.6: the envelope must not be applied before that window closes, otherwise
+/// the rows of one window would be produced by two configurations and the
+/// window-level metadata (`config_version`/prefix lengths) would be a lie.  The
+/// loop validates the envelope immediately, parks it here, reports `APPLYING`
+/// in the next heartbeats, and replays it from [`AgentLoop::apply_pending_due`]
+/// once the deadline passed — that replay sends the ACK.
+struct PendingConfig {
+    /// Envelope version the ACK will carry.
+    version: u64,
+    /// Envelope digest the ACK will echo.
+    content_sha256: Vec<u8>,
+    /// The validated payload; `None` for the "same content, new version"
+    /// shortcut, where there is nothing to write to the data path.
+    validated: Option<config::ValidatedConfig>,
+    /// `config_state` to report until the apply happens; restored when the
+    /// deferred apply fails so the heartbeat never claims an unapplied config.
+    state_before: pb::ConfigState,
+    /// Monotonic deadline of the open window.
+    deadline_ns: u64,
+}
+
 /// The state machine.
 ///
 /// Generic over the client and the applier so tests can inject either without a
@@ -356,6 +392,12 @@ fn random_boot_id() -> String {
 pub struct AgentLoop<C: ControlClient + 'static, A: ConfigApply + DataPlane> {
     client: Arc<C>,
     apply: A,
+    /// A validated configuration parked until the open window closes (§4.6).
+    pending: Option<PendingConfig>,
+    /// Window metadata shared with the report sink the data path writes through;
+    /// updated after every successful apply so the next window is stamped with
+    /// the configuration that actually produced it.
+    window_meta: Option<WindowMeta>,
     /// The exit summary of the data plane, kept so the binary can log the
     /// contract's single `stats:` line after [`Self::run`] returned.
     exit_summary: Option<probe::pipeline::Summary>,
@@ -398,6 +440,8 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         Self {
             client: Arc::new(client),
             apply,
+            pending: None,
+            window_meta: None,
             exit_summary: None,
             cfg,
             spool: Arc::new(crate::spool::MemorySpool::new()),
@@ -452,6 +496,27 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         self
     }
 
+    /// Shares the window metadata handle of the report sink with the loop.
+    ///
+    /// The sink stamps every window with `config_version`/prefix lengths (§4.2);
+    /// the loop is the only component that applies configurations, so it is the
+    /// one that publishes them — *after* a successful apply, never before.
+    pub fn with_window_meta(mut self, meta: WindowMeta) -> Self {
+        self.window_meta = Some(meta);
+        self
+    }
+
+    /// `true` while a validated configuration waits for the open window to
+    /// close (§4.6); live for tests.
+    pub fn has_pending_config(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Version of the configuration waiting for the window to close, if any.
+    pub fn pending_version(&self) -> Option<u64> {
+        self.pending.as_ref().map(|pending| pending.version)
+    }
+
     /// The spool the loop reports from.
     pub fn spool(&self) -> Arc<dyn Spool> {
         self.spool.clone()
@@ -488,6 +553,19 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         let mut shutdown = std::pin::pin!(shutdown);
         let result = self.steps(&mut shutdown).await;
         self.stop_reporter().await;
+        // §4.6 + shutdown: a parked configuration is never applied after the data
+        // plane stopped (the window was not closed at a boundary), and it is not
+        // ACKed either.  The behavior is explicit and documented: drop it, warn,
+        // restore the pre-park state and leave the control plane's version
+        // unacknowledged so it is resent after the restart.
+        if let Some(pending) = self.pending.take() {
+            log::warn!(
+                "shutting down with config version {} still pending (open data-path window); \
+                 it is neither applied nor acked and will be resent by the control plane",
+                pending.version
+            );
+            self.apply.set_config_state(pending.state_before);
+        }
         // Ordering is load-bearing: `Session::shutdown` is what closes and
         // commits the window the data plane still holds, so it has to run
         // before the final report — otherwise that window stays on disk while
@@ -691,6 +769,12 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         &mut self,
         shutdown: &mut Pin<&mut S>,
     ) -> Result<(), AgentError> {
+        // §4.6: a configuration already waits for the open window to close.
+        // Pulling another one now would only supersede it and leave the control
+        // plane staring at an unacknowledged version.
+        if self.pending.is_some() {
+            return Ok(());
+        }
         // §5.2: same content under a new version needs no download. Identical
         // bytes also mean an identical `schema_version` (it lives in the
         // envelope that the hash covers), so nothing is left to compare.
@@ -698,14 +782,21 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
             && !self.desired_sha256.is_empty()
             && self.desired_sha256 == self.applied_sha256
         {
-            log::debug!(
-                "version {} has the applied content hash; acknowledging without a download",
-                self.desired_version
-            );
             let version = self.desired_version;
+            let sha = self.applied_sha256.clone();
+            // The version changes even though the data path does not, so the
+            // next window must carry it; while a window is open the whole
+            // transition (including the ACK) waits for the boundary (§4.6).
+            if let Some(deadline_ns) = self.open_window_deadline() {
+                self.park_config(version, sha, None, deadline_ns);
+                return Ok(());
+            }
+            log::debug!(
+                "version {version} has the applied content hash; acknowledging without a download"
+            );
             self.ack(
                 version,
-                self.applied_sha256.clone(),
+                sha,
                 pb::AckResult::Applied,
                 0,
                 Vec::new(),
@@ -714,6 +805,7 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
             )
             .await?;
             self.applied_version = version;
+            self.publish_window_meta(version);
             return Ok(());
         }
 
@@ -753,65 +845,15 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         let sha = envelope.content_sha256.clone();
         match config::validate(&envelope, self.applied_version, &self.cfg.supported_schemas) {
             Ok(validated) => {
-                let started = std::time::Instant::now();
-                match self.apply.apply(&validated.probe_config) {
-                    Ok(readback) => {
-                        let apply_ms = elapsed_ms(started);
-                        if readback.version != validated.probe_config.version
-                            || readback.window_ns != validated.probe_config.window_ns
-                        {
-                            log::warn!(
-                                "readback of version {version} differs from what was written; \
-                                 keeping the readback as the applied state"
-                            );
-                        }
-                        // The applied *config* version is the envelope's.
-                        // `ProbeConfig::version` is the ABI version of the
-                        // struct in `probe-common` and never carries it.
-                        self.applied_version = version;
-                        self.applied_sha256 = sha.clone();
-                        log::info!(
-                            "applied config version {version} ({} rules, {} degraded)",
-                            validated.rule_count,
-                            validated.degraded.len()
-                        );
-                        self.ack(
-                            version,
-                            sha,
-                            pb::AckResult::Applied,
-                            apply_ms,
-                            validated
-                                .degraded
-                                .iter()
-                                .map(|feature| (*feature).to_string())
-                                .collect(),
-                            None,
-                            shutdown,
-                        )
-                        .await?;
-                    }
-                    Err(failure) => {
-                        let apply_ms = elapsed_ms(started);
-                        log::error!(
-                            "config version {version} failed to apply: {} {}",
-                            failure.code,
-                            failure.detail
-                        );
-                        self.ack(
-                            version,
-                            sha,
-                            pb::AckResult::Failed,
-                            apply_ms,
-                            Vec::new(),
-                            Some(failure),
-                            shutdown,
-                        )
-                        .await?;
-                        // The data path is unchanged; do not spin on the same
-                        // envelope — the next heartbeat decides when to retry.
-                        self.desired_version = self.applied_version;
-                    }
+                // §4.6: applying now would let one window's rows come from two
+                // configurations.  Park the validated payload instead; the
+                // heartbeat reports APPLYING until the deferred apply is ACKed.
+                if let Some(deadline_ns) = self.open_window_deadline() {
+                    self.park_config(version, sha, Some(validated), deadline_ns);
+                    return Ok(());
                 }
+                self.apply_validated(version, sha, validated, None, shutdown)
+                    .await?;
             }
             Err(rejection) => {
                 // §5.3: reject without touching the data path, and say why.
@@ -835,6 +877,209 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
             }
         }
         Ok(())
+    }
+
+    /// Writes one validated configuration and acknowledges the outcome (§5.3).
+    ///
+    /// Shared by the immediate path and by [`Self::apply_pending_due`].  The
+    /// deferred caller passes the state to restore if the write fails, so the
+    /// heartbeat never keeps claiming `APPLYING` after a failed deferred apply.
+    async fn apply_validated<S: Future<Output = ()>>(
+        &mut self,
+        version: u64,
+        sha: Vec<u8>,
+        validated: config::ValidatedConfig,
+        state_before: Option<pb::ConfigState>,
+        shutdown: &mut Pin<&mut S>,
+    ) -> Result<(), AgentError> {
+        let started = std::time::Instant::now();
+        match self.apply.apply(&validated.probe_config) {
+            Ok(readback) => {
+                let apply_ms = elapsed_ms(started);
+                if readback.version != validated.probe_config.version
+                    || readback.window_ns != validated.probe_config.window_ns
+                {
+                    log::warn!(
+                        "readback of version {version} differs from what was written; \
+                         keeping the readback as the applied state"
+                    );
+                }
+                // The applied *config* version is the envelope's.
+                // `ProbeConfig::version` is the ABI version of the struct in
+                // `probe-common` and never carries it.
+                self.applied_version = version;
+                self.applied_sha256 = sha.clone();
+                self.publish_window_meta(version);
+                log::info!(
+                    "applied config version {version} ({} rules, {} degraded)",
+                    validated.rule_count,
+                    validated.degraded.len()
+                );
+                self.ack(
+                    version,
+                    sha,
+                    pb::AckResult::Applied,
+                    apply_ms,
+                    validated
+                        .degraded
+                        .iter()
+                        .map(|feature| (*feature).to_string())
+                        .collect(),
+                    None,
+                    shutdown,
+                )
+                .await?;
+            }
+            Err(failure) => {
+                let apply_ms = elapsed_ms(started);
+                log::error!(
+                    "config version {version} failed to apply: {} {}",
+                    failure.code,
+                    failure.detail
+                );
+                self.ack(
+                    version,
+                    sha,
+                    pb::AckResult::Failed,
+                    apply_ms,
+                    Vec::new(),
+                    Some(failure),
+                    shutdown,
+                )
+                .await?;
+                // The data path is unchanged; do not spin on the same envelope —
+                // the next heartbeat decides when to retry.  A deferred apply
+                // additionally restores the state it reported before parking.
+                if let Some(state) = state_before {
+                    self.apply.set_config_state(state);
+                }
+                self.desired_version = self.applied_version;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses a validated envelope for the open window's deadline, if any.
+    ///
+    /// `None` means "apply immediately" — either no window can still receive
+    /// rows, windows never close, or the monotonic clock is unavailable (in
+    /// which case deferring forever would be worse than applying now).
+    fn open_window_deadline(&mut self) -> Option<u64> {
+        match probe::ports::mono_now_ns() {
+            Ok(now_ns) => self.apply.open_window_deadline(now_ns),
+            Err(error) => {
+                log::warn!(
+                    "cannot read the monotonic clock; applying the configuration immediately: \
+                     {error:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// Parks a validated configuration until the open window closes (§4.6).
+    ///
+    /// The state becomes `APPLYING` immediately: the control plane must never see
+    /// `APPLIED` before the new configuration is actually in the data path.
+    fn park_config(
+        &mut self,
+        version: u64,
+        content_sha256: Vec<u8>,
+        validated: Option<config::ValidatedConfig>,
+        deadline_ns: u64,
+    ) {
+        let state_before = self.apply.config_state();
+        self.apply.set_config_state(pb::ConfigState::Applying);
+        log::info!(
+            "config version {version} arrived while the data path still has an open window; \
+             deferring the apply and the ack until the window closes (§4.6)"
+        );
+        self.pending = Some(PendingConfig {
+            version,
+            content_sha256,
+            validated,
+            state_before,
+            deadline_ns,
+        });
+    }
+
+    /// Applies a parked configuration once the open window has closed (§4.6).
+    ///
+    /// Returns `true` when the loop should restart its iteration (the deferred
+    /// transition finished with an ACK, successful or not).
+    async fn apply_pending_due<S: Future<Output = ()>>(
+        &mut self,
+        shutdown: &mut Pin<&mut S>,
+    ) -> Result<bool, AgentError> {
+        let Some(pending) = self.pending.as_ref() else {
+            return Ok(false);
+        };
+        let now_ns = match probe::ports::mono_now_ns() {
+            Ok(now_ns) => now_ns,
+            Err(error) => {
+                // Cannot prove the window closed; keep deferring and retry on
+                // the next iteration instead of applying mid-window.
+                log::warn!(
+                    "cannot read the monotonic clock while config version {} is pending: {error:#}",
+                    pending.version
+                );
+                return Ok(false);
+            }
+        };
+        if now_ns < pending.deadline_ns {
+            return Ok(false);
+        }
+        let pending = self.pending.take().expect("checked just above");
+        log::info!(
+            "open window closed; applying deferred config version {} (§4.6)",
+            pending.version
+        );
+        // Close the window before writing the configuration: exactly the flush
+        // an immediate apply performs, so the rows bucketed with the old width
+        // are emitted with the old metadata.
+        if let Err(error) = self.apply.tick(now_ns) {
+            log::warn!("data plane tick before the deferred apply failed: {error:#}");
+        }
+        match pending.validated {
+            Some(validated) => {
+                self.apply_validated(
+                    pending.version,
+                    pending.content_sha256,
+                    validated,
+                    Some(pending.state_before),
+                    shutdown,
+                )
+                .await?;
+            }
+            None => {
+                // Same content, new version: nothing to write, just the ACK.
+                let version = pending.version;
+                self.ack(
+                    version,
+                    pending.content_sha256,
+                    pb::AckResult::Applied,
+                    0,
+                    Vec::new(),
+                    None,
+                    shutdown,
+                )
+                .await?;
+                self.apply.set_config_state(pb::ConfigState::Applied);
+                self.applied_version = version;
+                self.publish_window_meta(version);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Publishes the configuration now in effect to the report sink.
+    ///
+    /// Only called after a successful apply (or the same-content shortcut), so a
+    /// window can never claim a `config_version` that is not in the data path.
+    fn publish_window_meta(&mut self, version: u64) {
+        if let Some(meta) = self.window_meta.as_ref() {
+            meta.update(version, &self.apply.config());
+        }
     }
 
     /// Sends one ack. Bound to `AckConfig`'s five attempts (§2.6); a failure
@@ -963,9 +1208,21 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
             self.pump();
             self.trim_spool();
 
+            // 0b. A configuration parked behind the open window (§4.6): once the
+            //     window closed, apply it, ACK it and start over.  Otherwise wake
+            //     up soon in case the deadline is closer than the heartbeat.
+            if self.pending.is_some() {
+                if self.apply_pending_due(shutdown).await? {
+                    continue;
+                }
+                next_heartbeat =
+                    next_heartbeat.min(tokio::time::Instant::now() + PENDING_CONFIG_POLL);
+            }
+
             // 1. Configuration catch-up: `desired > current` (§5.2) or a Watch
-            //    notification that only names a version (§5.7).
-            if self.desired_version > self.applied_version {
+            //    notification that only names a version (§5.7).  A pending
+            //    configuration owns the transition; `sync_config` is a no-op then.
+            if self.pending.is_none() && self.desired_version > self.applied_version {
                 self.sync_config(shutdown).await?;
                 continue;
             }
