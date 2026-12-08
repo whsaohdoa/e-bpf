@@ -67,6 +67,12 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
     /** Hard limit from the contract: one ReportWindows call carries at most 1000 windows. */
     static final int MAX_WINDOWS_PER_BATCH = 1000;
 
+    /** Contract §2.7: non-report messages are capped at 1 MiB before any business logic runs. */
+    static final int MAX_REQUEST_BYTES = 1024 * 1024;
+
+    /** Error code for a non-report message above {@link #MAX_REQUEST_BYTES}. */
+    static final String REQUEST_TOO_LARGE = "request.too_large";
+
     /** Error code attached to a rejected window in {@code ReportWindowsResponse}. */
     static final String WINDOW_TOO_OLD = "report.window_too_old";
 
@@ -100,6 +106,7 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
 
     @Override
     public void register(RegisterRequest request, StreamObserver<RegisterResponse> responseObserver) {
+        requireWithinRequestSizeLimit(request.getSerializedSize(), "Register");
         AgentPrincipal principal = requirePrincipal();
         String machineId = request.getMachineId();
         if (machineId.isBlank()) {
@@ -137,6 +144,7 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
 
     @Override
     public void heartbeat(HeartbeatRequest request, StreamObserver<HeartbeatResponse> responseObserver) {
+        requireWithinRequestSizeLimit(request.getSerializedSize(), "Heartbeat");
         AgentPrincipal principal = requirePrincipal();
         AgentRepository.HeartbeatOutcome outcome = agents.heartbeat(principal.agentId(),
                 request.getCurrentVersion(), configStateText(request.getConfigState()));
@@ -160,6 +168,7 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
 
     @Override
     public void getConfig(GetConfigRequest request, StreamObserver<GetConfigResponse> responseObserver) {
+        requireWithinRequestSizeLimit(request.getSerializedSize(), "GetConfig");
         AgentPrincipal principal = requirePrincipal();
         // A pending agent has no group assignment that can be trusted with config content yet:
         // answering "up to date" is the only safe answer and leaks nothing about other groups.
@@ -192,6 +201,7 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
 
     @Override
     public void ackConfig(AckConfigRequest request, StreamObserver<AckConfigResponse> responseObserver) {
+        requireWithinRequestSizeLimit(request.getSerializedSize(), "AckConfig");
         AgentPrincipal principal = requirePrincipal();
         String result = ackResultText(request.getResult());
 
@@ -257,6 +267,7 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
 
     @Override
     public void getCursor(GetCursorRequest request, StreamObserver<GetCursorResponse> responseObserver) {
+        requireWithinRequestSizeLimit(request.getSerializedSize(), "GetCursor");
         AgentPrincipal principal = requirePrincipal();
         Optional<Long> lastWindowId = reports.maxWindowId(principal.agentId());
         GetCursorResponse.Builder response = GetCursorResponse.newBuilder().setServerTime(serverTime());
@@ -268,10 +279,24 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
 
     @Override
     public void watch(WatchRequest request, StreamObserver<ConfigNotification> responseObserver) {
+        requireWithinRequestSizeLimit(request.getSerializedSize(), "Watch");
         // Train 0 has no push channel; the agent falls back to heartbeat polling (design §6.8).
         responseObserver.onError(Status.UNIMPLEMENTED
                 .withDescription("no push channel: Watch is not implemented by this control plane")
                 .asRuntimeException());
+    }
+
+    /**
+     * Enforces the 1 MiB business cap for non-report messages before any lookup or validation runs.
+     * Inbound messages are already capped at 4 MiB by the transport (application.yml), so anything
+     * reaching this method passed the codec; exactly 1 MiB is still accepted here. No
+     * {@code x-retry-after-ms} hint is attached: retrying the same oversized message cannot help.
+     */
+    private static void requireWithinRequestSizeLimit(int serializedSize, String method) {
+        if (serializedSize > MAX_REQUEST_BYTES) {
+            throw new AgentRpcException(Status.Code.RESOURCE_EXHAUSTED, REQUEST_TOO_LARGE,
+                    method + ": message exceeds 1 MiB");
+        }
     }
 
     private static AgentPrincipal requirePrincipal() {
