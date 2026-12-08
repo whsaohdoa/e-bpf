@@ -274,6 +274,9 @@ fn random_boot_id() -> String {
 pub struct AgentLoop<C: ControlClient + 'static, A: ConfigApply + DataPlane> {
     client: Arc<C>,
     apply: A,
+    /// The exit summary of the data plane, kept so the binary can log the
+    /// contract's single `stats:` line after [`Self::run`] returned.
+    exit_summary: Option<probe::pipeline::Summary>,
     cfg: AgentConfig,
     /// The bounded, crash-safe window spool; also the source of truth for what
     /// is still owed to the control plane.
@@ -313,6 +316,7 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         Self {
             client: Arc::new(client),
             apply,
+            exit_summary: None,
             cfg,
             spool: Arc::new(crate::spool::MemorySpool::new()),
             sleeper: Arc::new(TokioSleeper),
@@ -386,6 +390,12 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         self.last_ack.load(Ordering::Relaxed)
     }
 
+    /// The data-plane summary of the final drain, once [`Self::run`] shut the
+    /// data plane down.  `None` before that (or when the flush failed).
+    pub fn exit_summary(&self) -> Option<probe::pipeline::Summary> {
+        self.exit_summary
+    }
+
     /// Runs until `shutdown` resolves.
     ///
     /// `Err` means "exit non-zero"; on a graceful shutdown the loop stops the
@@ -396,21 +406,39 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         let mut shutdown = std::pin::pin!(shutdown);
         let result = self.steps(&mut shutdown).await;
         self.stop_reporter().await;
+        // Ordering is load-bearing: `Session::shutdown` is what closes and
+        // commits the window the data plane still holds, so it has to run
+        // before the final report — otherwise that window stays on disk while
+        // the report claims there is nothing left to send.
+        self.shutdown_data_plane();
         match result {
             Ok(()) | Err(AgentError::Shutdown) => {
-                // A partial window is still useful: write it before the final
-                // report so the control plane sees the packets counted so far.
-                // Shutdown must never turn a clean exit into a non-zero one.
-                if let Err(error) = self.apply.flush_pending() {
-                    log::warn!("cannot flush the open windows on shutdown: {error:#}");
-                }
                 self.final_report().await;
                 if let Err(error) = self.spool.flush() {
                     log::warn!("cannot fsync the spool on shutdown: {error:#}");
                 }
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                // The process exits non-zero, but the windows the data plane
+                // just flushed must still reach the spool before it is dropped.
+                if let Err(error) = self.spool.flush() {
+                    log::warn!("cannot fsync the spool before an error exit: {error:#}");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Final data-plane drain and flush; the exit summary is logged here
+    /// because the loop now owns the shutdown of the data plane.
+    fn shutdown_data_plane(&mut self) {
+        match self.apply.shutdown() {
+            Ok(summary) => {
+                log::info!("{}", summary.stats_line());
+                self.exit_summary = Some(summary);
+            }
+            Err(error) => log::warn!("cannot flush the data plane on shutdown: {error:#}"),
         }
     }
 
@@ -423,12 +451,18 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         if let Some(stop) = self.stop_reporting.take() {
             let _ = stop.send(true);
         }
-        let Some(handle) = self.reporter.take() else {
+        let Some(mut handle) = self.reporter.take() else {
             return;
         };
-        match tokio::time::timeout(REPORTER_STOP_DEADLINE, handle).await {
+        match tokio::time::timeout(REPORTER_STOP_DEADLINE, &mut handle).await {
             Ok(_) => {}
-            Err(_) => log::warn!("reporter task did not stop within {REPORTER_STOP_DEADLINE:?}"),
+            Err(_) => {
+                log::warn!("reporter task did not stop within {REPORTER_STOP_DEADLINE:?}");
+                // No writes may race the final flush: cancel the task instead
+                // of leaving it behind.
+                handle.abort();
+                let _ = handle.await;
+            }
         }
     }
 

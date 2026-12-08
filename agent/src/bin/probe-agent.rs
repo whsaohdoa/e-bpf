@@ -33,7 +33,7 @@ use agent::{
     agent_loop::{AgentConfig, AgentLoop},
     client::tonic::{ClientConfig, TonicClient},
     clock::ClockOffset,
-    driver::{AttachedProbe, DataPlane},
+    driver::AttachedProbe,
     report::{MAX_BATCH_BYTES, MAX_SAMPLES_PER_WINDOW, MAX_WINDOW_WIRE_BYTES, ReportSink},
     spool::{
         DEFAULT_MAX_BYTES, DEFAULT_MAX_WINDOWS, DEFAULT_RESERVE_BYTES, DiskSpool, MemorySpool,
@@ -502,6 +502,11 @@ async fn run(opt: Opt) -> Result<()> {
         .with_clock(report_clock);
 
     let result = agent.run(shutdown_signal()).await;
+    // The loop shut the data plane down itself before its final report, so the
+    // exit summary is already available and nothing else may write windows.
+    if let Some(summary) = agent.exit_summary() {
+        log::info!("{}", summary.stats_line());
+    }
     let applied_version = agent.applied_version();
     let applied_sha256 = agent.applied_sha256().to_vec();
     let mut attached = agent.into_apply();
@@ -532,12 +537,6 @@ async fn run(opt: Opt) -> Result<()> {
         log::info!("no control-plane configuration was applied; {APPLIED_FILE} left untouched");
     }
 
-    // `run` already flushed the open windows before its final report; this is
-    // the idempotent second half, so the summary counts every row once.
-    match attached.shutdown() {
-        Ok(summary) => log::info!("{}", summary.stats_line()),
-        Err(error) => log::warn!("cannot flush the data path on shutdown: {error:#}"),
-    }
     attached.into_probe().detach();
 
     result.map_err(|error| anyhow!("agent loop stopped: {error}"))
