@@ -17,6 +17,7 @@ import io.probe.control.agent.v2.GetConfigRequest;
 import io.probe.control.agent.v2.GetConfigResponse;
 import io.probe.control.agent.v2.GetCursorRequest;
 import io.probe.control.agent.v2.RegisterRequest;
+import io.probe.control.agent.v2.RegisterResponse;
 import io.probe.control.agent.v2.ReportWindowsRequest;
 import io.probe.control.agent.v2.Sample;
 import io.probe.control.agent.v2.WindowReport;
@@ -33,9 +34,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * Failure contract of the agent-facing control plane (plan T3.3, design §5 and §6).
  *
  * <p>Every assertion pins both halves of the protocol: the gRPC status code and the
- * {@code x-error-code} trailer. The transport-level oversized-message case is expected to carry no
- * error-code trailer at all, because the netty codec rejects the request before any application
- * interceptor runs.
+ * {@code x-error-code} trailer. Oversized non-report requests are rejected by the service itself
+ * ({@code RESOURCE_EXHAUSTED}/{@code request.too_large}, no retry hint), while a request above the
+ * 4 MiB transport cap carries no error-code trailer at all: the netty codec rejects it before any
+ * application interceptor runs (D-G).
  */
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
@@ -166,7 +168,9 @@ class AgentControlErrorTest {
     void oversizedReportRequestIsRejectedByTheTransport() {
         // The server caps inbound messages at 4 MiB (application.yml); 5 samples of 900 KiB push
         // the encoded request over that limit, so the netty codec answers RESOURCE_EXHAUSTED
-        // without ever invoking the service or the application interceptors.
+        // without ever invoking the service or the application interceptors. This is the D-G
+        // contract: the 4 MiB ceiling is enforced by the codec, so the control plane deliberately
+        // emits no business error code for it.
         String fiveTuple = "x".repeat(900_000);
         WindowReport.Builder window = WindowReport.newBuilder()
                 .setWindowId(1)
@@ -189,6 +193,39 @@ class AgentControlErrorTest {
         assertThat(TestFixtures.errorCode(failure))
                 .as("transport rejections carry no application error code")
                 .isNull();
+    }
+
+    @Test
+    void oversizedNonReportRequestIsRejectedWithBusinessCode() {
+        // 2 MiB is above the 1 MiB business cap but below the 4 MiB transport cap, so the codec
+        // delivers the message and the service answers with the contract code (contract 2.7).
+        RegisterRequest request = RegisterRequest.newBuilder()
+                .setMachineId("x".repeat(2 * 1024 * 1024))
+                .build();
+        assertThat(request.getSerializedSize()).isGreaterThan(AgentControlService.MAX_REQUEST_BYTES);
+
+        Throwable thrown = catchThrowable(() -> stub.register(request));
+
+        assertError(thrown, Status.Code.RESOURCE_EXHAUSTED, "request.too_large");
+        assertThat(((StatusRuntimeException) thrown).getTrailers()
+                .get(RequestIdInterceptor.RETRY_AFTER_MS_KEY))
+                .as("request.too_large is not retryable and carries no hint")
+                .isNull();
+    }
+
+    @Test
+    void requestAtExactlyOneMiBPassesTheSizeGate() {
+        // The guard compares with '>' so exactly 1 MiB must still reach business logic. Padding
+        // machine_id is deliberate: it is the only field large enough to hit the byte boundary
+        // exactly, and this test is about the boundary, not the documented 1..128 char range.
+        RegisterRequest request = RegisterRequest.newBuilder()
+                .setMachineId("x".repeat(1_048_572))
+                .build();
+        assertThat(request.getSerializedSize()).isEqualTo(AgentControlService.MAX_REQUEST_BYTES);
+
+        RegisterResponse response = stub.register(request);
+
+        assertThat(response.getMachineId()).hasSize(1_048_572);
     }
 
     @Test

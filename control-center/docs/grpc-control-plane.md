@@ -507,7 +507,7 @@ else  → GetConfigResponse{up_to_date:false,
 ### 6.5 ReportWindows
 
 ```
-0) 批级校验：windows 数 > 1000 → RESOURCE_EXHAUSTED / report.batch_too_large（4 MiB 由 `inbound.message.max-size` 拦）
+0) 批级校验：windows 数 > 1000 → RESOURCE_EXHAUSTED / report.batch_too_large（4 MiB 字节上限由 `inbound.message.max-size` 在 codec 层强制，被拒时是裸 RESOURCE_EXHAUSTED、无 x-error-code，不是本码）
    任一 window.window_id <= 0 或 window_ms <= 0 → INVALID_ARGUMENT / report.malformed（整批不落）
    批内 window_id 非严格递增 → INVALID_ARGUMENT / report.malformed
 1) cursor = SELECT COALESCE(max(window_id), 0) FROM control.report_window WHERE agent_id=?
