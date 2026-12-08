@@ -2,7 +2,7 @@
 
 > 本文件是**计划**，不是状态。当前进度以 [`docs/STATUS.md`](../../docs/STATUS.md) 为准；控制面 gRPC 服务端的历史计划见 [`plan-control-plane-impl.md`](plan-control-plane-impl.md)。本计划不修改生产代码、不更新 backlog 状态，评审通过后再拆 issue。
 >
-> 基线：2026-12-09，分支 `feat/e8-6-docs`（`d96bb29` 之后，ahead origin/main 3）。
+> 基线：2026-12-09，`origin/main` `f788e2a`（#22 proto v2 已合并）；错误码边界 P0/P1（WP0b）并入本计划。
 > 范围：`cc-control` 控制面与 agent 通道——上报维度、查询、Watch、样本保留、观测与 CI，以及 agent 侧破坏性 proto v2（见 [plan-proto-v2.md](plan-proto-v2.md)；无旧 agent 兼容）。
 > 不含：`cc-mgmt`/`cc-web` 管理面（该部分另行计划）；agent 注册/证书签发、内部服务身份/鉴权、E6 规则匹配、Rust 数据面、TLS 改造、多副本/HA 也不在本计划。
 > 边界：本计划的 `/internal/v1/traffic/*` 是控制面查询契约，未来由管理面消费；本期沿用 compose loopback / k3d netpol 的网络隔离，不新增认证（风险 R7、开放问题 Q3）。
@@ -12,9 +12,9 @@
 
 ## 0. 结论（一页）
 
-**现状**：agent 通道（E8/E10）已端到端可用；控制面仍有五个缺口：`control.report` 只存 32B `key_hash`，无法按 action/rule/dst_port/src_prefix 查询（精确五元组不在本期范围）；`Watch` 返回 `UNIMPLEMENTED`；`report_sample` 无 TTL/分区；无控制面指标与 readiness；CI 只编译不跑 PG 集成。
+**现状**：agent 通道（E8/E10）已端到端可用；控制面仍有五个能力缺口：`control.report` 只存 32B `key_hash`，无法按 action/rule/dst_port/src_prefix 查询（精确五元组不在本期范围）；`Watch` 返回 `UNIMPLEMENTED`；`report_sample` 无 TTL/分区；无控制面指标与 readiness；CI 只编译不跑 PG 集成。另有两处错误码缺口：`request.too_large` 未实现，`report.batch_too_large` 只有窗数维度（4 MiB 由 codec 拦截、无业务码），`server.error` 无单测——P0/P1 见 WP0b。
 
-**规模**：5 个工作包，**27 人日**（BE 15.5 / QA+CI 7.5 / Rust 4.0），2 BE + 0.5 QA 约 **4 周**；只有 1 BE 时约 6 周。其中 proto 破坏性 v2 单独 12 人日，见 [plan-proto-v2.md](plan-proto-v2.md)。
+**规模**：6 个工作包，**28 人日**（BE 16.0 / QA+CI 8.0 / Rust 4.0），2 BE + 0.5 QA 约 **4 周**；只有 1 BE 时约 6 周。其中 proto 破坏性 v2 单独 12 人日，见 [plan-proto-v2.md](plan-proto-v2.md)。
 
 **交付边界**：
 
@@ -22,7 +22,7 @@
 - **不承诺 G3-E2E**：真实 8080 拦截原因/规则 ID 依赖 E6，验收标 `E6-DEPENDENT`，由 PO 签字豁免；
 - **破坏性 proto v2**：无旧 agent 部署，删除 v1 兼容层；`key_hash` 保留为不透明标识，`config_version` 窗口级；control 与 agent 必须成对部署，回滚整体回退。
 
-**开工前最需要定**：proto v2 字段/窗口语义（D-A，见 v2 计划 §4）、查询 API 本期是否加认证（D-B）、Watch 是否本期做（D-C）、样本保留 30 天是否足够（D-D）。
+**开工前最需要定**：proto v2 字段/窗口语义（D-A，见 v2 计划 §4）、查询 API 本期是否加认证（D-B）、Watch 是否本期做（D-C）、样本保留 30 天是否足够（D-D）、4 MiB 批上限的业务码口径（D-G）。
 
 ---
 
@@ -65,6 +65,7 @@
 | 保留 | `report_sample` 无 TTL/分区；8.64M 样本/天/agent ≈1.3GB/天 | 无清理、无容量监控 |
 | 可观测 | 无 Micrometer registry、无统一 request_id、readiness 只覆盖 DB | 指标/日志/readiness 不全 |
 | CI | `control-center.yml` 仅 `mvn package`；PG IT 被 `CC_IT_PG` 跳过 | 无 PG service job，集成测试实际不跑 |
+| 错误矩阵 | v2 契约 §2/:119-124、§5.11/:967-980 要求 `request.too_large`（>1 MiB 非上报消息）与 `report.batch_too_large`（>1000 窗或 >4 MiB）；服务端只实现窗数维度（`AgentControlService.java:233-236`），`request.too_large` 不存在，>4 MiB 由 codec 拒成裸 `RESOURCE_EXHAUSTED`，`server.error` 无独立单测 | WP0b：P0-1 实现 1 MiB 业务校验；P0-2 按 D-G 对齐 4 MiB 口径；P1-1 补 `server.error` 单测 |
 
 ---
 
@@ -78,6 +79,7 @@
 | D-D | 样本保留策略 | `report_sample` 按天分区，保留 30 天，每日 03:00 UTC drop；dev 默认 dry-run | 单表无 TTL，容量按天增长 |
 | D-E | G3 口径 | 拆 G3-CC（本期）与 G3-E2E（blocked on E6）；验收脚本标 `E6-DEPENDENT` | 否则计划无法诚实承诺 G3 |
 | D-F | TopN 维度 | rule/action/dst_port/src_prefix；family/direction 作为过滤 | 覆盖验收所需，避免无边界聚合 |
+| D-G | 4 MiB 批上限的错误码口径 | **保持两侧 codec 4 MiB（契约 v2 :123），超 4 MiB 由传输层返回裸 `RESOURCE_EXHAUSTED`（无 `x-error-code`）；契约 §2/:119-120 与 §5.11/:976 措辞改为“字节上限由传输层强制，业务码只覆盖窗数维度”；服务端不引入 interceptor** | 合规 agent 自身 4 MiB 上限（`agent/src/report.rs:46`）不会触发；interceptor 改写 codec 异常依赖 grpc-java 内部行为，不可靠；备选是服务端 inbound 提到 8 MiB + 业务校验 4 MiB，能产码但放大单连接内存且要改契约（+1 人日） |
 
 ---
 
@@ -108,6 +110,17 @@ cc-control
 proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 校验/迁移/查询适配，统一在 [plan-proto-v2.md](plan-proto-v2.md) §6 的 WP0–WP5 执行（12 人日，替代原 WP0 任务 1 与 WP1 的 5.5 人日）。本文件不再重复字段表，避免两处漂移；本文件剩余工作包从 WP2 开始。
 
 **依赖**：proto v2 的 WP3（control 落库）完成。
+
+### WP0b 错误码边界补齐（1.0，可插队）
+
+**任务**
+1. **P0-1 `request.too_large`**：`register`/`heartbeat`/`getConfig`/`ackConfig`/`getCursor`/`watch` 入口校验 `request.getSerializedSize() > 1 MiB` → `AgentRpcException(RESOURCE_EXHAUSTED, "request.too_large", …)`，不带 `x-retry-after`（[grpc-control-plane.md:277](grpc-control-plane.md)）；单测覆盖 2 MiB `Register` 与恰 1 MiB 边界。
+2. **P0-2 4 MiB 口径（D-G）**：按推荐方案只改文档/契约措辞（v2 §2、§5.11 表；`grpc-control-plane.md:510` 已有“4 MiB 由 `inbound.message.max-size` 拦”的说明），服务端代码不动；保留 `AgentControlErrorTest.oversizedReportRequestIsRejectedByTheTransport`（:165-192）并加注释；若 D-G 改选备选，才改 `application.yml:81` 4MB→8MB + service 校验 + 重写该测试（+1 人日）。
+3. **P1-1 `server.error` 单测**：新增 `AgentErrorHandlerTest`：`AgentRpcException` → status + `x-error-code` + 按提示/非提示的 retry-after；`StatusException` 原样透传；`RuntimeException` → INTERNAL + `server.error`，描述固定 `internal server error`（不泄漏异常消息）。实现见 `AgentErrorHandler.java:25-52`。
+4. **P1-2 身份错误用例**：`AgentIdentityTest:139-170` 已覆盖 `identity_mismatch`（PERMISSION_DENIED）与 `revoked`（FAILED_PRECONDITION），勾选完成、不新增。
+
+**DoD**：1 MiB 非上报消息稳定返回 `request.too_large`；4 MiB 行为与 D-G 一致且测试注释清楚；`server.error` 有独立单测；`mvn -pl app test` 绿。
+**依赖**：无（插队项）；D-G 措辞需契约 owner 确认。
 
 ### WP2 查询 API 与性能（4）
 
@@ -161,11 +174,12 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 | WP | 内容 | BE | QA/CI | Rust | 合计 |
 |---|---|---:|---:|---:|---:|
 | proto v2 | 契约/编码/映射/迁移（见 [plan-proto-v2.md](plan-proto-v2.md)） | 5.5 | 2.5 | 4.0 | 12.0 |
+| WP0b | 错误码边界（P0/P1，可插队） | 0.5 | 0.5 | – | 1.0 |
 | WP2 | 查询 API/性能 | 3 | 1 | – | 4 |
 | WP3 | Watch | 2.5 | 1 | – | 3.5 |
 | WP4 | 保留/分区 | 2.5 | 1 | – | 3.5 |
 | WP5 | 观测/CI/验收 | 2 | 2 | – | 4 |
-| **合计** | | **15.5** | **7.5** | **4.0** | **27** |
+| **合计** | | **16.0** | **8.0** | **4.0** | **28** |
 
 ---
 
@@ -255,6 +269,7 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 | A6 | 保留 | dry-run 只报告；drop 30 天前分区；查询跨分区无回归 |
 | A7 | 观测/readiness | 指标存在；DB/gRPC/watch readiness 正确 |
 | A8 | 契约/回归 | v2 两副本一致；全仓无 v1 proto 包名（`control.agent` 的 v1 命名空间，已被 v2 取代）；G1 P95≤3s；G2 写入语义不变 |
+| A9 | 错误矩阵 | 2 MiB `Register` → `RESOURCE_EXHAUSTED` + `request.too_large`（无 retry-after）；1001 窗 → `report.batch_too_large`；5×900KB（>4 MiB）批 → 传输层 `RESOURCE_EXHAUSTED` 且无 `x-error-code`（D-G）；`AgentErrorHandlerTest` 覆盖 `server.error`；身份错误证据见 `AgentIdentityTest` |
 
 ### 8.3 E6 与 G3 口径
 
@@ -338,7 +353,7 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 | `probe/docs/adr/0021-proto-v2.md` | 新增：破坏性 v2 字段/窗口语义/无 v1 兼容 |
 | `probe/docs/adr/0022-watch.md` | 新增：Watch 推送/回退/背压 |
 | `probe/docs/adr/0023-sample-retention.md` | 新增：分区/保留/维护窗口 |
-| `probe/docs/Control-Agent-API-v2.md` | 新增：v2 字段、Watch、迁移；v1 文档归档删除 |
+| `probe/docs/Control-Agent-API-v2.md` | 新增：v2 字段、Watch、迁移；v1 文档归档删除；§2/§5.11 的 4 MiB 措辞按 D-G 修订 |
 | `control-center/docs/plan-proto-v2.md` | 配套：proto 变更 WBS/字段/迁移/验收 |
 | `control-center/README.md` | §6“还没有的”更新：查询/Watch/保留/指标完成后勾选 |
 | `probe/docs/runbooks/retention.md` | 新增：dry-run/drop/回滚/容量 |
@@ -350,6 +365,7 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 
 ## 13. 立即行动（本周）
 
+0. **插队（0.5–1 人日）**：错误码边界 P0/P1（WP0b）——`request.too_large` 1 MiB 校验 + `AgentErrorHandlerTest`；确认 D-G 后改契约 §2/§5.11 措辞。
 1. 冻结破坏性 proto v2（[plan-proto-v2.md](plan-proto-v2.md) §4），写 `Control-Agent-API-v2.md` 与 ADR 0021；两份 proto 同步，`proto-check` 先绿。
 2. 落 v2 schema + Rust agent 字段映射（proto 计划 WP1）；编译与单测；全仓无 v1 引用。
 3. 落 `control-015-report-v2` + control 写入/校验；cutover 预检无旧 agent/无数据，dev 迁移演练。
@@ -369,3 +385,4 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 | Q4 | TopN 维度是否够（rule/action/dst_port/src_prefix）？是否需要 dst_addr family | 产品/后端 |
 | Q5 | 分区维护窗口与保留旧表一版的期限 | 运维 |
 | Q6 | G3-CC 合成数据的 action/reason/rule 取值由谁提供 | 产品/E6 owner |
+| Q7 | D-G：4 MiB 字节上限坚持“传输层强制”（推荐，0 代码）还是改 8 MiB codec 换业务码（+1 人日、要改 v2 §2）？ | 契约 owner + PO |
