@@ -219,6 +219,11 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
   `PASS report_window=3 report=14 report_sample=14`、`env-down` 无残留，**S2 由本次实跑验证通过**。
   另：被取消的 46918498686 暴露出 cc-java 的 `mvn` 会因网络无超时挂起 29 分钟（`-ntp` 吞掉下载进度），
   已加 `timeout 600` 并去掉 `-ntp`，让日志能看出卡在哪个 artifact。
+- **2026-12-09 更新（E8-5 合入 main 后）**：`e10.yml` 在 main 的 `workflow_dispatch` run 48106659294
+  全绿——L2 四步与 L3 均 success，L3 输出 `PASS report_window=5 report=423 report_sample=23
+  truncated=PASS`（0 orphan / 0 mismatched），CI 渲染的 k3d 真机链路已覆盖 E8-5 的样本上报改动
+  （12-02 的 `report_sample=14` 发生在 E8-5 之前）；push 档 48100785371 与 PR #20 档 48099643522
+  同样 success。证据细节见 `verification/REPORT-e8.md` §2.5。
 
 ## 9. 回归与预存在故障
 
