@@ -186,3 +186,14 @@ CREATE TABLE control.config_ack (
     PRIMARY KEY (agent_id, version)
 );
 --rollback DROP TABLE control.config_ack;
+
+--changeset train0:control-011-report-sample-key-hash-check
+-- control-009 created report_sample without the 32-byte key_hash CHECK that control.report
+-- already carries. A sample row can therefore be stored with a key shape no aggregate can
+-- ever join to (E10 step 4 reconciles report_sample against report by key_hash), and nothing
+-- at runtime recomputes the hash -- the contract stores it as sent. Add the same constraint
+-- to the sample table so malformed rows fail at the schema boundary. Rollback drops it; the
+-- constraint is additive and no existing row can violate it (Train 0 has no pre-E8 rows).
+ALTER TABLE control.report_sample
+    ADD CONSTRAINT report_sample_key_hash_32b CHECK (octet_length(key_hash) = 32);
+--rollback ALTER TABLE control.report_sample DROP CONSTRAINT report_sample_key_hash_32b;

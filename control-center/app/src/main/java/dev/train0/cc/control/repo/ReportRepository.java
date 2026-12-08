@@ -70,7 +70,15 @@ public class ReportRepository {
         List<Long> rejectedWindowIds = new ArrayList<>();
         long highestWindowId = 0;
         for (WindowPayload window : windows) {
-            if (window.windowId() + WINDOW_RETENTION < cursor) {
+            // "More than WINDOW_RETENTION behind the cursor" must not be written as
+            // `windowId + WINDOW_RETENTION < cursor`: since E8-4 a window id is
+            // `boot_epoch << 40 | mono_window` and can reach 2^63-1, so the addition
+            // overflows to a negative value and would reject fresh windows. Compare
+            // against the saturating lower bound instead (contract §5.5.1). The
+            // cursor is never negative (`coalesce(max(window_id), 0)`), so the
+            // subtraction itself cannot overflow below zero.
+            long oldestRetained = cursor > WINDOW_RETENTION ? cursor - WINDOW_RETENTION : 0L;
+            if (window.windowId() < oldestRetained) {
                 rejectedWindowIds.add(window.windowId());
                 continue;
             }
