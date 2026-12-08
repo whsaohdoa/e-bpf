@@ -23,8 +23,10 @@ pub mod client;
 pub mod clock;
 pub mod config;
 pub mod driver;
+pub mod epoch;
 pub mod error;
 pub mod keyhash;
+pub mod reconcile;
 pub mod report;
 pub mod spool;
 

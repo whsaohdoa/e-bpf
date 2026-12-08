@@ -26,18 +26,23 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use agent::{
     agent_loop::{AgentConfig, AgentLoop},
-    client::tonic::{ClientConfig, TonicClient},
+    client::{
+        ControlClient,
+        tonic::{ClientConfig, TonicClient},
+    },
     clock::ClockOffset,
-    driver::{AttachedProbe, DataPlane},
+    driver::AttachedProbe,
+    epoch::{self, EpochInputs, EpochState, EpochStateMeta},
+    pb,
     report::{MAX_BATCH_BYTES, MAX_SAMPLES_PER_WINDOW, MAX_WINDOW_WIRE_BYTES, ReportSink},
     spool::{
-        DEFAULT_MAX_BYTES, DEFAULT_MAX_WINDOWS, DEFAULT_RESERVE_BYTES, DiskSpool, MemorySpool,
-        Overflow, Spool, SpoolConfig,
+        DEFAULT_MAX_BYTES, DEFAULT_MAX_WINDOWS, DEFAULT_RESERVE_BYTES, DiskSpool, LegacyPolicy,
+        MemorySpool, Overflow, Spool, SpoolConfig, SpoolIdentity, scan_max_epoch,
     },
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -65,6 +70,17 @@ const BOOTSTRAP_IPV6_PREFIX_LEN: u8 = 64;
 
 /// File the binary writes after a graceful stop, next to `--state-dir`.
 const APPLIED_FILE: &str = "applied.json";
+
+/// Total time the startup may spend asking the control plane for its cursor.
+///
+/// This probe only runs when the persisted epoch cannot answer (first start, or
+/// a reboot); it is bounded so a dead control plane never delays the data path
+/// by more than the epoch bootstrap budget.
+const CURSOR_PROBE_BUDGET: Duration = Duration::from_secs(5);
+/// Attempts of the cursor probe (each attempt is Register + GetCursor).
+const CURSOR_PROBE_ATTEMPTS: usize = 2;
+/// Pause between cursor probe attempts.
+const CURSOR_PROBE_GAP: Duration = Duration::from_secs(1);
 
 /// Command line.  Every flag also reads `PROBE_AGENT_<FLAG>` so a systemd unit
 /// can keep secrets out of `ps`.
@@ -240,6 +256,18 @@ struct Opt {
         value_name = "drop-newest|drop-oldest"
     )]
     spool_overflow: SpoolOverflow,
+
+    /// What to do with spool windows written before E8-4 (their header carries
+    /// no boot epoch).  `claim` delivers them unchanged at startup (default);
+    /// `quarantine` moves them to `<spool-dir>/quarantine/` instead.
+    #[arg(
+        long,
+        env = "PROBE_AGENT_SPOOL_LEGACY",
+        default_value_t = SpoolLegacy::Claim,
+        value_enum,
+        value_name = "claim|quarantine"
+    )]
+    spool_legacy: SpoolLegacy,
 }
 
 /// `--spool`: which backing store the sink commits to.
@@ -277,6 +305,24 @@ impl ReportSamples {
     }
 }
 
+/// `--spool-legacy`: what to do with windows written before E8-4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SpoolLegacy {
+    /// Deliver windows written before E8-4 unchanged (default).
+    Claim,
+    /// Move windows written before E8-4 to `<spool-dir>/quarantine/`.
+    Quarantine,
+}
+
+impl SpoolLegacy {
+    fn policy(self) -> LegacyPolicy {
+        match self {
+            Self::Claim => LegacyPolicy::Claim,
+            Self::Quarantine => LegacyPolicy::Quarantine,
+        }
+    }
+}
+
 /// The validated command line: paths turned into bytes, defaults resolved.
 struct Settings {
     iface: String,
@@ -300,6 +346,7 @@ struct Settings {
     spool_max_windows: usize,
     spool_reserve_bytes: u64,
     spool_overflow: SpoolOverflow,
+    spool_legacy: LegacyPolicy,
 }
 
 impl Opt {
@@ -388,6 +435,7 @@ impl Opt {
             spool_max_windows: self.spool_max_windows,
             spool_reserve_bytes: self.spool_reserve_bytes,
             spool_overflow: self.spool_overflow,
+            spool_legacy: self.spool_legacy.policy(),
         })
     }
 }
@@ -460,14 +508,28 @@ async fn run(opt: Opt) -> Result<()> {
     // The report sink speaks the control plane's timestamps (unix nanos).
     let report_clock = ClockOffset::sample().context("sample the clock offset for reports")?;
 
-    // `boot_id` names this process; the spool stores it so a later run can tell
-    // windows committed by another boot apart (§6.4 #2, full isolation is E8-4).
+    // `boot_id` names this process; Register sends it so the control plane can
+    // tell sessions apart.  The spool is keyed by the *boot epoch* instead
+    // (§6.4 #2, E8-4), which is persisted before anything can be written.
     let agent_config = AgentConfig::new(settings.machine_id.clone(), env!("CARGO_PKG_VERSION"));
-    let spool = open_spool(&settings, &agent_config.boot_id)?;
+    let boot = bootstrap_epoch(&settings, &agent_config).await?;
+    log::info!(
+        "boot epoch {} (os boot id {}); register boot id {} is per-process only",
+        boot.epoch,
+        boot.os_boot_id.as_deref().unwrap_or("<unreadable>"),
+        agent_config.boot_id
+    );
+    let spool = open_spool(&settings, &boot)?;
 
     let options = settings.probe_options(clock);
-    let (sink, agg_sink, sample_sink) =
-        build_sinks(&settings, &options, &report_clock, clock, spool.clone())?;
+    let (sink, agg_sink, sample_sink) = build_sinks(
+        &settings,
+        &options,
+        &report_clock,
+        clock,
+        spool.clone(),
+        boot.epoch,
+    )?;
 
     log::info!(
         "attaching the XDP program to '{}' with the bootstrap configuration \
@@ -502,6 +564,11 @@ async fn run(opt: Opt) -> Result<()> {
         .with_clock(report_clock);
 
     let result = agent.run(shutdown_signal()).await;
+    // The loop shut the data plane down itself before its final report, so the
+    // exit summary is already available and nothing else may write windows.
+    if let Some(summary) = agent.exit_summary() {
+        log::info!("{}", summary.stats_line());
+    }
     let applied_version = agent.applied_version();
     let applied_sha256 = agent.applied_sha256().to_vec();
     let mut attached = agent.into_apply();
@@ -532,12 +599,6 @@ async fn run(opt: Opt) -> Result<()> {
         log::info!("no control-plane configuration was applied; {APPLIED_FILE} left untouched");
     }
 
-    // `run` already flushed the open windows before its final report; this is
-    // the idempotent second half, so the summary counts every row once.
-    match attached.shutdown() {
-        Ok(summary) => log::info!("{}", summary.stats_line()),
-        Err(error) => log::warn!("cannot flush the data path on shutdown: {error:#}"),
-    }
     attached.into_probe().detach();
 
     result.map_err(|error| anyhow!("agent loop stopped: {error}"))
@@ -564,13 +625,15 @@ fn build_sinks(
     report_clock: &ClockOffset,
     clock: Clock,
     spool: Arc<dyn Spool>,
+    epoch: u64,
 ) -> Result<Sinks> {
     let report = ReportSink::new(*report_clock, settings.window_ns, spool)
         .with_limits(
             settings.max_samples_per_window,
             settings.report_max_window_bytes,
         )
-        .expect_samples(settings.report_samples);
+        .expect_samples(settings.report_samples)
+        .with_epoch(epoch);
     let samples: Box<dyn SampleSink + Send> = if settings.report_samples {
         Box::new(report.clone())
     } else {
@@ -614,7 +677,7 @@ fn build_sinks(
 /// A `disk` spool that cannot be created, found writable or scanned is a hard
 /// error (§6.3 #8): silently degrading to memory would make the agent claim
 /// durability it does not have.
-fn open_spool(settings: &Settings, boot_id: &str) -> Result<Arc<dyn Spool>> {
+fn open_spool(settings: &Settings, boot: &BootEpoch) -> Result<Arc<dyn Spool>> {
     match settings.spool {
         SpoolKind::Memory => {
             log::warn!("using the in-memory spool: windows do not survive a restart");
@@ -630,8 +693,10 @@ fn open_spool(settings: &Settings, boot_id: &str) -> Result<Arc<dyn Spool>> {
                     SpoolOverflow::DropNewest => Overflow::DropNewest,
                     SpoolOverflow::DropOldest => Overflow::DropOldest,
                 },
+                legacy: settings.spool_legacy,
             };
-            let spool = DiskSpool::open(config, boot_id).with_context(|| {
+            let identity = SpoolIdentity::new(boot.os_boot_id.as_deref(), boot.epoch);
+            let spool = DiskSpool::open(config, identity).with_context(|| {
                 format!("open the window spool at {}", settings.spool_dir.display())
             })?;
             let stats = spool.stats();
@@ -646,6 +711,146 @@ fn open_spool(settings: &Settings, boot_id: &str) -> Result<Arc<dyn Spool>> {
             Ok(Arc::new(spool))
         }
     }
+}
+
+/// The boot epoch this run writes windows under, plus the OS boot id it was
+/// resolved from (kept so the spool can compute its boot hash).
+struct BootEpoch {
+    os_boot_id: Option<String>,
+    epoch: u64,
+}
+
+/// Resolves and persists the boot epoch before the data path is attached
+/// (E8-4 §4.3).
+///
+/// Order matters and is fail-closed:
+///
+/// 1. read the OS boot id and the persisted `epoch.json`; an unreadable value
+///    (`0`, out of range) is an error, not a reason to guess;
+/// 2. read the highest epoch present in the spool headers;
+/// 3. ask the control plane for its cursor only when the local state cannot
+///    answer (first start, or the host rebooted), bounded in time and treated
+///    as "offline" on failure;
+/// 4. resolve the epoch; with no hint at all the agent refuses to start rather
+///    than invent an epoch that would merge two boots;
+/// 5. persist it atomically before the spool is opened.
+async fn bootstrap_epoch(settings: &Settings, cfg: &AgentConfig) -> Result<BootEpoch> {
+    let os_boot_id = epoch::read_os_boot_id();
+    let state = epoch::read_epoch_state(&settings.state_dir);
+    if let Some(state) = state.as_ref() {
+        epoch::validate_epoch_state(state).map_err(|message| anyhow!("{message}"))?;
+    }
+    let reuses_state =
+        epoch::reuses_state(state.as_ref(), os_boot_id.as_deref(), &settings.machine_id);
+    if reuses_state {
+        log::info!(
+            "resuming boot epoch {} from {}",
+            state.as_ref().map(|state| state.epoch).unwrap_or_default(),
+            settings.state_dir.join(epoch::EPOCH_STATE_FILE).display()
+        );
+    }
+    let cursor = if reuses_state {
+        None
+    } else {
+        probe_cursor(settings, cfg).await
+    };
+    let spool_max_epoch = scan_max_epoch(&settings.spool_dir).with_context(|| {
+        format!(
+            "read the boot epochs of the spool at {}",
+            settings.spool_dir.display()
+        )
+    })?;
+    let epoch = epoch::resolve_epoch(&EpochInputs {
+        state: state.as_ref(),
+        current_os_boot_id: os_boot_id.as_deref(),
+        machine_id: &settings.machine_id,
+        cursor,
+        spool_max_epoch,
+    })
+    .map_err(|error| anyhow!("{error}"))?;
+
+    let state_file = settings.state_dir.join(epoch::EPOCH_STATE_FILE);
+    let new_state = EpochState::new(
+        EpochStateMeta {
+            machine_id: &settings.machine_id,
+            os_boot_id: os_boot_id.as_deref(),
+        },
+        epoch,
+    );
+    epoch::write_epoch_state(&settings.state_dir, &new_state)
+        .with_context(|| format!("persist the boot epoch to {}", state_file.display()))?;
+    log::info!("boot epoch {epoch} persisted to {}", state_file.display());
+    Ok(BootEpoch { os_boot_id, epoch })
+}
+
+/// Asks the control plane for its cursor during the epoch bootstrap.
+///
+/// Returns `None` when the control plane cannot be reached within the budget:
+/// the caller then resolves the epoch from local hints only, and an agent with
+/// no local hint and no network fails closed (which is the point of D9).
+async fn probe_cursor(settings: &Settings, cfg: &AgentConfig) -> Option<u64> {
+    let deadline = tokio::time::Instant::now() + CURSOR_PROBE_BUDGET;
+    for attempt in 1..=CURSOR_PROBE_ATTEMPTS {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, probe_cursor_once(settings, cfg)).await {
+            Ok(Ok(cursor)) => {
+                log::info!("control plane reachable; it last acknowledged window {cursor}");
+                return Some(cursor);
+            }
+            Ok(Err(error)) => {
+                log::warn!("cursor probe attempt {attempt} failed: {error}");
+            }
+            Err(_) => {
+                log::warn!(
+                    "cursor probe exceeded its {:?} budget; treating the control plane as offline",
+                    CURSOR_PROBE_BUDGET
+                );
+                break;
+            }
+        }
+        if attempt < CURSOR_PROBE_ATTEMPTS {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep(remaining.min(CURSOR_PROBE_GAP)).await;
+        }
+    }
+    log::warn!(
+        "control plane unreachable during the boot epoch bootstrap; \
+         resolving the epoch from local state only"
+    );
+    None
+}
+
+/// One Register + GetCursor round trip of the epoch bootstrap.
+///
+/// The registration is idempotent (§5.1); `boot_id` is the same per-process
+/// random value the loop will send, and is informational only.
+async fn probe_cursor_once(settings: &Settings, cfg: &AgentConfig) -> Result<u64, String> {
+    let client = TonicClient::connect(&ClientConfig::new(
+        settings.endpoint.clone(),
+        settings.ca_pem.clone(),
+        settings.cert_pem.clone(),
+        settings.key_pem.clone(),
+    ))
+    .map_err(|error| format!("connect {error}"))?;
+    let response = client
+        .register(pb::RegisterRequest {
+            machine_id: cfg.machine_id.clone(),
+            agent_version: cfg.agent_version.clone(),
+            boot_id: cfg.boot_id.clone(),
+            capabilities: Some(cfg.capabilities.clone()),
+        })
+        .await
+        .map_err(|error| format!("register {error}"))?;
+    if response.status == pb::AgentStatus::Revoked as i32 {
+        return Err(format!("agent {} is revoked", response.agent_id));
+    }
+    let cursor = client
+        .get_cursor(pb::GetCursorRequest {})
+        .await
+        .map_err(|error| format!("get cursor {error}"))?;
+    Ok(cursor.last_window_id.unwrap_or(0))
 }
 
 /// Waits for SIGINT or SIGTERM and logs which one arrived.

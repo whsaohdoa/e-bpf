@@ -18,7 +18,7 @@ use agent::{
     client::tonic::TonicClient,
     mock::{MockConfig, MockControl, MockHandle, RecordingApply, wait_for, window_report},
     pb,
-    spool::{CommitOutcome, DiskSpool, Overflow, Spool, SpoolConfig},
+    spool::{CommitOutcome, DiskSpool, LegacyPolicy, Overflow, Spool, SpoolConfig, SpoolIdentity},
 };
 use prost::Message as _;
 
@@ -151,6 +151,7 @@ fn byte_quota(max_bytes: u64) -> SpoolConfig {
         max_windows: 100,
         reserve_bytes: 4_096,
         overflow: Overflow::DropNewest,
+        legacy: LegacyPolicy::Claim,
     }
 }
 
@@ -168,8 +169,12 @@ async fn tiny_window_quota_keeps_the_oldest_window_and_tombstones_the_newest() -
         max_bytes: 1 << 20,
         reserve_bytes: 4_096,
         overflow: Overflow::DropNewest,
+        legacy: LegacyPolicy::Claim,
     };
-    let spool = Arc::new(DiskSpool::open(config, "boot-a")?);
+    let spool = Arc::new(DiskSpool::open(
+        config,
+        SpoolIdentity::new(Some("boot-a"), 1),
+    )?);
 
     // Committed before the reporter starts so the quota outcome is deterministic:
     // the reporter polls every 100ms and may delete window 1 after an ack.
@@ -246,7 +251,10 @@ async fn tiny_byte_quota_degrades_to_tombstone_and_still_reports() -> anyhow::Re
     let max_bytes = agg_file_len(&first) + 64;
     let mut config = byte_quota(max_bytes);
     config.dir = dir.path().to_path_buf();
-    let spool = Arc::new(DiskSpool::open(config, "boot-a")?);
+    let spool = Arc::new(DiskSpool::open(
+        config,
+        SpoolIdentity::new(Some("boot-a"), 1),
+    )?);
 
     assert_eq!(
         spool.commit(&first, &[], false)?,
@@ -306,7 +314,7 @@ async fn samples_are_evicted_before_aggregates_when_space_runs_out() -> anyhow::
     let mut config = byte_quota(3_000);
     config.dir = dir.path().to_path_buf();
     config.reserve_bytes = 512;
-    let spool = DiskSpool::open(config, "boot-a")?;
+    let spool = DiskSpool::open(config, SpoolIdentity::new(Some("boot-a"), 1))?;
 
     // Identical windows keep filling the quota until one degrades.
     let mut committed = 0_usize;

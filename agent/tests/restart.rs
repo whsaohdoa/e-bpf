@@ -17,9 +17,13 @@ use std::{
 use agent::{
     agent_loop::{AgentConfig, AgentLoop, ReporterStats},
     client::{ControlClient, Rpc, tonic::TonicClient},
+    epoch::{
+        self as boot_epoch, EpochState, EpochStateMeta, read_epoch_state, resolve_epoch,
+        write_epoch_state,
+    },
     mock::{MockConfig, MockControl, MockHandle, RecordingApply, wait_for, window_report},
     pb,
-    spool::{CommitOutcome, DiskSpool, Spool, SpoolConfig},
+    spool::{CommitOutcome, DiskSpool, Spool, SpoolConfig, SpoolIdentity, scan_max_epoch},
 };
 use tonic::Status;
 
@@ -93,11 +97,15 @@ fn sample(key_hash: &[u8]) -> pb::Sample {
     }
 }
 
-/// A second "process" opens the same directory: `boot_id` is part of the
-/// persisted header, so a restart must pass the same value or the scan quarantines
-/// the windows as belonging to a previous boot (§4.4).
+/// A second "process" opens the same directory. The header records the boot
+/// hash (from `os_boot_id`) and the boot epoch: a restart that passes the same
+/// identity resumes, while a different identity quarantines the windows as
+/// belonging to a previous boot (§4.4).
 fn open_spool(dir: &Path) -> Arc<DiskSpool> {
-    Arc::new(DiskSpool::open(SpoolConfig::new(dir), "boot-a").expect("open the disk spool"))
+    Arc::new(
+        DiskSpool::open(SpoolConfig::new(dir), SpoolIdentity::new(Some("boot-a"), 1))
+            .expect("open the disk spool"),
+    )
 }
 
 type AgentTask = tokio::task::JoinHandle<anyhow::Result<()>>;
@@ -340,4 +348,79 @@ async fn two_runs_do_not_duplicate_a_window() -> anyhow::Result<()> {
     );
 
     stop(shutdown, task).await
+}
+
+/// E8-4 D9: the persisted epoch survives a restart, and a simulated reboot
+/// advances it instead of merging two boots into one window namespace.
+#[test]
+fn the_persisted_epoch_bumps_once_per_reboot_and_keeps_restarts_resuming() {
+    let dir = TempDir::new("restart-epoch");
+    let spool_dir = dir.path().join("spool");
+    let state_dir = dir.path().join("state");
+    let spool_config = || SpoolConfig::new(&spool_dir);
+
+    // Boot A: the very first start resolves epoch 1 and persists it.
+    let first = EpochState::new(
+        EpochStateMeta {
+            machine_id: "machine-1",
+            os_boot_id: Some("boot-a"),
+        },
+        1,
+    );
+    write_epoch_state(&state_dir, &first).expect("persist the first epoch");
+    let spool =
+        DiskSpool::open(spool_config(), SpoolIdentity::new(Some("boot-a"), 1)).expect("open spool");
+    spool
+        .commit(&window_with_aggregates(1, 1), &[], false)
+        .expect("commit");
+    drop(spool);
+
+    // A restart on the same boot: the state file answers, the epoch is reused
+    // and the windows are still the same boot's.
+    let persisted = read_epoch_state(&state_dir).expect("read the persisted epoch");
+    let resumed = resolve_epoch(&boot_epoch::EpochInputs {
+        state: Some(&persisted),
+        current_os_boot_id: Some("boot-a"),
+        machine_id: "machine-1",
+        cursor: None,
+        spool_max_epoch: scan_max_epoch(&spool_dir).expect("scan"),
+    })
+    .expect("resolve a restart");
+    assert_eq!(resumed, 1);
+    let spool = DiskSpool::open(spool_config(), SpoolIdentity::new(Some("boot-a"), resumed))
+        .expect("reopen the spool");
+    assert_eq!(
+        spool.stats().windows,
+        1,
+        "the same boot resumes its windows"
+    );
+    assert_eq!(spool.stats().quarantined_total, 0);
+    drop(spool);
+
+    // A simulated reboot: rewrite `epoch.json` with another `os_boot_id`, as the
+    // next bootstrap would after reading the new `/proc` boot id.
+    let rebooted = EpochState::new(
+        EpochStateMeta {
+            machine_id: "machine-1",
+            os_boot_id: Some("boot-b"),
+        },
+        2,
+    );
+    write_epoch_state(&state_dir, &rebooted).expect("persist the rebooted epoch");
+    let persisted = read_epoch_state(&state_dir).expect("read the rebooted epoch");
+    let next = resolve_epoch(&boot_epoch::EpochInputs {
+        state: Some(&persisted),
+        current_os_boot_id: Some("boot-b"),
+        machine_id: "machine-1",
+        cursor: None,
+        spool_max_epoch: scan_max_epoch(&spool_dir).expect("scan"),
+    })
+    .expect("resolve the reboot");
+    assert_eq!(next, 2, "a reboot keeps the epoch the bootstrap persisted");
+
+    // The windows of the previous boot are not claimed under the new epoch.
+    let spool = DiskSpool::open(spool_config(), SpoolIdentity::new(Some("boot-b"), next))
+        .expect("open the spool after the reboot");
+    assert_eq!(spool.stats().windows, 0);
+    assert_eq!(spool.stats().quarantined_total, 1);
 }

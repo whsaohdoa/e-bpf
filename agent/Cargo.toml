@@ -11,7 +11,7 @@ license.workspace = true
 # extra flag. A production build that must not link `rcgen` uses
 # `--no-default-features`, which also drops the `control-mock` binary.
 default = ["mock"]
-mock = ["dep:rcgen", "dep:serde"]
+mock = ["dep:rcgen"]
 
 [dependencies]
 # `probe::sink::AggSink` and `probe::aggregate::AggRecord` are the reporting
@@ -29,8 +29,9 @@ prost = { workspace = true }
 # Referenced by the generated code (`google.protobuf.Timestamp` fields).
 prost-types = { workspace = true }
 rcgen = { workspace = true, optional = true }
-# The `control-mock` binary reads its `--config` file as JSON.
-serde = { workspace = true, optional = true }
+# `epoch.json` (E8-4) is a stable on-disk document written outside the mock
+# feature, so serde is a normal dependency rather than a mock-only one.
+serde = { workspace = true }
 # `probe-agent` persists `applied.json`, so JSON is needed without `mock`.
 serde_json = { workspace = true }
 sha2 = { workspace = true }

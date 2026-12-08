@@ -59,7 +59,7 @@
 | D6 | 游标 | 控制面权威；启动/重连先 `GetCursor`；响应 `last_window_id` 推进删除；`rejected_windows` 逐窗删除并记缺口；`accepted+duplicates+rejected != n` 记告警但不越权删除 | `API:547,561`、`ReportRepository.java:114-141` |
 | D7 | 上报与数据面解耦 | 独立 `Reporter` task（own client handle + spool handle），主循环继续 heartbeat/config/pump；或 `main_loop` 内 select 发送 future 与 pump 定时器 | 现有 `send_batch().await` 离线重试时阻塞 pump（30s 退避一次） |
 | D8 | `INTERNAL` 可重试性 | 视为可重试（1/2/4/8…30s，上限 N 次后继续 spool），并提议契约 §12 增补 `INTERNAL` 或服务端返回 `x-retry-after-ms` | 服务端 DB 故障映射 `INTERNAL/server.error`（`AgentErrorHandler.java:29-53`）；按现契约直接 deadletter 会把 DB 重启变成数据丢失 |
-| D9 | boot epoch | **必须在 E8 决策**：见 §6.4-2。推荐 E8 内实现 `window_id = boot_epoch*2^24 + mono_window`（epoch 持久化于 spool 目录，单调递增），否则宿主重启后窗口号回零，`window_too_old` 会让该次开机几乎全部被拒 | 契约自己写明「留到 E8 与控制面表结构一起改」（`API:549-555`） |
+| D9 | boot epoch | **已拍板，E8-4 实现**：`window_id = boot_epoch << 40 \| mono_window`（契约 §5.5.1），epoch 24 位、mono 40 位，`1 <= boot_epoch <= 2^23-1`（保证 wire ≤ 2^63-1）。epoch 原子持久化在 `<state-dir>/epoch.json`（默认 `/var/lib/probe-agent/`，**与 spool 目录分开**，否则运维清 spool 会重置 epoch）。启动规则：同 `os_boot_id` + 同 machine_id 复用；异 boot/首次启动 → `max(state.epoch, cursor>>40, spool_max_epoch)+1`；离线且无 state 但 spool 非空 → `spool_max_epoch+1`；state 与 spool 都空且离线 → fail-closed 并提示恢复 state 或联网；epoch 在 attach/首窗口前落盘，写失败 fail-closed，超过上限拒绝启动。`Register.boot_id` 仍每次进程随机（日志串联），spool header 的 `boot_hash` 改由 `os_boot_id` 派生（同开机重启可续传）。E8-3 遗留 `epoch=0` 按「认领」：`0<window_id<2^40` 以裸 mono id 发送，`window_id==0` 或 `>=2^40` 隔离到 `quarantine/`；`--spool-legacy=claim\|quarantine`（默认 claim）。 | 否则宿主重启回零 → `window_too_old` 全拒；控制面 `report_window` PK 仍 `bigint` 无需改表，SPA/JSON 超过 2^53 按字符串处理 |
 
 ## 4. 文件级改动
 
@@ -79,10 +79,10 @@
 | 文件 | 改动 |
 |---|---|
 | `agent/src/report.rs` | `ReportSink`：持有 `Arc<Mutex<SampleStash>>`（窗口→样本，仅存活到同窗口聚合到达）；`impl SampleSink`（handle 版）把样本放进 stash；`impl AggSink::write_rows` 组装 window 时从 stash 取样本、套用 D1/D2 的选取与截断、置 `truncated`/`sample_dropped`，把窗口写入 spool；删除 `pop_batch` 的「整窗丢弃」逻辑（`:187-195`），改为截断；`flush()` 落 spool 的 fsync |
-| `agent/src/spool.rs`（新） | `Spool`：窗口文件布局、原子写、目录 fsync、配额、样本淘汰、墓碑、启动扫描/恢复、`delete_through(cursor)`、`oldest_batch(MAX_WINDOWS, MAX_BYTES)`、`stats()`；`MemorySpool` 供单测/无盘模式 |
+| `agent/src/spool.rs`（新） | `Spool`：窗口文件布局、原子写、目录 fsync、配额、样本淘汰、墓碑、启动扫描/恢复、`delete_through(cursor)`、`oldest_batch(MAX_WINDOWS, MAX_BYTES)`、`stats()`；`MemorySpool` 供单测/无盘模式；E8-4：header `epoch` 存 `boot_epoch<<40 \| mono_window`、`boot_hash` 改由 `os_boot_id` 派生、`open` 接收 os_boot_id+epoch、scan 按 §3 D9 认领遗留窗口、索引/文件名跨 epoch 统一用 wire id（展示/计算时间时 mask 出 mono） |
 | `agent/src/agent_loop.rs` | 新增 `Reporter`（或改造 `main_loop`）：从 spool 取批 → 发送 → 按响应删除/清 rejected → 错误分类与退避；`send_batch` 的账户核对（`:845-856`）保留；去掉 `send_batch().await` 对 pump 的阻塞（`:739-740`）；`GetCursor` 后 `spool.drop_through`；关闭顺序改为 flush→final report→spool 保留 |
 | `agent/src/client/*` | `ReportWindows` 错误分类器：`Retryable` / `BatchTooLarge` / `Malformed` / `AuthFatal` / `Internal` / `Unknown`；保留 `x-retry-after-ms`（`tonic.rs`/`backoff.rs` 现成） |
-| `agent/src/bin/probe-agent.rs` | `build_sinks`（`:375-404`）改为「始终构造 ReportSink + SampleSink；`--csv-dir` 只是额外 CSV sink」；新参数见 §4.4；`state-dir` 默认 `/var/lib/probe-agent`（`:104-110`）下建 `spool/` |
+| `agent/src/bin/probe-agent.rs` | `build_sinks`（`:375-404`）改为「始终构造 ReportSink + SampleSink；`--csv-dir` 只是额外 CSV sink」；新参数见 §4.4；`state-dir` 默认 `/var/lib/probe-agent`（`:104-110`）下建 `spool/`；E8-4 启动顺序：读 `/proc/sys/kernel/random/boot_id` → 读写 `<state-dir>/epoch.json` → 打开 spool（随机 boot_id 只给 Register/日志，不当作 spool 身份） |
 | `agent/src/clock.rs` | 不改；窗口对齐仍用 monotonic（`window_id`） |
 
 ### 4.3 control-center（最小改动，E8 验收需要）
@@ -102,6 +102,7 @@
 | `--spool-max-windows` | 8640（24h@10s） | 窗口数上限；同时受字节配额约束 |
 | `--spool-reserve-bytes` | 64 MiB | 卷剩余空间低于此值进入压力模式；含墓碑预留（~0.4 MiB/24h） |
 | `--spool-overflow=drop-newest\|drop-oldest` | drop-newest | 见 D5 |
+| `--spool-legacy=claim\|quarantine` | claim | spool 里 `epoch=0` 的 E8-3 遗留窗口：claim=按裸 mono id 认领发送；quarantine=移入 `quarantine/`（见 §3 D9） |
 | `--max-samples-per-window` | 1000 | D1 |
 | `--report-max-window-bytes` | 3_500_000 | D2 |
 
@@ -206,8 +207,8 @@ admit(window):
 
 | # | 异常 | 行为 | 数据影响 / 恢复 |
 |---|---|---|---|
-| 1 | **进程被 kill -9 / 崩溃** | 已 rename+fsync 的窗口保留；未提交窗口丢失；启动扫描清 tmp/孤儿 `.smp`，按 boot 检查后补发 | 最多丢当前窗口；重发是 duplicates，安全 |
-| 2 | **宿主重启，`window_id` 回零** | 这是已知高危：新窗口号远小于服务端游标 → `window_too_old` 全拒。**必须 D9 决策**：实现 boot epoch；或临时策略「boot_id 不一致 → 旧 spool 隔离到 `quarantine/` 不发送」，并记录该次开机的上报不可用（blocker：不修则 E10 重启后静默失效） | 隔离 = 上一开机的 spool 丢失（可人工捞）；修 boot epoch = 无丢失 |
+| 1 | **进程被 kill -9 / 崩溃** | 已 rename+fsync 的窗口保留；未提交窗口丢失；启动扫描清 tmp/孤儿 `.smp`，按 `(epoch, boot_hash)` 检查后补发（同 epoch 同 boot_hash 才续传；遗留 `epoch=0` 按 D9 认领） | 最多丢当前窗口；重发是 duplicates，安全 |
+| 2 | **宿主重启，`window_id` 回零** | 由 D9 boot epoch 解决：`window_id_wire = epoch<<40 \| mono`，epoch 存 `<state-dir>/epoch.json`（原子写，独立于 spool 目录）。异 `os_boot_id` 或 machine_id 变化 → epoch+1；新窗口号必然大于游标，不再 `window_too_old`。控制面保留「落后超 1000 拒绝」作为防御（比较写成溢出安全形式）。state 丢失且离线时 fail-closed（见 #19/#21），不静默把整段数据变成 `window_too_old`。 | 无丢失：上一开机 backlog 按旧 epoch 补发；误清 state 时最多多一个 epoch（无害，单调性保持） |
 | 3 | **证书过期/被吊销/CN 不符** | `Halted`：停止上报、保留 spool、非 0 退出；数据面继续 | 恢复需换证书重启；spool 在 |
 | 4 | **控制面 DB 故障（INTERNAL）** | 有限重试（D8），不丢 | DB 恢复后补发 |
 | 5 | **响应丢失但服务端已提交**（超时/断连） | 重发 → duplicates；游标从响应/GetCursor 拿 | 无 |
@@ -224,8 +225,9 @@ admit(window):
 | 16 | **客户端时钟跳变/NTP** | 窗口对齐用 mono，不受影响；`window_start` 仅展示可能偏；`server_time` 只做日志 | 无 |
 | 17 | **控制面 4 MiB 收包上限余量** | 单窗 3.5 MiB + 批 4 MiB 双约束；发送前用 `encoded_len` 再核 | 无 |
 | 18 | **deadletter/ 撑满磁盘** | deadletter 独立小配额（32 MiB），超限删最旧；不影响主 spool | 仅影响人工排查 |
-| 19 | **spool 目录被运维清空/换盘** | 启动扫描为空 → 视为无 backlog；GetCursor 对账；记录 WARN | 旧数据丢失（人为） |
+| 19 | **spool 目录被运维清空/换盘** | 启动扫描为空 → WARN "backlog lost by operator?"；**不重置 epoch**（epoch 在 state-dir），窗口号继续递增，从 `GetCursor+1` 继续，不会因清 spool 引发 `window_too_old`。运行中被清：发送时读取失败按「该窗口已丢」移出索引并计数（与读损坏分开），建议重启 agent 让 scan 状态收敛。`quarantine/`/`deadletter/` 随目录消失（排障证据丢失）。 | 旧 backlog 丢失（人为）；上报连续性保持 |
 | 20 | **上报 task 崩溃** | `Reporter` 内部 panic 边界：error 返回主循环，重启 task 不退出进程；spool 是真相来源 | 无 |
+| 21 | **state-dir 的 `epoch.json` 丢失/损坏** | 解析失败按缺失处理（WARN），启动按「首次启动」规则重算：在线用 `GetCursor` 派生 `+1`，离线用 `spool_max_epoch+1`；两者都无 → fail-closed 退出并提示恢复 state 或联网。epoch 文件 `tmp+fsync+rename+fsync(dir)` 原子写，写失败 fail-closed。 | 最多多一个 epoch（无害）；不会静默覆盖旧数据 |
 
 ## 7. 容量与性能
 
@@ -268,11 +270,11 @@ admit(window):
 | E8-1 | 样本端口 + `WindowReport.samples` + L0/agent 测试 | `sink.rs`、`pipeline.rs`、`driver.rs`、`report.rs`、`probe-agent.rs` | 2d |
 | E8-2 | 选取/截断/`truncated`/`sample_dropped`，替换整窗丢弃 | `report.rs`、`client/*`、契约注释 | 2d |
 | E8-3 | 磁盘 spool + 原子提交 + 配额 + 恢复 + 墓碑 + `Reporter` 解耦 | 新 `spool.rs`、`agent_loop.rs`、`probe-agent.rs` | 3d |
-| E8-4 | 错误分类矩阵、游标对账、关闭顺序、boot_id/D9 | `agent_loop.rs`、`client/*`、文档 | 2d |
+| E8-4 | 错误分类矩阵、游标对账、关闭顺序、boot epoch（§3 D9） | `agent_loop.rs`、`client/*`、`spool.rs`、`probe-agent.rs`、文档 | 2d |
 | E8-5 | 控制面样本测试 + CHECK 迁移 + E10 验收脚本 | `control-center/*`、`k3d-agent-check.sh` | 1d |
 | E8-6 | 文档收尾（契约 §5.5、计划 :243、backlog 证据） | `docs/*` | 0.5d |
 
-**进度**：E8-1 已完成（提交 `e92c4c1`）；E8-2 已完成并全绿（提交 `868a3d8`，单窗样本选取/截断与 `truncated`/`sample_dropped` 语义，删除整窗丢弃）；E8-3 已完成并全绿（同一分支 `feat/e8-2-sample-truncation` 追加提交：`agent/src/spool.rs` 有界磁盘 spool、原子提交、配额/样本淘汰/墓碑、启动扫描恢复与 `quarantine/`、独立 `Reporter` task 解耦、`--spool-*` 参数；门禁 `cargo xtask test --layer all` 306 passed / 17 suites、`fmt.sh`、clippy `-D warnings` 全绿）；E8-4/E8-5/E8-6 未开始。
+**进度**：E8-1 已完成（提交 `e92c4c1`）；E8-2 已完成并全绿（提交 `868a3d8`，单窗样本选取/截断与 `truncated`/`sample_dropped` 语义，删除整窗丢弃）；E8-3 已完成并全绿（同一分支 `feat/e8-2-sample-truncation` 追加提交：`agent/src/spool.rs` 有界磁盘 spool、原子提交、配额/样本淘汰/墓碑、启动扫描恢复与 `quarantine/`、独立 `Reporter` task 解耦、`--spool-*` 参数；门禁 `cargo xtask test --layer all` 306 passed / 17 suites、`fmt.sh`、clippy `-D warnings` 全绿）；E8-2/E8-3 已合入 `main`（PR #18）；E8-4 仅完成设计固化（boot epoch 编码/`epoch.json`/遗留窗口认领，见 §3 D9、§6.4 #2/#19/#21），实现未开始；E8-5/E8-6 未开始。
 
 ## 10. 待拍板
 
@@ -283,14 +285,14 @@ admit(window):
 | D3 | `sample_dropped` 是否覆盖 spool 淘汰/批截断 | 是（统一「样本缺失」） | 控制面可解释性 |
 | D4 | spool 溢出默认：保旧 vs 保新 | 保旧（新窗墓碑） | 数据保留语义 |
 | D5 | `INTERNAL` 是否可重试 | 是（有限次） | DB 故障时的数据丢失风险 |
-| D6 | E8 是否含 boot epoch | 建议含（D9），否则 E10 重启失效要写进已知限制 | 真机可用性 |
+| D6 | E8 是否含 boot epoch | **已拍板：E8-4 实现，见 §3 D9** | 真机可用性 |
 | D7 | `report_sample` 保留/清理 | 独立任务：按天/大小删除，上线前完成 | 存储增长 1.3 GB/天/agent |
 | D8 | 生产是否默认开样本上报 | Train0 默认开；生产以 D7 完成 + 容量评估为门禁 | 风险可控 |
 | D9 | CSV 与上报同时开启的默认值 | `--csv-dir` 存在时两者都开 | 兼容旧用法 |
 
 ## 11. 风险
 
-1. **boot epoch 不落地**：每次宿主重启后 agent 可能静默无法上报（`window_too_old`），E10 真机验收会暴露。必须 D6 决策。
+1. **boot epoch 若不在 E8-4 落地**：每次宿主重启后 agent 会静默无法上报（`window_too_old`）；设计已固化（§3 D9），E10 真机重启验收必须覆盖。
 2. **服务端无样本保留策略**：E8 开启即放大存储，需与 D7 同时上线。
 3. **`truncated`/`sample_dropped` 语义变更**：需同步 `API` §5.5、`proto` 注释与 ADR，否则两侧对「坏数据」解释不一致。
 4. **盘写延迟进入数据面 pump**：若实测 ringbuf 溢出增多，按 §7 演进为独立 writer。

@@ -512,7 +512,7 @@ message ConfigNotification {
 - `capabilities` 是**裁剪依据**（§6.3）；`effective_capabilities` 是控制面裁剪后的结果，agent 只信这个。
 - 重复 Register 幂等。
 - `desired_version = 0` 表示该组尚无任何已发布配置。
-- `boot_id` 每次进程启动随机生成，只用于日志串联，**不参与** `window_id` 计算（§5.5.1）。
+- `boot_id` 每次进程启动随机生成，只用于日志串联，**不参与** `window_id` 计算；窗口号里的开机序号见 §5.5.1 的 boot epoch。
 
 ### 5.2 `Heartbeat`
 
@@ -549,20 +549,21 @@ message ConfigNotification {
 - 一个请求可含多个窗口（合批，省 RPC），上限见 §2.7。
 - `key_hash` 32 字节原样收，控制面**不重算**——重算等于把两侧对齐问题搬到生产环境天天报警。
 - 每行按 `(agent_id, window_id, key_hash)` upsert；已存在的算 `duplicates`。
-- `window_id` 早于控制面游标超过 1000 的窗口 → 丢弃并记 `report.window_too_old`（防止宿主重启回零后覆盖上一段运行的同号数据，见 §5.5.1）。
+- `window_id` 早于控制面游标超过 1000 的窗口 → 丢弃并记 `report.window_too_old`（E8-4 起 boot epoch 已消除宿主重启回零；此检查保留为防御，防止异机/状态回滚覆盖旧数据，见 §5.5.1）。
 - 响应里的 `last_window_id` 是已提交的最大窗口号，agent 用它推进游标，不必额外调 `GetCursor`。
 - `accepted + duplicates + rejected` 必须等于提交的窗口数；不等说明控制面丢行，agent 记日志。
 - `truncated`：只表示 agent 为满足**单窗线上字节预算（3,500,000 字节）或批上限**，在本窗略去了至少一条聚合行或样本。因「样本 `key_hash` 不在本窗聚合集合中」而丢弃的孤儿样本**不计入**（不是预算截断）；本地显式关闭样本上报（`--report-samples=off`）也**不计入**。截断时聚合优先保留（block 优先、同组按 `key_hash` 升序），再按同一顺序配样本；聚合被略去的 key，其样本一并丢弃；每 `(window_id, key_hash)` 至多 1 条样本，每窗样本上限 1000。控制面 4 MiB 收包上限是**批级**上限，不是单窗上限。
 - `truncated=true` 且 `aggregates` 为空：agent 主动声明该窗口的数据被丢弃（墓碑/缺口，E8-3 使用），用于区分「没流量」与「agent 丢数据」。
 - `sample_dropped`：该聚合 key 的样本缺失，覆盖**任意原因**——内核 ringbuf 丢、userspace 丢、窗口内截断、spool 淘汰。它与 `degraded` 无关：`degraded` 只表示分类降级，不用于表达样本丢失。`--report-samples=off` 时不因「有意不报样本」而置位，只透传内核/管线已观测到的 `sample_dropped`。
 
-#### 5.5.1 已知局限：宿主重启后窗口号回零
+#### 5.5.1 窗口号与 boot epoch（原「宿主重启回零」局限）
 
-`window_id = ts_ns / window_ns`，`ts_ns` 来自 `CLOCK_MONOTONIC`（`probe/probe/src/aggregate.rs:334-344`）。
+`mono_window = ts_ns / window_ns`，`ts_ns` 来自 `CLOCK_MONOTONIC`（`probe/probe/src/aggregate.rs:334-344`）；E8-4 起线上窗口号为 `window_id = boot_epoch << 40 | mono_window`。`boot_epoch` 为 24 位、`1 <= boot_epoch <= 2^23-1`（保证 `window_id <= 2^63-1`，落在 Java `long` / PG `bigint` 内）。
 
-- 进程重启继续递增 → S1-7 的「重启恢复」可过。
-- **宿主重启回零**，而 `report` 主键是 `(agent_id, window_id, key_hash)`，新行会被 upsert 到上一次开机同号的行上。
-- Train 0 只承诺进程重启续传；修法是给窗口号加 boot epoch（`window_id_wire = boot_epoch << 40 | mono_window`），会改主键语义，留到 E8 与控制面表结构一起改。这条必须写进报告，不能含糊。
+- 进程重启继续递增（`CLOCK_MONOTONIC` 不随进程重启回零）→ S1-7 的「重启恢复」可过。
+- **宿主重启**（mono 回零）由 agent 提升 `boot_epoch` 解决：epoch 持久化在 agent 的 state 目录（原子写、跨开机单调递增；**不在 spool 目录**，避免清 spool 重置 epoch），新窗口号必然大于控制面游标，不再 `window_too_old`。`Register.boot_id` 仍每次进程随机、只用于日志串联，不参与窗口号。
+- 兼容：E8-4 之前的 agent 写 `boot_epoch=0`（裸 mono id）。升级时 agent 对 spool 中 `0<window_id<2^40` 的遗留窗口按裸 id「认领」发送（默认），`window_id==0` 或 `>=2^40` 的隔离不发送；旧 backlog 仍可补发，且天然排在 epoch≥1 的窗口之前。
+- 控制面：`report_window.window_id` 仍 `bigint`，主键语义不变；「落后游标超 1000 拒绝」的防御保留，但比较必须写成溢出安全形式（等价于 `cursor.saturating_sub(1000)`），不能直接用 `window_id + 1000 < cursor`（wire 可达 2^63-1）。SPA/JSON 展示超过 2^53 的 `window_id` 时需按字符串/BigInt 处理，不能依赖 JS number 精度。
 
 ### 5.6 `GetCursor`
 
@@ -806,7 +807,7 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 | 游标只存内存（:250） | 控制面为权威，重启先 `GetCursor` | 与 S1-7「重启恢复」(:466) 冲突，取 S1-7 |
 | 上报样例 `action:"block"`、`rule_id:"r-8080"`（:264-265） | 样例改为 pass / 未命中，但保留「含 1 条规则」的文档 B 作编码向量 | 让样例可被执行侧真实复算（附 `content_sha256` 与 `key_hash` 向量） |
 | 时间 `10:00:00Z`（:256） | 毫秒精度（`Timestamp` 纳秒位为 0） | 毫秒级 `first_seen` 要能比 |
-| `window_id` 作为跨重启/跨机器稳定标识（:249 隐含） | 明确来自 `CLOCK_MONOTONIC`，宿主重启回零；Train 0 只承诺进程重启续传 | 与实现一致（`aggregate.rs:334-344`）；加 boot epoch 要改主键，留 E8（§5.5.1） |
+| `window_id` 作为跨重启/跨机器稳定标识（:249 隐含） | E8-4 起 `window_id = boot_epoch<<40 \| mono_window`（§5.5.1），开机序号由 state-dir 持久化递增；E8-4 之前只承诺进程重启续传 | `report_window` PK 仍 `bigint` 无需改表；注意 stale 比较溢出安全与 JS 2^53 精度 |
 | 上报批 1 MiB 级 | 4 MiB / 1000 窗口 | proto 比 JSON 紧凑约 4×，同一上限会过早拆批 |
 | 计划 :30「发布 API 200 → ack P95 ≤3s」 | stub 口径 = mock 的 `/publish` → 拉取 → 校验 → ack（推送 5 次，P95 22 ms；纯轮询 5 次，P95 977 ms，见 `probe/verification/REPORT-control-plane.md`） | Train 0 的 Spring 侧没有发布 API，无法按原口径测；两张数都只在 mock 上成立，不代表生产 |
 
