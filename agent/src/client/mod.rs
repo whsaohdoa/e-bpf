@@ -17,6 +17,7 @@ use async_trait::async_trait;
 
 use crate::{error::ServerErrorCode, pb};
 
+pub mod classify;
 pub mod tonic;
 
 /// §2.7: `ReportWindowsRequest` may reach 4 MiB, so every message is capped at

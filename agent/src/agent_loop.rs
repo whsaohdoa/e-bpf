@@ -30,12 +30,19 @@ use prost::Message;
 
 use crate::{
     backoff::{self, Backoff},
-    client::{ClientError, ControlClient, Rpc},
+    client::{
+        ClientError, ControlClient, Rpc,
+        classify::{
+            BATCH_SPLIT_BUDGET, BatchSplit, CursorAction, REPORT_WINDOW_TOO_OLD, ReportOutcome,
+            classify_cursor_response, classify_report_result, plan_batch_split,
+        },
+    },
     clock::{ClockOffset, Sleeper, TokioSleeper},
     config,
     driver::DataPlane,
     error::{AckErrorCode, ServerErrorCode},
     pb,
+    reconcile::{deadletter_batch, reconcile_cursor},
     report::{MAX_BATCH_BYTES, MAX_WINDOWS_PER_BATCH},
     spool::Spool,
 };
@@ -67,20 +74,60 @@ const REPORTER_IDLE_POLL: Duration = Duration::from_millis(100);
 /// before it aborts the task (the spool keeps the windows either way).
 const REPORTER_STOP_DEADLINE: Duration = Duration::from_millis(500);
 
+/// §6.2: `INTERNAL` is a server-side bug. The reporter backs off a bounded
+/// number of times and then puts the batch back on the spool; good windows are
+/// never dead-lettered for it.
+const MAX_INTERNAL_ATTEMPTS: u32 = 5;
+
+/// §2.6's longest `ReportWindows` backoff; also how long a batch that keeps
+/// hitting `INTERNAL` rests before the next round tries it again.
+const INTERNAL_HOLD_BACKOFF: Duration = Duration::from_secs(30);
+
+/// §6.2: an unrecognised failure is retried this often before the batch is
+/// moved to `deadletter/` and counted as a gap.
+const MAX_UNKNOWN_ATTEMPTS: u32 = 3;
+
+/// §6.2: how often one batch may be halved after `batch_too_large`. 2^10
+/// already exceeds [`MAX_WINDOWS_PER_BATCH`], so this is a safety net only.
+const MAX_BATCH_SPLITS: u32 = 10;
+
+/// §2.6: how often `GetCursor` is retried while reconciling a cursor. When it
+/// stays unavailable the local acknowledgement is kept (§5.6: the spool is the
+/// fallback truth).
+const MAX_CURSOR_RECONCILE_ATTEMPTS: u32 = 5;
+
 /// Counters the reporter task publishes for logs and tests (§6.1).
 ///
 /// There is no metrics dependency: the values are plain atomics exposed through
-/// [`AgentLoop::reporter_stats`] and turned into structured log lines.
+/// [`AgentLoop::reporter_stats`] and turned into structured log lines. Field
+/// names match the log fields so a search for one finds both.
 #[derive(Debug, Default)]
 pub struct ReporterStats {
-    /// Failed `ReportWindows` attempts, retried or not (§6.1
-    /// `report_retries_total`).
+    /// Failed `ReportWindows` attempts, retried or not (`report_retries_total`).
     report_retries_total: AtomicU64,
     /// Batches the control plane accepted (any of accepted/duplicates accepted).
     batches_reported_total: AtomicU64,
-    /// Windows deleted because the server's cursor was past them (§6.1
-    /// `gap_windows_total`).
+    /// Windows the control plane accepted for the first time (`accepted_total`).
+    accepted_total: AtomicU64,
+    /// Windows the control plane already had (`duplicates_total`, §5.5: an
+    /// acknowledgement that was lost was resent).
+    duplicates_total: AtomicU64,
+    /// Per-window rejections in `rejected_windows` (`rejected_total`).
+    rejected_total: AtomicU64,
+    /// Rejected windows that were too old for the control plane
+    /// (`too_old_total`, §5.5).
+    too_old_total: AtomicU64,
+    /// Windows deleted because the server's cursor was past them or the control
+    /// plane refused them (`gap_windows_total`).
     pub(crate) gap_windows_total: AtomicU64,
+    /// Batches refused as `report.malformed` or `batch_too_large`
+    /// (`malformed_batches_total`).
+    malformed_batches_total: AtomicU64,
+    /// Windows moved to `deadletter/` (`deadlettered_total`).
+    deadlettered_total: AtomicU64,
+    /// Batches whose accounting did not add up (`response_mismatch_total`,
+    /// §5.5).
+    response_mismatch_total: AtomicU64,
 }
 
 impl ReporterStats {
@@ -94,9 +141,44 @@ impl ReporterStats {
         self.batches_reported_total.load(Ordering::Relaxed)
     }
 
+    /// Windows the control plane accepted for the first time.
+    pub fn accepted(&self) -> u64 {
+        self.accepted_total.load(Ordering::Relaxed)
+    }
+
+    /// Windows the control plane already had.
+    pub fn duplicates(&self) -> u64 {
+        self.duplicates_total.load(Ordering::Relaxed)
+    }
+
+    /// Per-window rejections the control plane reported.
+    pub fn rejected(&self) -> u64 {
+        self.rejected_total.load(Ordering::Relaxed)
+    }
+
+    /// Rejected windows that were too old for the control plane.
+    pub fn too_old(&self) -> u64 {
+        self.too_old_total.load(Ordering::Relaxed)
+    }
+
     /// Windows discarded because they were behind the server cursor.
     pub fn gap_windows(&self) -> u64 {
         self.gap_windows_total.load(Ordering::Relaxed)
+    }
+
+    /// Batches refused as malformed or too large.
+    pub fn malformed_batches(&self) -> u64 {
+        self.malformed_batches_total.load(Ordering::Relaxed)
+    }
+
+    /// Windows moved to the dead-letter queue.
+    pub fn deadlettered(&self) -> u64 {
+        self.deadlettered_total.load(Ordering::Relaxed)
+    }
+
+    /// Batches whose accounting did not add up.
+    pub fn response_mismatch(&self) -> u64 {
+        self.response_mismatch_total.load(Ordering::Relaxed)
     }
 }
 
@@ -577,21 +659,27 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         .await?;
         // Absent means "never reported"; a window 0 is a real window.
         let cursor = response.last_window_id.unwrap_or(0);
-        self.last_ack.store(cursor, Ordering::Relaxed);
-        log::info!("resuming after window {cursor}");
-        // §5.6: the server's cursor is authoritative.  Windows at or below it
-        // are already committed (or too old to ever be accepted) and are
-        // deleted instead of resent; each one is a gap the control plane will
-        // never see, hence the counter.
-        match self.spool.drop_through(cursor) {
-            Ok(0) => {}
-            Ok(removed) => {
-                self.reporter_stats
-                    .gap_windows_total
-                    .fetch_add(removed as u64, Ordering::Relaxed);
-                log::warn!(
-                    "dropped {removed} spooled window(s) at or below the server cursor {cursor}"
+        // §5.6: the server's cursor is authoritative: everything at or below it
+        // is already committed (or too old to ever be accepted), so it is
+        // deleted instead of resent.  Only windows more than
+        // `GAP_WINDOW_TOLERANCE` behind the cursor count as gaps the control
+        // plane will never see.
+        match reconcile_cursor(&*self.spool, self.last_ack.load(Ordering::Relaxed), cursor) {
+            Ok(plan) => {
+                self.last_ack.store(cursor, Ordering::Relaxed);
+                log::info!(
+                    "resuming after window {cursor} ({} spooled window(s) dropped)",
+                    plan.removed
                 );
+                if plan.gap_windows > 0 {
+                    self.reporter_stats
+                        .gap_windows_total
+                        .fetch_add(plan.gap_windows, Ordering::Relaxed);
+                    log::warn!(
+                        "dropped {} spooled window(s) more than 1_000 behind the server cursor {cursor}",
+                        plan.gap_windows
+                    );
+                }
             }
             Err(error) => log::warn!("cannot trim the spool below the server cursor: {error:#}"),
         }
@@ -1216,51 +1304,224 @@ impl Reporter {
                     crate::report::fit_window(window, MAX_BATCH_BYTES);
                 }
             }
-            let request = pb::ReportWindowsRequest { windows };
+            // The windows this round works through.  A `batch_too_large` reply
+            // shrinks the batch; windows that are dead-lettered are removed from
+            // the spool, and the next round simply re-reads it.
+            let mut pending = windows;
             let mut attempts = 0u32;
+            let mut internal = 0u32;
+            let mut unknown = 0u32;
+            let mut splits = 0u32;
             loop {
-                match self.client.report_windows(request.clone()).await {
-                    Ok(response) => {
-                        self.record(&request, &response);
+                let submitted = pending.len();
+                let request = pb::ReportWindowsRequest {
+                    windows: pending.clone(),
+                };
+                let result = self.client.report_windows(request).await;
+                match classify_report_result(submitted, &result) {
+                    ReportOutcome::Ok { .. } => {
+                        let response = match &result {
+                            Ok(response) => response,
+                            // Unreachable by construction; never panic in the
+                            // reporting task.
+                            Err(_) => {
+                                log::error!("classify_report_result disagrees with the response");
+                                break;
+                            }
+                        };
+                        let regressed = self.record(response);
                         backoff.reset();
+                        // §5.5: a cursor that moved backwards means the control
+                        // plane lost rows, so its per-window view is not
+                        // trustworthy; only `GetCursor` may decide what to resend.
+                        if regressed {
+                            self.reconcile().await?;
+                        }
                         break;
                     }
-                    Err(error) if error.is_fatal() => {
-                        return Err(AgentError::Fatal {
-                            code: error
-                                .code()
-                                .unwrap_or(ServerErrorCode::AgentUnauthenticated),
-                            message: error.to_string(),
-                        });
+                    ReportOutcome::Inconsistent {
+                        accounted,
+                        submitted,
+                    } => {
+                        // §5.5: the accounting must add up.  A mismatch means the
+                        // response cannot be trusted per window, so nothing is
+                        // deleted and the authoritative cursor is fetched.
+                        self.stats
+                            .response_mismatch_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        log::warn!(
+                            "ReportWindows: submitted {submitted} windows, control plane accounted \
+                             for {accounted}; nothing deleted, reconciling the cursor"
+                        );
+                        self.reconcile().await?;
+                        if let Some(delay) = backoff.next_delay_with_retry_after(None)
+                            && !self.sleep_or_shutdown(delay).await
+                        {
+                            return Ok(());
+                        }
+                        break;
                     }
-                    Err(error) if !error.retryable() => {
-                        return Err(AgentError::Rejected {
-                            rpc: Rpc::ReportWindows,
-                            message: error.to_string(),
-                        });
-                    }
-                    Err(error) => {
+                    ReportOutcome::Retryable {
+                        internal: is_internal,
+                    } => {
                         attempts += 1;
                         self.stats
                             .report_retries_total
                             .fetch_add(1, Ordering::Relaxed);
-                        let Some(delay) = backoff.next_delay_with_retry_after(error.retry_after())
-                        else {
+                        let error = result.as_ref().err();
+                        let retry_after = error.and_then(|error| error.retry_after());
+                        let message = error.map(ToString::to_string).unwrap_or_default();
+                        if is_internal {
+                            internal += 1;
+                        }
+                        log::warn!(
+                            "ReportWindows failed ({message}); retrying (attempt {attempts})"
+                        );
+                        if is_internal && internal >= MAX_INTERNAL_ATTEMPTS {
+                            // §6.2: `INTERNAL` is a server-side bug, the windows
+                            // are still good.  They stay on the spool and a later
+                            // round tries again; nothing is dead-lettered.
+                            log::error!(
+                                "ReportWindows failed with INTERNAL {internal} times; holding {} \
+                                 window(s) on the spool",
+                                pending.len()
+                            );
+                            if !self.sleep_or_shutdown(INTERNAL_HOLD_BACKOFF).await {
+                                return Ok(());
+                            }
+                            backoff.reset();
+                            break;
+                        }
+                        let Some(delay) = backoff.next_delay_with_retry_after(retry_after) else {
                             return Err(AgentError::RetriesExhausted {
                                 rpc: Rpc::ReportWindows,
                                 attempts,
-                                message: error.to_string(),
+                                message,
                             });
                         };
-                        log::warn!("ReportWindows failed ({error}); retrying in {delay:?}");
-                        let sleep = self.sleeper.sleep(delay);
-                        tokio::pin!(sleep);
-                        tokio::select! {
-                            () = &mut sleep => {}
-                            changed = self.shutdown.changed() => {
-                                let _ = changed;
+                        if !self.sleep_or_shutdown(delay).await {
+                            return Ok(());
+                        }
+                    }
+                    ReportOutcome::BatchTooLarge => {
+                        // §6.2/§12.2: the control plane refused the batch size.
+                        // Halve the window count first (then the encoded size)
+                        // and resend; a single window that is still refused is
+                        // malformed data, not a size problem.
+                        self.stats
+                            .report_retries_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        splits += 1;
+                        if splits > MAX_BATCH_SPLITS {
+                            log::error!(
+                                "ReportWindows kept refusing the batch as too large; \
+                                 dead-lettering {} window(s)",
+                                pending.len()
+                            );
+                            self.stats
+                                .malformed_batches_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.deadletter(&pending, false);
+                            break;
+                        }
+                        match plan_batch_split(&pending, BATCH_SPLIT_BUDGET) {
+                            BatchSplit::Prefix(keep) if keep < pending.len() => {
+                                log::warn!(
+                                    "ReportWindows refused {} window(s) as too large; retrying \
+                                     with {keep}",
+                                    pending.len()
+                                );
+                                pending.truncate(keep);
+                            }
+                            BatchSplit::Prefix(_) => {
+                                log::error!(
+                                    "ReportWindows refused a batch that already fits the local \
+                                     budget; dead-lettering {} window(s) as malformed",
+                                    pending.len()
+                                );
+                                self.stats
+                                    .malformed_batches_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                self.deadletter(&pending, false);
+                                break;
+                            }
+                            BatchSplit::WindowTooLarge { window_id } => {
+                                if let Some(index) = pending
+                                    .iter()
+                                    .position(|window| window.window_id == window_id)
+                                {
+                                    let window = pending.remove(index);
+                                    log::error!(
+                                        "window {window_id} alone exceeds the batch budget; \
+                                         dead-lettering it as malformed"
+                                    );
+                                    self.stats
+                                        .malformed_batches_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.deadletter(std::slice::from_ref(&window), false);
+                                }
+                                if pending.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ReportOutcome::Malformed => {
+                        // §6.2/§12.2: the control plane will never accept these
+                        // bytes; retrying forever would block the whole spool.
+                        self.stats
+                            .malformed_batches_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        log::error!(
+                            "ReportWindows refused the batch as report.malformed; \
+                             dead-lettering {} window(s)",
+                            pending.len()
+                        );
+                        self.deadletter(&pending, false);
+                        break;
+                    }
+                    ReportOutcome::AuthFatal => {
+                        // §12: a rejected credential cannot be retried.
+                        let error = result.as_ref().err();
+                        return Err(AgentError::Fatal {
+                            code: error
+                                .and_then(|error| error.code())
+                                .unwrap_or(ServerErrorCode::AgentUnauthenticated),
+                            message: error
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "ReportWindows was rejected".to_string()),
+                        });
+                    }
+                    ReportOutcome::Unknown => {
+                        // §6.2: bounded retries, then the batch is considered
+                        // undeliverable: dead-letter it and count the gaps.
+                        attempts += 1;
+                        unknown += 1;
+                        self.stats
+                            .report_retries_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let error = result.as_ref().err();
+                        let retry_after = error.and_then(|error| error.retry_after());
+                        let message = error.map(ToString::to_string).unwrap_or_default();
+                        log::warn!(
+                            "ReportWindows failed with an unrecognised error ({message}); \
+                             retrying ({unknown}/{MAX_UNKNOWN_ATTEMPTS})"
+                        );
+                        if unknown >= MAX_UNKNOWN_ATTEMPTS {
+                            log::error!(
+                                "ReportWindows kept failing without a known code; \
+                                 dead-lettering {} window(s)",
+                                pending.len()
+                            );
+                            self.deadletter(&pending, true);
+                            break;
+                        }
+                        if let Some(delay) = backoff.next_delay_with_retry_after(retry_after) {
+                            if !self.sleep_or_shutdown(delay).await {
                                 return Ok(());
                             }
+                        } else {
+                            break;
                         }
                     }
                 }
@@ -1285,41 +1546,55 @@ impl Reporter {
         }
     }
 
-    /// Applies a successful response: cursor, rejected windows and counters.
-    fn record(&self, request: &pb::ReportWindowsRequest, response: &pb::ReportWindowsResponse) {
-        let submitted = request.windows.len();
-        // §5.5: every submitted window must be accounted for; a mismatch means
-        // the control plane dropped rows and is worth an alert.  Never delete on
-        // a mismatch: the response is not trustworthy enough to act per window.
-        let accounted = u64::from(response.accepted)
-            + u64::from(response.duplicates)
-            + u64::from(response.rejected);
-        if accounted != submitted as u64 {
-            log::error!(
-                "ReportWindows: submitted {submitted} windows, control plane accounted for \
-                 {accounted} (accepted {}, duplicates {}, rejected {})",
-                response.accepted,
-                response.duplicates,
-                response.rejected
-            );
-        }
+    /// Applies a consistent `ReportWindows` response (§5.5): per-window
+    /// rejections, the cursor and the counters.
+    ///
+    /// Returns `true` when the response cursor is *behind* the local one: a
+    /// database rollback, which only `GetCursor` may confirm.  The spool is
+    /// always trimmed to the response's cursor, never to the stale local one, so
+    /// what the control plane lost is resent (idempotent) instead of dropped.
+    fn record(&self, response: &pb::ReportWindowsResponse) -> bool {
+        let local = self.last_ack.load(Ordering::Relaxed);
         for rejected in &response.rejected_windows {
+            self.stats.rejected_total.fetch_add(1, Ordering::Relaxed);
+            if rejected.error_code == REPORT_WINDOW_TOO_OLD {
+                self.stats.too_old_total.fetch_add(1, Ordering::Relaxed);
+            }
             log::warn!(
                 "window {} rejected: {}",
                 rejected.window_id,
                 rejected.error_code
             );
-            if let Err(error) = self.spool.delete_window(rejected.window_id) {
-                log::warn!(
+            match self.spool.delete_window(rejected.window_id) {
+                Ok(true) => {
+                    self.stats.gap_windows_total.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(error) => log::warn!(
                     "cannot delete rejected window {}: {error:#}",
                     rejected.window_id
-                );
+                ),
             }
         }
-        let ack = self
-            .last_ack
-            .fetch_max(response.last_window_id, Ordering::Relaxed)
-            .max(response.last_window_id);
+        self.stats
+            .accepted_total
+            .fetch_add(u64::from(response.accepted), Ordering::Relaxed);
+        self.stats
+            .duplicates_total
+            .fetch_add(u64::from(response.duplicates), Ordering::Relaxed);
+        let cursor = response.last_window_id;
+        let regressed = cursor < local;
+        let ack = if regressed {
+            log::warn!(
+                "ReportWindows acknowledged cursor {cursor} behind the local {local}; \
+                 reconciling instead of trusting it"
+            );
+            cursor
+        } else {
+            self.last_ack
+                .fetch_max(cursor, Ordering::Relaxed)
+                .max(cursor)
+        };
         if let Err(error) = self.spool.drop_through(ack) {
             log::warn!("cannot trim the spool after an acknowledgement: {error:#}");
         }
@@ -1327,11 +1602,141 @@ impl Reporter {
             .batches_reported_total
             .fetch_add(1, Ordering::Relaxed);
         log::debug!(
-            "reported {submitted} windows ({} accepted, {} duplicates, {} rejected); cursor now {ack}",
+            "reported windows ({} accepted, {} duplicates, {} rejected); cursor now {ack}",
             response.accepted,
             response.duplicates,
             response.rejected
         );
+        regressed
+    }
+
+    /// §5.6/§6.4 #6: asks the control plane for the authoritative cursor after a
+    /// response the reporter cannot trust.
+    ///
+    /// When `GetCursor` itself fails the local acknowledgement is kept: a
+    /// question that goes unanswered must never throw spooled windows away.
+    async fn reconcile(&mut self) -> Result<(), AgentError> {
+        let schedule =
+            backoff::Schedule::for_rpc(Rpc::GetCursor).expect("GetCursor has a schedule");
+        let mut backoff = if self.jitter {
+            Backoff::new(schedule)
+        } else {
+            Backoff::deterministic(schedule)
+        };
+        for attempt in 1..=MAX_CURSOR_RECONCILE_ATTEMPTS {
+            let local_ack = self.last_ack.load(Ordering::Relaxed);
+            let request = pb::GetCursorRequest {};
+            match self.client.get_cursor(request).await {
+                Ok(response) => {
+                    match classify_cursor_response(&response, local_ack) {
+                        CursorAction::Ignore => {
+                            log::debug!("GetCursor has no cursor to apply (local {local_ack})");
+                        }
+                        CursorAction::Advance(cursor) => {
+                            match reconcile_cursor(&*self.spool, local_ack, cursor) {
+                                Ok(plan) => {
+                                    if plan.rolled_back {
+                                        log::warn!(
+                                            "GetCursor moved the cursor back from {local_ack} to \
+                                             {cursor}; what it lost is resent"
+                                        );
+                                    }
+                                    // The server owns the cursor, including when it
+                                    // moved backwards: the local value must not
+                                    // shadow it.
+                                    self.last_ack.store(cursor, Ordering::Relaxed);
+                                    if plan.gap_windows > 0 {
+                                        self.stats
+                                            .gap_windows_total
+                                            .fetch_add(plan.gap_windows, Ordering::Relaxed);
+                                        log::warn!(
+                                            "GetCursor is ahead of the spool; {} window(s) \
+                                             counted as gaps",
+                                            plan.gap_windows
+                                        );
+                                    }
+                                    log::info!(
+                                        "cursor reconciled to {cursor} ({} spooled window(s) \
+                                         dropped)",
+                                        plan.removed
+                                    );
+                                }
+                                Err(error) => log::warn!(
+                                    "cannot apply the reconciled cursor {cursor}: {error:#}"
+                                ),
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.is_fatal() => {
+                    return Err(AgentError::Fatal {
+                        code: error
+                            .code()
+                            .unwrap_or(ServerErrorCode::AgentUnauthenticated),
+                        message: format!("GetCursor failed while reconciling: {error}"),
+                    });
+                }
+                Err(error) if !error.retryable() => {
+                    log::warn!("GetCursor failed ({error}); keeping the local cursor {local_ack}");
+                    return Ok(());
+                }
+                Err(error) => {
+                    let retry_after = error.retry_after();
+                    if attempt == MAX_CURSOR_RECONCILE_ATTEMPTS {
+                        log::warn!(
+                            "GetCursor still failing ({error}); keeping the local cursor \
+                             {local_ack}"
+                        );
+                        return Ok(());
+                    }
+                    let Some(delay) = backoff.next_delay_with_retry_after(retry_after) else {
+                        log::warn!(
+                            "GetCursor retries exhausted ({error}); keeping the local cursor \
+                             {local_ack}"
+                        );
+                        return Ok(());
+                    };
+                    log::warn!("GetCursor failed ({error}); retrying in {delay:?}");
+                    if !self.sleep_or_shutdown(delay).await {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sleeps for `delay` unless shutdown was requested; `false` means "stop".
+    async fn sleep_or_shutdown(&mut self, delay: Duration) -> bool {
+        let sleep = self.sleeper.sleep(delay);
+        tokio::pin!(sleep);
+        tokio::select! {
+            () = &mut sleep => true,
+            changed = self.shutdown.changed() => {
+                let _ = changed;
+                false
+            }
+        }
+    }
+
+    /// Moves windows the control plane will never accept to `deadletter/`
+    /// (§6.2).
+    ///
+    /// `count_gap` is set when the windows are lost for good and the control
+    /// plane will never see them; per-window rejections count their own gap at
+    /// the rejection instead.
+    fn deadletter(&self, windows: &[pb::WindowReport], count_gap: bool) {
+        let moved = deadletter_batch(&*self.spool, windows) as u64;
+        self.stats
+            .deadlettered_total
+            .fetch_add(moved, Ordering::Relaxed);
+        if count_gap {
+            self.stats
+                .gap_windows_total
+                .fetch_add(moved, Ordering::Relaxed);
+        }
+        log::error!("dead-lettered {moved} of {} window(s)", windows.len());
     }
 }
 
