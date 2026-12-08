@@ -23,6 +23,7 @@
 
 - 评审规则从“需要 GitHub approve”降为“≥1 条实质评审 + 自检清单逐条勾”，`reviewDecision` 允许为空（本 PR，理由见 `docs/PROCESS.md` §4）。
 - PR 大小门定为 `additions ≤ 400` 且 `changedFiles ≤ 20`，超出需写拆分理由（本 PR，依据 #3/#5/#6 的体量）。
+- 控制面报告契约升破坏性 v2：proto 包改 `control.agent.v2`，`WindowReport` 增窗口级 `config_version`/`src_prefix_v4_bits`/`src_prefix_v6_bits`，`Aggregate` 增 9 个查询维度；control 按 v2 整窗校验入库并新增破坏性迁移 `control-015-report-v2`（cutover 前须经 `preflight-report-v2.sh` 清空三表）；agent 改为窗口关闭后再 apply/ACK（#22）。
 
 ### Fixed
 
