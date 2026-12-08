@@ -79,6 +79,8 @@ ADR 不写进度。能力"有没有实现、实现到哪"只看 `docs/STATUS.md`
 | [0013](0013-privileged-agent-container.md) | 特权 agent 容器：Dockerfile.agent + 特权 Pod + 固定 machine_id | 已接受 | 2026-12-01 | 独立镜像 B-3，Pod 持 veth/bpffs，machine_id 不随 Pod 名漂移 |
 | [0014](0014-datapath-and-traffic.md) | 数据面与造流：同 Pod 同 netns veth，复用 xtask send | 已接受 | 2026-12-01 | veth 对在 Pod 内闭环，断言只认三表入库与幂等 |
 | [0015](0015-ci-tiering.md) | CI 档位：L2 阻断、L3 报告态 | 已接受 | 2026-12-01 | compose 冒烟进 PR 门，k3d 真机链路 nightly 非阻断并留证据 |
+| [0016](0016-window-id-boot-epoch.md) | 窗口身份：window_id 编码 boot epoch | 已接受 | 2026-12-08 | `(epoch<<40)\|mono`，epoch 原子持久化、离线无状态 fail-closed |
+| [0017](0017-spool-overflow-policy.md) | spool 溢出与配额：先丢样本、再墓碑、默认保旧 | 已接受 | 2026-12-07 | 有界 spool 三级降级，默认 drop-newest，样本淘汰新→旧 |
 
 ## 维护规则
 
