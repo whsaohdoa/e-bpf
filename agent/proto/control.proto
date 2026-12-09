@@ -271,9 +271,12 @@ message WindowReport {
   // this window shares it. The control plane stores it once on the window.
   uint64 config_version = 6;
   // Source prefix length actually applied by the data plane for this window,
-  // from ProbeConfig.src_prefix_v4 / src_prefix_v6. 0 = unknown/not applicable
-  // (a window may contain only one family). Required so the control plane can
-  // render a masked 16-byte src_prefix as CIDR without re-deriving the mask.
+  // from ProbeConfig.src_prefix_v4 / src_prefix_v6. A window may carry both
+  // families (the data plane buckets one interval into a single window), and
+  // each family is rendered with its own length. 0 = unknown/not applicable for
+  // that family, which then must have no aggregate in this window. Required so
+  // the control plane can render a masked 16-byte src_prefix as CIDR without
+  // re-deriving the mask.
   uint32 src_prefix_v4_bits = 7;
   uint32 src_prefix_v6_bits = 8;
   repeated Aggregate aggregates = 9;

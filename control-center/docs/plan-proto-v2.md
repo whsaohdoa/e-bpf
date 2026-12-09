@@ -108,8 +108,8 @@ option java_outer_classname = "AgentControlProto";
 | 4 | `window_start` | `Timestamp` | 否 | 仅展示；对齐一律用 `window_id` |
 | 5 | `truncated` | `bool` | 是 | 因 wire 预算/批次限制丢行；true 且无 aggregates = 显式丢弃整窗 |
 | 6 | `config_version` | `uint64` | 是 | 该窗口生效的配置版本；`0` = 无已发布配置/默认配置；必须与窗口内所有行一致 |
-| 7 | `src_prefix_v4_bits` | `uint32` | 是 | IPv4 源前缀长度，1..32；`0` = 未知/不适用（仅 family=6 的窗口可为 0） |
-| 8 | `src_prefix_v6_bits` | `uint32` | 是 | IPv6 源前缀长度，1..128；`0` = 未知/不适用（仅 family=4 的窗口可为 0） |
+| 7 | `src_prefix_v4_bits` | `uint32` | 是 | IPv4 源前缀长度，1..32；`0` = 未知/不适用，该窗口内不得有 family=4 的行（同一窗口可同时含两族） |
+| 8 | `src_prefix_v6_bits` | `uint32` | 是 | IPv6 源前缀长度，1..128；`0` = 未知/不适用，该窗口内不得有 family=6 的行（同一窗口可同时含两族） |
 | 9 | `aggregates` | `repeated Aggregate` | 是 | 本窗口聚合行 |
 | 10 | `samples` | `repeated Sample` | 是 | 本窗口首包样本（display-only） |
 
