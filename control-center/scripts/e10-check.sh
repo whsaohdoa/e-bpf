@@ -236,6 +236,30 @@ kubectl -n "$AGENT_NS" wait --for=condition=Ready "pod/$AGENT_POD" \
 ok "pod/$AGENT_POD is Ready"
 
 # ------------------------------------------------------------------------------
+# step 1b: baseline -- the run must be repeatable on an already-used environment
+# ------------------------------------------------------------------------------
+# Steps 3 and 5 assert that the tables GROW. On a cluster where an earlier run
+# already wrote rows (a plain re-run, not a fresh env-up) "the tables hold rows"
+# is always true, and the silent breakage would surface only in step 5, after a
+# second batch and another ${TIMEOUT}s of polling. Record what is there before the
+# first batch and require rows beyond it instead.
+AGENT_ID="$(resolve_agent_id 2>/dev/null)" || AGENT_ID=""
+BASE_WINDOWS=0
+BASE_REPORTS=0
+BASE_SAMPLES=0
+if [ -n "$AGENT_ID" ]; then
+    if raw="$(three_counts 2>/dev/null)"; then
+        IFS='|' read -r bw br bs <<<"$raw" || true
+        [[ "$bw" =~ ^[0-9]+$ ]] && BASE_WINDOWS=$bw
+        [[ "$br" =~ ^[0-9]+$ ]] && BASE_REPORTS=$br
+        [[ "$bs" =~ ^[0-9]+$ ]] && BASE_SAMPLES=$bs
+    fi
+    log "baseline for agent_id '$AGENT_ID': report_window=$BASE_WINDOWS report=$BASE_REPORTS report_sample=$BASE_SAMPLES"
+else
+    log "baseline: machine_id '$MACHINE_ID' has no control.agent row yet (first run on this environment)"
+fi
+
+# ------------------------------------------------------------------------------
 # step 2: send the first batch
 # ------------------------------------------------------------------------------
 send_batch "$COUNT"
@@ -243,11 +267,11 @@ send_batch "$COUNT"
 # ------------------------------------------------------------------------------
 # step 3: wait until all three tables hold at least one row for this agent
 # ------------------------------------------------------------------------------
-log "3/6 polling report_window/report/report_sample (timeout ${TIMEOUT}s)"
+log "3/6 polling for new report_window/report/report_sample rows (timeout ${TIMEOUT}s)"
 AGENT_ID=""
-WINDOWS=0
-REPORTS=0
-SAMPLES=0
+WINDOWS=$BASE_WINDOWS
+REPORTS=$BASE_REPORTS
+SAMPLES=$BASE_SAMPLES
 deadline=$((SECONDS + TIMEOUT))
 while :; do
     if [ -z "$AGENT_ID" ]; then
@@ -264,16 +288,17 @@ while :; do
             [[ "$r" =~ ^[0-9]+$ ]] && REPORTS=$r
             [[ "$s" =~ ^[0-9]+$ ]] && SAMPLES=$s
         fi
-        if [ "$WINDOWS" -ge 1 ] && [ "$REPORTS" -ge 1 ] && [ "$SAMPLES" -ge 1 ]; then
+        if [ "$WINDOWS" -gt "$BASE_WINDOWS" ] && [ "$REPORTS" -gt "$BASE_REPORTS" ] \
+                && [ "$SAMPLES" -gt "$BASE_SAMPLES" ]; then
             break
         fi
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-        die "no report rows after ${TIMEOUT}s: report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES (agent_id=${AGENT_ID:-unresolved}); the agent registers over mTLS -- if it logged 'agent.identity_mismatch', the agent is not enrolled yet: run 'bash scripts/env-up.sh --profile train0 --agent' (it writes control.agent) and re-check; logs: kubectl -n $AGENT_NS logs $AGENT_POD -c agent"
+        die "no NEW report rows after ${TIMEOUT}s: report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES (baseline $BASE_WINDOWS/$BASE_REPORTS/$BASE_SAMPLES, agent_id=${AGENT_ID:-unresolved}). A non-zero baseline means this environment already held rows from an earlier run, and this run added none; a zero baseline means the agent is not enrolled yet -- if it logged 'agent.identity_mismatch', run 'bash scripts/env-up.sh --profile train0 --agent' (it writes control.agent) and re-check. In both cases start with: kubectl -n $AGENT_NS logs $AGENT_POD -c agent --tail=50"
     fi
     sleep 2
 done
-ok "report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES"
+ok "report_window=$WINDOWS (baseline $BASE_WINDOWS) report=$REPORTS (baseline $BASE_REPORTS) report_sample=$SAMPLES (baseline $BASE_SAMPLES)"
 
 # ------------------------------------------------------------------------------
 # step 4: referential integrity -- every child row has its parent
