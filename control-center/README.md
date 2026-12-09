@@ -202,3 +202,6 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
   `PASS report_window=8 report=433 report_sample=33 truncated=PASS` 且 0 mismatched**，
   证据见 `verification/REPORT-e8.md` 与 `verification/REPORT-e10.md`，`Watch` 仍
   `UNIMPLEMENTED`（流式订阅留到后续迭代）。
+- **k3d 开发集群换网后 kubectl 不可用**：kubeconfig 的 server 若为
+  `https://host.docker.internal:6550`，它依赖 Docker Desktop 一次性写入的宿主 hosts 静态条目，
+  换网后不会更新；自查命令与三条恢复路径见 [`docs/runbooks/k3d-dev-env.md`](../docs/runbooks/k3d-dev-env.md)。

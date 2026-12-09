@@ -32,3 +32,4 @@
 | `outer-workspace-cleanup.md` | 清理外层 `docs/`、`verification/` 重复副本 | 已执行（2026-11-18，见该文件 §9） |
 | `repo-hardening.md` | GitHub 侧仓库加固（Issues、模板、gate 规则、分支清理） | 未执行 |
 | `coverage-cold-start.md` | 覆盖率步骤冷启动验收（`gh cache delete --all` 后 push 必须绿，冷+热各一次） | 待回填 |
+| `k3d-dev-env.md` | k3d 开发集群换网后 kubectl 不可用（kubeconfig server 指向 `host.docker.internal` / 旧 IP）的恢复 | 已执行（2026-12-10，见该文件 §6） |

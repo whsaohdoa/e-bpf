@@ -219,6 +219,13 @@ command -v kubectl >/dev/null 2>&1 || fail "kubectl is required but not on PATH"
 kubectl config current-context 2>/dev/null | grep -qx "k3d-$CLUSTER" \
     || fail "kubectl context is not k3d-$CLUSTER; start the integration environment with: bash scripts/env-up.sh --profile train0 --agent"
 
+# Probe the API before the timed steps: a stopped cluster or a kubeconfig server that
+# still points at a stale address would otherwise surface as a ${READY_TIMEOUT}s
+# "pod not Ready" timeout with no hint about the real cause. READY_TIMEOUT still
+# governs step 1; this probe only distinguishes "API down" from "Pod not Ready".
+kubectl -n "$AGENT_NS" get pod "$AGENT_POD" --request-timeout=10s >/dev/null 2>&1 \
+    || die "kube API is unreachable (the cluster may be stopped, or the kubeconfig server points at a stale address); check: kubectl get --raw=/readyz --request-timeout=10s; recover with: k3d cluster start $CLUSTER and kubectl config set-cluster k3d-$CLUSTER --server=https://127.0.0.1:6550 (see docs/runbooks/k3d-dev-env.md)"
+
 # ------------------------------------------------------------------------------
 # step 1: the Pod is Ready
 # ------------------------------------------------------------------------------

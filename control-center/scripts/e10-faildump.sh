@@ -22,6 +22,8 @@
 #     web-previous.log       cc-web logs of the previous (restarted) container
 #     mgmt.log               cc-mgmt logs
 #     cc-train0-describe.txt cc-train0 pods describe + recent events
+#     kube-api.txt           kubeconfig server value + k3d cluster list
+#     agent-image.txt        probe-agent container imageIDs and states
 #     agent-row.txt          control.agent rows bound to machine_id=probe-agent
 #     windows.txt            the most recent control.report_window rows
 #     counts.txt             report_window / report / report_sample counts
@@ -129,6 +131,10 @@ psql_query() {
 {
     printf 'e10-faildump %s\n\n' "$TS"
     printf 'kubectl context: %s\n' "$(kubectl config current-context 2>&1)"
+    # The kubeconfig server is the first thing to check when kubectl fails: a stale
+    # host.docker.internal entry survives host network changes and is written only
+    # once by Docker Desktop (see docs/runbooks/k3d-dev-env.md).
+    printf 'kube API server: %s\n' "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>&1)"
     printf 'clusters:\n'
     k3d cluster list 2>&1 || true
     printf '\nagent namespace=%s pod=%s\n' "$AGENT_NS" "$AGENT_POD"
@@ -137,7 +143,7 @@ psql_query() {
         "$PG_NS" "$PG_STS" "$PG_DB" "$PG_USER"
     printf 'machine_id=%s\n' "$MACHINE_ID"
     printf 'tls dir=%s\n' "${CC_TLS_DIR:-$ROOT/.tmp/tls}"
-    printf '\nfiles: describe-pod.txt pod.yaml pods.txt events.txt agent.log load.log'
+    printf '\nfiles: kube-api.txt agent-image.txt describe-pod.txt pod.yaml pods.txt events.txt agent.log load.log'
     printf ' netns.log control.log web.log web-previous.log mgmt.log cc-train0-describe.txt'
     printf ' agent-row.txt windows.txt counts.txt errors.txt\n'
 } >"$OUT_DIR/summary.txt" 2>&1 || true
@@ -147,6 +153,10 @@ write_to describe-pod.txt kubectl -n "$AGENT_NS" describe pod "$AGENT_POD"
 write_to pod.yaml kubectl -n "$AGENT_NS" get pod "$AGENT_POD" -o yaml
 write_shell pods.txt "kubectl -n $AGENT_NS get pods -o wide; echo; kubectl -n $CONTROL_NS get pods -o wide; echo; kubectl get nodes"
 write_shell events.txt "kubectl -n $AGENT_NS get events --sort-by=.lastTimestamp 2>&1 | tail -n 40"
+# kube API identity: when kubectl fails, a stale kubeconfig server is the usual
+# suspect, so record it next to the cluster list before collecting Pods/logs.
+write_shell kube-api.txt "kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'; echo; echo; k3d cluster list"
+write_shell agent-image.txt "kubectl -n $AGENT_NS get pod $AGENT_POD -o jsonpath='{range .status.containerStatuses[*]}{.name}{\" ready=\"}{.ready}{\" imageID=\"}{.imageID}{\" state=\"}{.state}{\"\\n\"}{end}'"
 
 note "collecting logs"
 write_to agent.log kubectl -n "$AGENT_NS" logs "$AGENT_POD" -c agent --tail=400 --timestamps
