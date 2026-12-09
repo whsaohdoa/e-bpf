@@ -132,7 +132,11 @@ bash scripts/k3d-down.sh
 命名空间 + 两个 TLS secret + 9090 单向放行（E8，`scripts/k3d-agent-check.sh` 验收）+
 特权 `probe-agent` Pod（E10：固定 machine_id、Pod 内 veth 对、`e10-check.sh` 断言三表入库）、
 一键环境编排（E10：`scripts/env-up.sh`/`env-check.sh`/`env-down.sh`）、CI 档位
-（`.github/workflows/e10.yml`：L2 compose 冒烟 PR 阻断、L3 k3d 真机链路 nightly 非阻断）。
+（`.github/workflows/e10.yml`：L2 compose 冒烟 PR 阻断、L3 k3d 真机链路 nightly 非阻断）、
+**只读流量查询 API**（`/internal/v1/traffic/{summary,timeseries,topn,windows,samples}`，
+按源前缀级口径查询 `control.report`/`report_window`/`report_sample`，契约见 `docs/query-api.md`；
+无鉴权、靠 netpol/loopback 限制；不返回精确 `src_addr/src_port`，`five_tuple` 仅展示；
+实测 1000 窗口/30 天 `summary` P95≈90ms）。
 
 还没有（对应计划后续切片，不假装完成）：
 
@@ -149,6 +153,8 @@ bash scripts/k3d-down.sh
   配套 schema 已就位（`control-006…011`：agent 侧列、`config_version.document` 改 `bytea`；`control-011` 给 `report_sample.key_hash` 加 32 字节 `CHECK`；
   report/report_window/report_sample/config_ack），结构断言在 `scripts/db-verify.sql`
 - 6 个负向验收用例（`Train0-Plan-6x1.md:36`）目前只有 `/api/machines` 一条形状断言
+- 流量查询 API 的配套运维观测与 CI 验收（O5/WP5）、样本分区保留（O4/WP4）、Watch（O3/WP3）均未做；
+  查询 API 本身无鉴权（与现有 `/internal/v1/*` 一致），只在 `cc.role=control` 注册
 - 种子里的 `password_hash` 是 `!pending` 占位，S1-2 换 Argon2id，不允许手写 hash
 
 ## 7. 目录

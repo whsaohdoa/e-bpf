@@ -46,6 +46,11 @@ jobs:
           filters: |
             cc:
               - 'control-center/**'
+              # Doc-only edits under control-center/ (README, docs/, any *.md) don't affect
+              # the build artifacts; excluding them keeps doc-only changes to the guard
+              # jobs (changes/gate) instead of running mvn + vite + manifest checks.
+              - '!control-center/**/*.md'
+              - '!control-center/docs/**'
               # The proto the control plane compiles is a copy of this file; editing it must
               # run the byte-for-byte drift gate below, not silently skip this workflow.
               - 'agent/proto/**'
