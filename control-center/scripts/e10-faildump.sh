@@ -27,6 +27,9 @@
 #     agent-row.txt          control.agent rows bound to machine_id=probe-agent
 #     windows.txt            the most recent control.report_window rows
 #     counts.txt             report_window / report / report_sample counts
+#     cursor-epoch.txt       reported_cursor and its epoch high bits per agent row
+#     agent-epoch.json       the agent state directory's epoch.json (epoch, machine_id)
+#     agent-spool.txt        state dir / spool / deadletter / quarantine listings
 #     errors.txt             filtered error lines from the logs above
 #
 # The last line on stdout is the evidence directory, so the caller can do
@@ -145,7 +148,7 @@ psql_query() {
     printf 'tls dir=%s\n' "${CC_TLS_DIR:-$ROOT/.tmp/tls}"
     printf '\nfiles: kube-api.txt agent-image.txt describe-pod.txt pod.yaml pods.txt events.txt agent.log load.log'
     printf ' netns.log control.log web.log web-previous.log mgmt.log cc-train0-describe.txt'
-    printf ' agent-row.txt windows.txt counts.txt errors.txt\n'
+    printf ' agent-row.txt windows.txt counts.txt cursor-epoch.txt agent-epoch.json agent-spool.txt errors.txt\n'
 } >"$OUT_DIR/summary.txt" 2>&1 || true
 
 note "describing pod/$AGENT_POD"
@@ -207,6 +210,19 @@ else
         "$MACHINE_ID" >>"$OUT_DIR/counts.txt" 2>&1 || true
     printf 'no agent row\n' >"$OUT_DIR/windows.txt" 2>&1 || true
 fi
+
+# The window_id high bits are the agent epoch (§5.6): when reports are rejected as
+# report.window_too_old, the first question is which epoch the control plane
+# recorded versus the one the agent's state directory currently holds. Both sides
+# plus the spool backlog belong in the evidence, not in a follow-up kubectl call.
+note "collecting epoch evidence"
+STATE_DIR="${CC_AGENT_STATE_DIR:-/var/lib/probe-agent}"
+cursor_query() {
+    psql_query "select agent_id, machine_id, reported_cursor, reported_cursor >> 40 as cursor_epoch from control.agent order by reported_cursor desc nulls last limit 10"
+}
+write_to cursor-epoch.txt cursor_query
+write_to agent-epoch.json kubectl -n "$AGENT_NS" exec "$AGENT_POD" -c agent -- cat "$STATE_DIR/epoch.json"
+write_shell agent-spool.txt "kubectl -n $AGENT_NS exec $AGENT_POD -c agent -- sh -c 'ls -la $STATE_DIR; echo; ls -la $STATE_DIR/spool; echo; ls -la $STATE_DIR/spool/deadletter; echo; ls -la $STATE_DIR/spool/quarantine'"
 
 note "filtering error lines"
 {
