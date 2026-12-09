@@ -260,6 +260,36 @@ else
 fi
 
 # ------------------------------------------------------------------------------
+# step 1c: preflight -- epoch/cursor coherence
+# ------------------------------------------------------------------------------
+# The control plane only accepts strictly increasing window_id per agent and
+# treats its cursor as authoritative (§5.6): an agent whose local epoch is BELOW
+# the epoch already recorded in control.agent starts its counter from the cursor
+# hint, so every window it reports is dead-lettered as `report.window_too_old`
+# and this run can never grow the tables. That is the failure mode behind a
+# silent "no new rows" run on a cluster where probe-agent was recreated after an
+# earlier check (a second agent instance pushes the cursor into its own epoch).
+# Detect it before sending anything, instead of 30 s later.
+AGENT_EPOCH=""
+CURSOR=""
+CURSOR_EPOCH=""
+if [ -n "$AGENT_ID" ]; then
+    EPOCH_JSON="$(kubectl -n "$AGENT_NS" exec "$AGENT_POD" -c agent -- \
+        cat "${CC_AGENT_STATE_DIR:-/var/lib/probe-agent}/epoch.json" 2>/dev/null)" || EPOCH_JSON=""
+    AGENT_EPOCH="$(printf '%s' "$EPOCH_JSON" | sed -n 's/.*"epoch"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+    CURSOR="$(psql_scalar "select coalesce(max(reported_cursor), 0) from control.agent where agent_id = '$AGENT_ID'")" || CURSOR=""
+    if [[ "$AGENT_EPOCH" =~ ^[0-9]+$ ]] && [[ "$CURSOR" =~ ^[0-9]+$ ]] && [ "$CURSOR" -gt 0 ]; then
+        CURSOR_EPOCH=$((CURSOR >> 40))
+        log "epoch check: agent epoch=$AGENT_EPOCH, control.agent.reported_cursor=$CURSOR (cursor epoch $CURSOR_EPOCH)"
+        if [ "$AGENT_EPOCH" -lt "$CURSOR_EPOCH" ]; then
+            die "agent epoch $AGENT_EPOCH is behind the recorded cursor epoch $CURSOR_EPOCH: per §5.6 the control plane cursor is authoritative, so every window this agent reports is rejected as report.window_too_old and the tables can never grow. Recreate the pod so a fresh state directory resolves to epoch $((CURSOR_EPOCH + 1)): kubectl -n $AGENT_NS delete pod $AGENT_POD; kubectl apply -f control-center/deploy/k3d/k8s/80-agent-pod.yaml; kubectl -n $AGENT_NS wait --for=condition=Ready pod/$AGENT_POD --timeout=${READY_TIMEOUT}s"
+        fi
+    else
+        log "epoch check skipped (agent epoch '${AGENT_EPOCH:-?}', reported_cursor '${CURSOR:-?}')"
+    fi
+fi
+
+# ------------------------------------------------------------------------------
 # step 2: send the first batch
 # ------------------------------------------------------------------------------
 send_batch "$COUNT"
