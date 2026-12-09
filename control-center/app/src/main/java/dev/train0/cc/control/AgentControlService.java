@@ -345,13 +345,12 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
                 } else {
                     hasIpv6 = true;
                 }
-                if (hasIpv4 && hasIpv6) {
-                    throw malformed(window.getWindowId()
-                            + ": all aggregates of one window must share one family");
-                }
             }
-            // §4.2: the shared prefix length is 1..32 (v4) / 1..128 (v6) when that family is
-            // present, and may be 0 only for a window that has no aggregate of that family.
+            // §4.2: a window may carry both families. The data plane buckets every packet of the
+            // interval into one window, so a mixed window is the normal case, and the two prefix
+            // lengths travel side by side in the window header (report_window.src_prefix_v{4,6}_bits).
+            // The shared prefix length is 1..32 (v4) / 1..128 (v6) when that family is present, and
+            // may be 0 only for a window that has no aggregate of that family.
             if (hasIpv4 && window.getSrcPrefixV4Bits() == 0) {
                 throw malformed(window.getWindowId()
                         + ": src_prefix_v4_bits must be 1..32 for a window with IPv4 aggregates");

@@ -200,7 +200,10 @@ class ReportValidationTest {
     }
 
     @Test
-    void mixedFamiliesInOneWindowAreRejected() {
+    void mixedFamiliesInOneWindowPassValidation() {
+        // The data plane buckets every packet of one interval into the same window id, so an IPv4
+        // aggregate and an IPv6 aggregate of the same interval share one WindowReport; each family
+        // keeps its own prefix length in the window header.
         WindowReport window = TestFixtures.windowBuilder(1)
                 .setSrcPrefixV4Bits(24)
                 .setSrcPrefixV6Bits(64)
@@ -210,7 +213,23 @@ class ReportValidationTest {
                         .build())
                 .build();
 
-        assertRejected(window, "family");
+        assertThatCode(() -> AgentControlService.validateWindowShape(List.of(window)))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void mixedFamilyWindowWithZeroBitsForAPresentFamilyIsRejected() {
+        // Accepting the mix must not weaken the per-family prefix check.
+        WindowReport window = TestFixtures.windowBuilder(1)
+                .setSrcPrefixV4Bits(0)
+                .setSrcPrefixV6Bits(64)
+                .addAggregates(validAggregate())
+                .addAggregates(TestFixtures.aggregateBuilder(2)
+                        .setFamily(Family.FAMILY_IPV6)
+                        .build())
+                .build();
+
+        assertRejected(window, "src_prefix_v4_bits");
     }
 
     @Test

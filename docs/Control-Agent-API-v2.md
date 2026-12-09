@@ -433,9 +433,12 @@ message WindowReport {
   // this window shares it. The control plane stores it once on the window.
   uint64 config_version = 6;
   // Source prefix length actually applied by the data plane for this window,
-  // from ProbeConfig.src_prefix_v4 / src_prefix_v6. 0 = unknown/not applicable
-  // (a window may contain only one family). Required so the control plane can
-  // render a masked 16-byte src_prefix as CIDR without re-deriving the mask.
+  // from ProbeConfig.src_prefix_v4 / src_prefix_v6. A window may carry both
+  // families (the data plane buckets one interval into a single window), and
+  // each family is rendered with its own length. 0 = unknown/not applicable for
+  // that family, which then must have no aggregate in this window. Required so
+  // the control plane can render a masked 16-byte src_prefix as CIDR without
+  // re-deriving the mask.
   uint32 src_prefix_v4_bits = 7;
   uint32 src_prefix_v6_bits = 8;
   repeated Aggregate aggregates = 9;
@@ -559,8 +562,8 @@ message ConfigNotification {
 | 4 | `window_start` | `Timestamp` | 否 | 仅展示；对齐一律用 `window_id` |
 | 5 | `truncated` | `bool` | 是 | 因 wire 预算/批次限制丢行；`true` 且无 `aggregates` = 显式声明整窗数据被丢弃（墓碑/缺口） |
 | 6 | `config_version` | `uint64` | 是 | 该窗口生效的配置版本；`0` = 无已发布配置/默认配置；**窗口级**，窗口内所有 `Aggregate` 共享 |
-| 7 | `src_prefix_v4_bits` | `uint32` | 是 | IPv4 源前缀长度 1..32；`0` = 未知/不适用（仅 family=6 的窗口可为 0） |
-| 8 | `src_prefix_v6_bits` | `uint32` | 是 | IPv6 源前缀长度 1..128；`0` = 未知/不适用（仅 family=4 的窗口可为 0） |
+| 7 | `src_prefix_v4_bits` | `uint32` | 是 | IPv4 源前缀长度 1..32；`0` = 未知/不适用，该窗口内不得有 family=4 的行（同一窗口可同时含两族） |
+| 8 | `src_prefix_v6_bits` | `uint32` | 是 | IPv6 源前缀长度 1..128；`0` = 未知/不适用，该窗口内不得有 family=6 的行（同一窗口可同时含两族） |
 | 9 | `aggregates` | `repeated Aggregate` | 是 | 本窗口聚合行（§4.4） |
 | 10 | `samples` | `repeated Sample` | 是 | 本窗口首包样本（display-only）；字段保持 3 个，不变 |
 
@@ -676,7 +679,7 @@ enum Direction {
 
 #### 5.5.2 窗口级元数据与配置延迟应用（v2）
 
-`WindowReport.config_version`（字段 6）与两个前缀长度（字段 7/8）是**窗口级**元数据：只在窗口关闭时写入，同一窗口只允许一个版本/一组 bits，窗口内所有 `Aggregate` 行共享；控制面只把这三个值存在 `report_window`，不逐行存版本。
+`WindowReport.config_version`（字段 6）与两个前缀长度（字段 7/8）是**窗口级**元数据：只在窗口关闭时写入，同一窗口只允许一个版本/一组 bits，窗口内所有 `Aggregate` 行共享；控制面只把这三个值存在 `report_window`，不逐行存版本。一个窗口可以同时包含两族聚合：数据面按 `window_id` 分窗，同一时间窗口的 IPv4 与 IPv6 包天然落进同一个 `WindowReport`，控制面按行 `family` 用对应的 bits 渲染 CIDR，因此混合不是违规。
 
 - `config_version = 0` = 该窗口没有已发布配置（默认配置）。
 - 两个 bits 来自该窗口生效的 `ProbeConfig.src_prefix_v4/v6`；默认配置时为默认配置实际写入 data path 的值，**不允许凭空填 0**。`0` 只表示未知/不适用（如只含 IPv6 行的窗口，v4 bits 为 0）。

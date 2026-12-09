@@ -236,6 +236,60 @@ kubectl -n "$AGENT_NS" wait --for=condition=Ready "pod/$AGENT_POD" \
 ok "pod/$AGENT_POD is Ready"
 
 # ------------------------------------------------------------------------------
+# step 1b: baseline -- the run must be repeatable on an already-used environment
+# ------------------------------------------------------------------------------
+# Steps 3 and 5 assert that the tables GROW. On a cluster where an earlier run
+# already wrote rows (a plain re-run, not a fresh env-up) "the tables hold rows"
+# is always true, and the silent breakage would surface only in step 5, after a
+# second batch and another ${TIMEOUT}s of polling. Record what is there before the
+# first batch and require rows beyond it instead.
+AGENT_ID="$(resolve_agent_id 2>/dev/null)" || AGENT_ID=""
+BASE_WINDOWS=0
+BASE_REPORTS=0
+BASE_SAMPLES=0
+if [ -n "$AGENT_ID" ]; then
+    if raw="$(three_counts 2>/dev/null)"; then
+        IFS='|' read -r bw br bs <<<"$raw" || true
+        [[ "$bw" =~ ^[0-9]+$ ]] && BASE_WINDOWS=$bw
+        [[ "$br" =~ ^[0-9]+$ ]] && BASE_REPORTS=$br
+        [[ "$bs" =~ ^[0-9]+$ ]] && BASE_SAMPLES=$bs
+    fi
+    log "baseline for agent_id '$AGENT_ID': report_window=$BASE_WINDOWS report=$BASE_REPORTS report_sample=$BASE_SAMPLES"
+else
+    log "baseline: machine_id '$MACHINE_ID' has no control.agent row yet (first run on this environment)"
+fi
+
+# ------------------------------------------------------------------------------
+# step 1c: preflight -- epoch/cursor coherence
+# ------------------------------------------------------------------------------
+# The control plane only accepts strictly increasing window_id per agent and
+# treats its cursor as authoritative (§5.6): an agent whose local epoch is BELOW
+# the epoch already recorded in control.agent starts its counter from the cursor
+# hint, so every window it reports is dead-lettered as `report.window_too_old`
+# and this run can never grow the tables. That is the failure mode behind a
+# silent "no new rows" run on a cluster where probe-agent was recreated after an
+# earlier check (a second agent instance pushes the cursor into its own epoch).
+# Detect it before sending anything, instead of 30 s later.
+AGENT_EPOCH=""
+CURSOR=""
+CURSOR_EPOCH=""
+if [ -n "$AGENT_ID" ]; then
+    EPOCH_JSON="$(kubectl -n "$AGENT_NS" exec "$AGENT_POD" -c agent -- \
+        cat "${CC_AGENT_STATE_DIR:-/var/lib/probe-agent}/epoch.json" 2>/dev/null)" || EPOCH_JSON=""
+    AGENT_EPOCH="$(printf '%s' "$EPOCH_JSON" | sed -n 's/.*"epoch"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+    CURSOR="$(psql_scalar "select coalesce(max(reported_cursor), 0) from control.agent where agent_id = '$AGENT_ID'")" || CURSOR=""
+    if [[ "$AGENT_EPOCH" =~ ^[0-9]+$ ]] && [[ "$CURSOR" =~ ^[0-9]+$ ]] && [ "$CURSOR" -gt 0 ]; then
+        CURSOR_EPOCH=$((CURSOR >> 40))
+        log "epoch check: agent epoch=$AGENT_EPOCH, control.agent.reported_cursor=$CURSOR (cursor epoch $CURSOR_EPOCH)"
+        if [ "$AGENT_EPOCH" -lt "$CURSOR_EPOCH" ]; then
+            die "agent epoch $AGENT_EPOCH is behind the recorded cursor epoch $CURSOR_EPOCH: per §5.6 the control plane cursor is authoritative, so every window this agent reports is rejected as report.window_too_old and the tables can never grow. Recreate the pod so a fresh state directory resolves to epoch $((CURSOR_EPOCH + 1)): kubectl -n $AGENT_NS delete pod $AGENT_POD; kubectl apply -f control-center/deploy/k3d/k8s/80-agent-pod.yaml; kubectl -n $AGENT_NS wait --for=condition=Ready pod/$AGENT_POD --timeout=${READY_TIMEOUT}s"
+        fi
+    else
+        log "epoch check skipped (agent epoch '${AGENT_EPOCH:-?}', reported_cursor '${CURSOR:-?}')"
+    fi
+fi
+
+# ------------------------------------------------------------------------------
 # step 2: send the first batch
 # ------------------------------------------------------------------------------
 send_batch "$COUNT"
@@ -243,11 +297,11 @@ send_batch "$COUNT"
 # ------------------------------------------------------------------------------
 # step 3: wait until all three tables hold at least one row for this agent
 # ------------------------------------------------------------------------------
-log "3/6 polling report_window/report/report_sample (timeout ${TIMEOUT}s)"
+log "3/6 polling for new report_window/report/report_sample rows (timeout ${TIMEOUT}s)"
 AGENT_ID=""
-WINDOWS=0
-REPORTS=0
-SAMPLES=0
+WINDOWS=$BASE_WINDOWS
+REPORTS=$BASE_REPORTS
+SAMPLES=$BASE_SAMPLES
 deadline=$((SECONDS + TIMEOUT))
 while :; do
     if [ -z "$AGENT_ID" ]; then
@@ -264,16 +318,17 @@ while :; do
             [[ "$r" =~ ^[0-9]+$ ]] && REPORTS=$r
             [[ "$s" =~ ^[0-9]+$ ]] && SAMPLES=$s
         fi
-        if [ "$WINDOWS" -ge 1 ] && [ "$REPORTS" -ge 1 ] && [ "$SAMPLES" -ge 1 ]; then
+        if [ "$WINDOWS" -gt "$BASE_WINDOWS" ] && [ "$REPORTS" -gt "$BASE_REPORTS" ] \
+                && [ "$SAMPLES" -gt "$BASE_SAMPLES" ]; then
             break
         fi
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-        die "no report rows after ${TIMEOUT}s: report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES (agent_id=${AGENT_ID:-unresolved}); the agent registers over mTLS -- if it logged 'agent.identity_mismatch', the agent is not enrolled yet: run 'bash scripts/env-up.sh --profile train0 --agent' (it writes control.agent) and re-check; logs: kubectl -n $AGENT_NS logs $AGENT_POD -c agent"
+        die "no NEW report rows after ${TIMEOUT}s: report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES (baseline $BASE_WINDOWS/$BASE_REPORTS/$BASE_SAMPLES, agent_id=${AGENT_ID:-unresolved}). A non-zero baseline means this environment already held rows from an earlier run, and this run added none; a zero baseline means the agent is not enrolled yet -- if it logged 'agent.identity_mismatch', run 'bash scripts/env-up.sh --profile train0 --agent' (it writes control.agent) and re-check. In both cases start with: kubectl -n $AGENT_NS logs $AGENT_POD -c agent --tail=50"
     fi
     sleep 2
 done
-ok "report_window=$WINDOWS report=$REPORTS report_sample=$SAMPLES"
+ok "report_window=$WINDOWS (baseline $BASE_WINDOWS) report=$REPORTS (baseline $BASE_REPORTS) report_sample=$SAMPLES (baseline $BASE_SAMPLES)"
 
 # ------------------------------------------------------------------------------
 # step 4: referential integrity -- every child row has its parent
@@ -584,6 +639,30 @@ else
         restore_agent_state
     else
         trunc_skip "cannot free control.agent.machine_id for the second instance"
+    fi
+fi
+
+# Step 6 poisons the environment for the NEXT run: the second instance reported in
+# its own epoch and pushed control.agent.reported_cursor there, so the warm
+# probe-agent (older epoch) would have every window rejected as window_too_old.
+# Recreate the Pod so the next e10-check starts from a fresh state directory, which
+# resolves to epoch_of(cursor)+1. This is a bare Pod with no controller, so deleting
+# it is not enough -- the manifest has to be re-applied. Best effort on purpose: a
+# cleanup problem must never turn a PASS into a failure.
+if [ "$TRUNCATED" = PASS ]; then
+    log "recreating pod/$AGENT_POD so the next run starts at a fresh epoch"
+    if kubectl -n "$AGENT_NS" delete pod "$AGENT_POD" --wait=true --timeout="${READY_TIMEOUT}s" >/dev/null 2>&1; then
+        if kubectl apply -f "$SCRIPT_DIR/../deploy/k3d/k8s/80-agent-pod.yaml" >/dev/null 2>&1; then
+            if kubectl -n "$AGENT_NS" wait --for=condition=Ready pod/"$AGENT_POD" --timeout="${READY_TIMEOUT}s" >/dev/null 2>&1; then
+                ok "pod/$AGENT_POD recreated with a fresh state directory (next run starts at a new epoch)"
+            else
+                warn "pod/$AGENT_POD did not become Ready within ${READY_TIMEOUT}s; the next run may be stopped by the epoch preflight"
+            fi
+        else
+            warn "could not re-apply $SCRIPT_DIR/../deploy/k3d/k8s/80-agent-pod.yaml; the next run may be stopped by the epoch preflight"
+        fi
+    else
+        warn "could not delete pod/$AGENT_POD; the next run may be stopped by the epoch preflight"
     fi
 fi
 
