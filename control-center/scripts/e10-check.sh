@@ -642,6 +642,30 @@ else
     fi
 fi
 
+# Step 6 poisons the environment for the NEXT run: the second instance reported in
+# its own epoch and pushed control.agent.reported_cursor there, so the warm
+# probe-agent (older epoch) would have every window rejected as window_too_old.
+# Recreate the Pod so the next e10-check starts from a fresh state directory, which
+# resolves to epoch_of(cursor)+1. This is a bare Pod with no controller, so deleting
+# it is not enough -- the manifest has to be re-applied. Best effort on purpose: a
+# cleanup problem must never turn a PASS into a failure.
+if [ "$TRUNCATED" = PASS ]; then
+    log "recreating pod/$AGENT_POD so the next run starts at a fresh epoch"
+    if kubectl -n "$AGENT_NS" delete pod "$AGENT_POD" --wait=true --timeout="${READY_TIMEOUT}s" >/dev/null 2>&1; then
+        if kubectl apply -f "$SCRIPT_DIR/../deploy/k3d/k8s/80-agent-pod.yaml" >/dev/null 2>&1; then
+            if kubectl -n "$AGENT_NS" wait --for=condition=Ready pod/"$AGENT_POD" --timeout="${READY_TIMEOUT}s" >/dev/null 2>&1; then
+                ok "pod/$AGENT_POD recreated with a fresh state directory (next run starts at a new epoch)"
+            else
+                warn "pod/$AGENT_POD did not become Ready within ${READY_TIMEOUT}s; the next run may be stopped by the epoch preflight"
+            fi
+        else
+            warn "could not re-apply $SCRIPT_DIR/../deploy/k3d/k8s/80-agent-pod.yaml; the next run may be stopped by the epoch preflight"
+        fi
+    else
+        warn "could not delete pod/$AGENT_POD; the next run may be stopped by the epoch preflight"
+    fi
+fi
+
 # Final snapshot for the PASS line (the second batch may have added rows meanwhile).
 if raw="$(three_counts 2>/dev/null)"; then
     IFS='|' read -r WINDOWS REPORTS SAMPLES <<<"$raw" || true
