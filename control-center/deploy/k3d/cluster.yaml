@@ -8,6 +8,14 @@ metadata:
 servers: 1
 agents: 0
 kubeAPI:
+  # Pin the API host to loopback: k3d writes this value into the kubeconfig server
+  # AND appends it to the k3s --tls-san list, so the API address stays valid across
+  # host network changes. Without it k3d substitutes host.docker.internal, which only
+  # works through a one-off hosts entry that Docker Desktop wrote at install time;
+  # once the host changes network that name resolves to a dead IP and every kubectl
+  # call fails. 127.0.0.1 is host-local: never copy this kubeconfig into a container
+  # or another machine (see docs/runbooks/k3d-dev-env.md).
+  host: "127.0.0.1"
   hostPort: "6550"
 ports:
   - port: 8080:80

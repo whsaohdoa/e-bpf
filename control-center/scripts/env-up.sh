@@ -49,6 +49,9 @@ PROFILE=dev
 AGENT=0
 HOST_NETWORK=0
 BUILD=0
+# 1 once prepare_agent_image has run: profile_train0 builds the agent image before
+# k3d-up.sh, and ensure_agent_pod must not build it a second time.
+AGENT_IMAGE_PREPARED=0
 WIPE=0
 NEW_CERTS=0
 AGENT_IFACE="${PROBE_AGENT_IFACE:-}"
@@ -158,6 +161,46 @@ agent_image_exists() {
     docker image inspect "$PROBE_AGENT_IMAGE" >/dev/null 2>&1
 }
 
+# Build (or reuse) the agent image. Pure docker build: it needs no cluster, so the
+# train0 profile runs it before k3d-up.sh. Building only inside ensure_agent_pod used
+# to mean that any k3d-up.sh failure skipped --build entirely and left the previous
+# agent image (proto v1) serving while the control plane already spoke v2.
+prepare_agent_image() {
+    if [ "$AGENT_IMAGE_PREPARED" = 1 ]; then
+        return 0
+    fi
+    if [ "$BUILD" = 1 ] || ! agent_image_exists; then
+        build_agent_image
+    else
+        log "reusing existing image $PROBE_AGENT_IMAGE (use --build to rebuild)"
+    fi
+    AGENT_IMAGE_PREPARED=1
+}
+
+# verify_agent_image -- compare the image k3d imported with the image the Pod runs.
+# `k3d image import` cannot update a Pod that keeps running, so without this check a
+# stale agent image silently survives until e10-check.sh fails much later.
+verify_agent_image() {
+    local want got
+    want="$(docker image inspect --format '{{.Id}}' "$PROBE_AGENT_IMAGE" 2>/dev/null || true)"
+    got="$(kubectl -n "$AGENT_NS" get pod "$AGENT_POD" \
+        -o jsonpath='{.status.containerStatuses[0].imageID}' 2>/dev/null || true)"
+    # containerd/kubelet may report the ID with a runtime prefix.
+    got="${got#docker://}"
+    got="${got#containerd://}"
+    if [ -z "$want" ]; then
+        warn "cannot read the local image ID of $PROBE_AGENT_IMAGE; skipping the image check"
+        return 0
+    fi
+    if [ "$want" = "$got" ]; then
+        ok "pod/$AGENT_POD runs image $want"
+        return 0
+    fi
+    warn "pod/$AGENT_POD runs ${got:-<no imageID>} but $PROBE_AGENT_IMAGE is $want;" \
+        "the previous agent image may still be running (proto v1), so recreate the Pod:" \
+        "kubectl -n $AGENT_NS delete pod $AGENT_POD"
+}
+
 # The agent identity is the client certificate CN (agent_id) plus the SHA-256 of
 # the DER certificate (cert_fingerprint); AgentIdentityInterceptor compares both.
 openssl_x509() {
@@ -214,9 +257,7 @@ start_dev_agent_host_network() {
     local iface="${AGENT_IFACE:-lo}"
     [ -f "$TLS_DIR/client.crt" ] \
         || fail "missing $TLS_DIR/client.crt; run 'bash scripts/dev-certs.sh' (or env-up.sh --new-certs) first"
-    if [ "$BUILD" = 1 ] || ! agent_image_exists; then
-        build_agent_image
-    fi
+    prepare_agent_image
     # A-1 runs the same mTLS agent as train0, so the control plane must already
     # accept its certificate; enrollment is env-up's job until there is an API.
     enroll_agent_identity
@@ -320,11 +361,9 @@ wipe_cluster_pg() {
 ensure_agent_pod() {
     [ -f "$AGENT_POD_MANIFEST" ] \
         || fail "missing $AGENT_POD_MANIFEST; the privileged agent Pod is part of E10"
-    if [ "$BUILD" = 1 ] || ! agent_image_exists; then
-        build_agent_image
-    else
-        log "reusing existing image $PROBE_AGENT_IMAGE (use --build to rebuild)"
-    fi
+    # profile_train0 already built it before k3d-up.sh, so this is a no-op there; it
+    # still covers a direct call or a missing image.
+    prepare_agent_image
 
     log "importing $PROBE_AGENT_IMAGE into $CLUSTER"
     k3d image import -c "$CLUSTER" "$PROBE_AGENT_IMAGE" \
@@ -352,6 +391,9 @@ ensure_agent_pod() {
             || fail "pod/$AGENT_POD did not become Ready; inspect: bash scripts/e10-faildump.sh"
         ok "pod/$AGENT_POD is Ready"
     fi
+
+    # Checked after the import + rollout, when the Pod's imageID is meaningful.
+    verify_agent_image
 }
 
 profile_train0() {
@@ -368,6 +410,11 @@ profile_train0() {
     fi
     if [ "$WIPE" = 1 ]; then
         wipe_cluster_pg
+    fi
+    if [ "$AGENT" = 1 ]; then
+        # Build before k3d-up.sh: the build only needs docker, never the cluster, and
+        # building afterwards meant a k3d-up.sh failure silently skipped --build.
+        prepare_agent_image
     fi
     log "bringing up the k3d environment"
     bash "$SCRIPT_DIR/k3d-up.sh"
