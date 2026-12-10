@@ -28,6 +28,7 @@
 ### Fixed
 
 - E10 CI 加固：L2 显式排除 `schedule` 触发、镜像构建整步重试 3 次（Maven Central 429 曾打红门禁）、新增 `bash -n` 脚本语法门；L3 的 `cc-web` 补 `CHOWN/SETUID/SETGID` 能力、rollout 超时提到 300s、`k3d-up.sh` 失败自动落 `out/ci/e10/` 证据（本 PR）。
+- Git Bash（MSYS）下脚本路径加固：`e10-check.sh`/`e10-faildump.sh` 自关参数转换、收尾重建 Pod 改用相对路径并重试；`dev-certs.sh`/`migrate.sh`/`k3d-certs.sh`/`env-up.sh` 在命令级关转换并用 `winpath()` 预转宿主路径（#27）。
 
 ### Docs
 
