@@ -50,9 +50,12 @@ else
     args=(-Dliquibase.rollbackCount="$mode")
 fi
 
-docker run --rm \
+# Git Bash rewrites container paths in docker arguments (`-w /app`,
+# `-e MAVEN_CONFIG=/tmp/.m2`, the container half of -v), so opt out and pass the
+# host path already converted. No-op on Linux.
+MSYS2_ARG_CONV_EXCL='*' docker run --rm \
     --network "$COMPOSE_NET" \
-    -v "$ROOT/app:/app" \
+    -v "$(winpath "$ROOT/app"):/app" \
     -w /app \
     -e MAVEN_CONFIG=/tmp/.m2 \
     "${CC_MAVEN_IMAGE:-docker.1ms.run/library/maven:3.9-eclipse-temurin-21}" \

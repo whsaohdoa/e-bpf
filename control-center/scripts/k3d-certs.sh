@@ -38,7 +38,9 @@ if [ -f "$TLS_DIR/server.crt" ] && [ -f "$TLS_DIR/client.crt" ]; then
     if command -v openssl >/dev/null 2>&1; then
         san=$(openssl x509 -in "$TLS_DIR/server.crt" -noout -text 2>/dev/null) || san=
     else
-        san=$(docker run --rm -v "$TLS_DIR:/tls:ro" --entrypoint openssl "$CERT_IMAGE" \
+        # `-in /tls/server.crt` is a container path: keep it verbatim and convert
+        # only the host half of -v (Git Bash rewrites both otherwise).
+        san=$(MSYS2_ARG_CONV_EXCL='*' docker run --rm -v "$(winpath "$TLS_DIR"):/tls:ro" --entrypoint openssl "$CERT_IMAGE" \
                 x509 -in /tls/server.crt -noout -text 2>/dev/null) || san=
     fi
     if ! printf '%s' "$san" | grep -q 'cc-control\.cc-train0\.svc\.cluster\.local'; then
