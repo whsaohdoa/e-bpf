@@ -81,9 +81,13 @@ kubectl get --raw=/readyz --request-timeout=10s
 
 > Git Bash 注意：MSYS 会把形如 `/readyz`、`/usr/local/bin/xtask` 的参数改写成 Windows 路径，
 > 于是 `--raw=/readyz` 报 `NotFound`、`kubectl exec` 报 `no such file or directory`。这是 Git Bash
-> 的问题，不是脚本的问题，所以脚本里不做平台特判；在 Git Bash 下运行时把转换关掉即可：
-> `MSYS_NO_PATHCONV=1`（单条命令前缀），跑 `e10-check.sh` 用 `MSYS2_ARG_CONV_EXCL='*' bash scripts/e10-check.sh`。
-> Linux/macOS 与容器内不需要。
+> 的问题，不是脚本的问题，所以脚本里不做平台特判，只让需要保护的脚本自洽：
+> `e10-check.sh`/`e10-faildump.sh` 在脚本内整段 `export MSYS2_ARG_CONV_EXCL='*'`；`dev-certs.sh`/
+> `migrate.sh`/`k3d-certs.sh`/`env-up.sh`（dev-agent 容器）只在那个 `docker run` 上命令级关掉转换，
+> 并用 `winpath`（`lib.sh`，Windows 上即 `cygpath -m`）预先给出宿主路径。直接 `bash scripts/<name>.sh`
+> 即可；手工敲单条命令时用 `MSYS_NO_PATHCONV=1` 前缀。**不要全局 export `MSYS2_ARG_CONV_EXCL`**：
+> `docker build <context>` 这类纯宿主绝对路径仍依赖默认转换，关掉后 Docker 会拿到 `/d/repos/...`
+> 而失败。Linux/macOS 与容器内不需要这些。
 
 ```bash
 # 3) 证书 SAN 里是否含 127.0.0.1
@@ -184,8 +188,8 @@ kubectl get nodes
 # 预期：节点 Ready，无 Connection refused / no route to host
 ```
 
-端到端复验（需要集群与 agent 就绪）：`bash scripts/e10-check.sh` 输出 `PASS ...`（Git Bash 下按
-§3.2 注加 `MSYS2_ARG_CONV_EXCL='*'` 前缀）；失败时运行 `bash scripts/e10-faildump.sh` 留档，
+端到端复验（需要集群与 agent 就绪）：`bash scripts/e10-check.sh` 输出 `PASS ...`（Git Bash 下无需前缀，
+脚本已自处理 MSYS 参数转换，见 §3.2 注）；失败时运行 `bash scripts/e10-faildump.sh` 留档，
 先看它收集的 server 与 `k3d cluster list`。
 
 ## 5. 回滚

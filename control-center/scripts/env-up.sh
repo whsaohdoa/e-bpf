@@ -264,9 +264,11 @@ start_dev_agent_host_network() {
     log "replacing any previous $DEV_AGENT_CONTAINER"
     docker rm -f "$DEV_AGENT_CONTAINER" >/dev/null 2>&1 || true
     log "starting the A-1 host-network agent on interface $iface (escape hatch, not the default)"
-    docker run -d --name "$DEV_AGENT_CONTAINER" --network host --privileged \
+    # The container sees /tls/... paths in -v/-e; Git Bash would rewrite those to
+    # D:/..., so keep them verbatim and convert only the host half of -v.
+    MSYS2_ARG_CONV_EXCL='*' docker run -d --name "$DEV_AGENT_CONTAINER" --network host --privileged \
         --restart unless-stopped \
-        -v "$TLS_DIR:/tls:ro" \
+        -v "$(winpath "$TLS_DIR"):/tls:ro" \
         -e PROBE_AGENT_CONTROL_ENDPOINT="https://127.0.0.1:9090" \
         -e PROBE_AGENT_CA=/tls/ca.crt \
         -e PROBE_AGENT_CERT=/tls/client.crt \
