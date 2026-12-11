@@ -53,7 +53,11 @@ wait_api() {
     local timeout=$1 deadline=$((SECONDS + $1)) err=""
     log "probing the kube API at $API_SERVER (timeout ${timeout}s)"
     while :; do
-        if err="$(kubectl get --raw=/readyz --request-timeout=10s 2>&1)"; then
+        # Git Bash/MSYS rewrites the argument --raw=/readyz into a Windows path
+        # (e.g. /Apps/Git/readyz), so the API answers NotFound even when healthy;
+        # exclude only this argument from the conversion (see winpath in lib.sh).
+        if err="$(MSYS2_ARG_CONV_EXCL='--raw=' \
+            kubectl get --raw=/readyz --request-timeout=10s 2>&1)"; then
             return 0
         fi
         if [ "$SECONDS" -ge "$deadline" ]; then
