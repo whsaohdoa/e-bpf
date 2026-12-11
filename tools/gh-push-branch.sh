@@ -164,7 +164,8 @@ build_tree() { # $1=commit $2=parent $3=base_tree -> echoes remote tree sha
         ;;
       A|M|T)
         [ "$newmode" = "160000" ] && die "不支持子模块条目：$path"
-        blob="$(upload_blob "$newsha" "$path")"
+        blob="$(upload_blob "$newsha" "$path")" || die "上传 blob 失败（网络/API）：path=$path sha=$newsha"
+        [ -n "$blob" ] || die "上传 blob 返回空 sha：path=$path sha=$newsha"
         entry="{\"path\":$(json_str "$path"),\"mode\":\"$newmode\",\"type\":\"blob\",\"sha\":\"$blob\"}"
         ;;
       *) die "不支持的 diff 状态 '$status'：$path" ;;
@@ -219,7 +220,8 @@ for c in "${COMMITS[@]}"; do
   parent="$(git rev-parse "${c}^")"
   [ "$parent" = "$prev_local" ] || die "提交链非线性（merge/乱序）：$c 的父 $parent != 上一提交 $prev_local"
   log "=== [$idx/${#COMMITS[@]}] commit=$c parent=$parent"
-  tree="$(build_tree "$c" "$parent" "$prev_tree")"
+  tree="$(build_tree "$c" "$parent" "$prev_tree")" || die "构建远端 tree 失败：commit=$c（原因见上一行 ERROR）"
+  [ -n "$tree" ] || die "构建远端 tree 返回空 sha：commit=$c"
   remote_parent="${REMOTE_OF[$parent]}"
   [ -n "$remote_parent" ] || die "缺少父提交的远端 sha 映射：$parent"
   rcommit="$(create_commit "$c" "$tree" "$remote_parent")"
