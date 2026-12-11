@@ -1,6 +1,6 @@
 # 仓库加固（GitHub 侧）
 
-- 状态：**未执行**（本文件只给命令，不改任何设置）
+- 状态：**部分执行**（2026-12-11：Issues 启用、模板已存在、main 分支保护已按 §5.2 变体配置；CODEOWNERS 未启用。命令、验证输出与回滚方式见 §9）
 - 目标仓库：`whsaohdoa/e-bpf`（`probe/` 的 origin），默认分支 `main`
 - 权限：当前 gh 登录账号为 ADMIN；仍须逐条确认后再执行
 
@@ -114,7 +114,7 @@ gh api --method PUT "repos/$REPO/branches/main/protection" --input - <<'JSON'
 JSON
 ```
 
-`"required_pull_request_reviews": null` 即不要求 approve；`strict=false` 不要求分支最新。
+`"required_pull_request_reviews": null` 即不要求 approve；`strict=false` 不要求分支最新。2026-12-11 实际配置取 `enforce_admins: true`（管理员同样受 `gate` 约束），与下方示例的唯一差异见 §9。
 
 验证：
 
@@ -217,4 +217,15 @@ gh pr list --repo "$REPO" --state merged --limit 100 \
 
 ## 9. 是否已执行
 
-全部**未执行**。执行后逐条回填：命令、时间、执行人、验证输出、是否回滚。
+2026-12-11 核对并回填（执行人：agent，gh 账号为 ADMIN）：
+
+- **Issues**：已启用，`hasIssuesEnabled=true`；当时 0 条 issue（P0-A 后为 #31/#32 两条）。
+- **PR / Issue 模板**：`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/{task,bug}.md` 均存在。
+- **main 分支保护**：采用 §5.2 经典保护，`gh api repos/whsaohdoa/e-bpf/branches/main/protection` 实测
+  `required_status_checks.contexts=["gate"]`、`enforce_admins.enabled=true`、`required_pull_request_reviews=null`（0 approve）、
+  `allow_force_pushes=false`、`allow_deletions=false`。
+  与 §5.2 示例的唯一差异：`enforce_admins` 为 `true`，管理员也不能绕过 `gate`。
+- **CODEOWNERS**：未启用（单人维护，见 §6），无回滚动作。
+- **已合并远端分支**：删除记录见 `.tmp/deleted-branches.txt`（如执行）；`main` 为唯一长期分支。
+
+回滚：按上文各节命令执行（解除保护用 `DELETE branches/main/protection`，恢复前先确认门禁已绿）。

@@ -122,6 +122,6 @@ cargo xtask soak --minutes N             # 占位，未实现
 
 ## 9. 工具通道（dsh / agent 环境）
 
-- **远程仓库操作先加载 `gh` skill**：`git push`、开/改/合并 PR、评审与评论、issue、tag、release、分支保护、查 Actions，都先调用 `gh` skill 再执行，按其 `--json` / `gh api` 写法拿结构化输出；不要手拼 `curl` 调 API，也不要裸 `git push --force`。目的：省 token、鉴权与限流失败一次诊清。
+- **远程仓库操作先加载 `gh` skill**：`git push`、开/改/合并 PR、评审与评论、issue、tag、release、分支保护、查 Actions，都先调用 `gh` skill 再执行，按其 `--json` / `gh api` 写法拿结构化输出；不要手拼 `curl` 调 API，也不要裸 `git push --force`。目的：省 token、鉴权与限流失败一次诊清。在宿主机上git push操作失败时, 在容器中重试. 如果均失败, 再尝试github api.
 - **docker 操作一律用 `docker_*` 工具**：`docker_exec` / `docker_ps` / `docker_logs` / `docker_start` / `docker_build` / `docker_snapshot` 等，不要手拼 `docker` / `docker compose` shell 命令。宿主 pwsh 不可用时，这是唯一可用的命令行通道。
 - 进 `aya-dev` 跑 Rust：`docker_exec(container="aya-dev", command="cd /workspace/probe && cargo xtask …")`；路径映射见 §2。
