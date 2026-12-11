@@ -777,7 +777,7 @@ json_int_sum() {
 
 # json_count JSON KEY -- number of `"KEY":` occurrences.
 json_count() {
-    json_matches "$1" "\"$2\":[[:space:]]*:" | wc -l | tr -d ' '
+    json_matches "$1" "\"$2\"[[:space:]]*:" | wc -l | tr -d ' '
 }
 
 # json_string JSON KEY -- first `"KEY":"..."` value, empty for null/absent.
