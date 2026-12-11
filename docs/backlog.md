@@ -30,7 +30,7 @@
 | — | `probe/README.md:518` | fail-open 决策：接受并写明，还是排期改 fail-closed | 阻塞 | 数据面恒 `XDP_PASS` | 需 PO + 安全一起拍 |
 | — | 仓库根（0 tag） | 首个 tag（CHANGELOG 已补） | 未开始 | `CHANGELOG.md` 已建；`git tag` 仍为空 | 建议 M4 验收后从 `v0.2-w2` 起，按 `docs/PROCESS.md` §5 |
 | — | `.github/`（仅 3 个 workflow） | CODEOWNERS、main 分支保护 | 未开始 | PR/ISSUE 模板已补（本分支）；无 CODEOWNERS、无保护规则 | 按 `docs/runbooks/repo-hardening.md` 执行 |
-| S2-6/S2-7 | `docs/Train0-Plan-6x1.md:548-549`；`control-center/README.md:125-146`；`docs/adr/0005-report-tables-and-key-hash.md:41-42` | report 三表查询出口：S2-6 控制面 ingest+查询（机器/组/时间窗/TopN），S2-7 Web 流量页（样本详情）；先只读脚本/视图，再 API/面板 | 未开始 | 现状只有 `/api/health`、`/api/machines`；无 report 查询 API/页面，只能 `control-center/scripts/psql.sh control` 手工查；`control-center/scripts/db-verify.sql` 只断言结构 | 待决：查询用 mgmt 还是 control 角色（两库物理隔离，`control.report` 与 `mgmt.machine` 跨库展示需应用层拼装或视图）、分页/保留策略、Web 只读范围；设计先出文档（字段口径：`packets`、`first/last_seen_offset_ns`、`sample_dropped`、`degraded`），API/Web 契约随 S2-6/S2-7 再落 |
+| S2-6/S2-7 | `docs/Train0-Plan-6x1.md:548-549`；`control-center/README.md:125-146`；`docs/adr/0005-report-tables-and-key-hash.md:41-42` | report 三表查询出口：S2-6 控制面 ingest+查询（机器/组/时间窗/TopN），S2-7 Web 流量页（样本详情）；先只读脚本/视图，再 API/面板 | S2-6 部分完成（查询 API 已落地）；S2-7 未开始 | 控制面只读查询 API 已落地（#24 `c1fb2c5`，2026-12-09）：`/internal/v1/traffic/{summary,timeseries,topn,windows,samples}`，契约 `control-center/docs/query-api.md`，`TrafficQueryIT` 真 PG 覆盖；仍无 Web 流量页（S2-7 未开始）、无页面/视图，`control-center/scripts/db-verify.sql` 仍只断言结构 | 待决：查询角色已由 O2 事实回答——查询端点只在 `cc.role=control` 注册，mgmt 侧没有这些端点；Web 侧跨库拼装（`control.report` 与 `mgmt.machine`）仍需应用层拼装或视图，分页/保留策略与 Web 只读范围也仍待决；设计先出文档（字段口径：`packets`、`first/last_seen_offset_ns`、`sample_dropped`、`degraded`），API/Web 契约随 S2-6/S2-7 再落 |
 
 ## 3. 待拍板（D2–D10）
 
