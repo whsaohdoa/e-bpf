@@ -1,12 +1,12 @@
 name: chain
 
-# E10 的 CI 档位（设计 D5，决策记录见 docs/adr/0015-ci-tiering.md）。
+# 全链路验收的 CI 档位（源自 E10 设计 D5，决策记录见 docs/adr/0015-ci-tiering.md）。
 #
 #   L2（PR，阻断）：四镜像 `docker compose build` + compose 起栈 + `smoke.sh` + `audit-check.sh`。
 #       路径过滤命中 `control-center/**`、`probe/**`、本文件才跑；这是 CI 第一次真的
 #       `docker build` 四个镜像并把栈起起来（`control-center.yml` 只做不装 Docker 的校验）。
-#   L3（nightly + 手动，报告态）：k3d 全栈 + 特权 agent Pod + “造流 → XDP → 上报 → 三表”
-#       端到端断言（`chain-check.sh`）。`continue-on-error: true`：k3d-in-CI 有 flaky 风险，
+#   L3（nightly + 手动，报告态）：k3d 全栈 + 特权 agent Pod + “造流 → XDP → 上报 → 三表
+#       → 查询 API”端到端断言（`chain-check.sh`）。`continue-on-error: true`：k3d-in-CI 有 flaky 风险，
 #       先观察 2 周再决定是否升级为阻断（D5）；失败/成功都上传 `out/ci/chain/` 证据。
 #
 # 为什么 L2 不用 workflow 级 `paths:` 过滤：ADR-0011 已定——被跳过的 job 不会上报状态，
@@ -58,7 +58,7 @@ jobs:
               - '.github/workflows/chain.yml'
 
   l2:
-    name: L2 compose 冒烟（阻断）
+    name: L2 控制面冒烟（阻断）
     needs: changes
     # schedule 只跑 L3；push/dispatch 视为“全部改过”；PR 按 paths-filter 决定。
     # 显式排除 schedule：该事件的 payload 没有 `before`，dorny/paths-filter 会退化成
@@ -128,7 +128,7 @@ jobs:
         run: bash control-center/scripts/down.sh --wipe || true
 
   l3:
-    name: L3 k3d 真机链路（报告态，非阻断）
+    name: L3 全链路真机验收（报告态，非阻断）
     # L3 只在 nightly 与手动触发时跑，不进 PR 门（D5）。
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -155,14 +155,15 @@ jobs:
         run: bash control-center/scripts/env-up.sh --profile train0 --agent
 
       # 端到端断言：等 Pod Ready → 在 load 容器里 `xtask send` 造流 →
-      # 轮询三表计数 → 引用完整性 → 幂等。失败自动落 chain-faildump。
-      - name: 端到端断言（造流 → XDP → 上报 → 三表）
+      # 轮询三表计数 → 引用完整性 → 幂等 → 查询 API 与 PG 对账。失败自动落
+      # chain-faildump。
+      - name: 端到端断言（造流 → XDP → 上报 → 三表 → 查询）
         run: bash control-center/scripts/chain-check.sh
 
       # 成功也上传：G5 要的是“至少 1 次 green 记录 + out/ci/chain/ 证据”。
       # 两个候选路径都收：脚本以 control-center 为工作目录时是 control-center/out/ci/chain/，
       # 以仓库根为工作目录时是 out/ci/chain/；不存在的路径靠 if-no-files-found: ignore 放过。
-      - name: 上传 E10 证据
+      - name: 上传全链路证据
         if: always()
         uses: actions/upload-artifact@v4
         with:
