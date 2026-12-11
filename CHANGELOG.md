@@ -33,6 +33,7 @@
 - E10 CI 加固：L2 显式排除 `schedule` 触发、镜像构建整步重试 3 次（Maven Central 429 曾打红门禁）、新增 `bash -n` 脚本语法门；L3 的 `cc-web` 补 `CHOWN/SETUID/SETGID` 能力、rollout 超时提到 300s、`k3d-up.sh` 失败自动落 `out/ci/chain/` 证据（本 PR）。
 - Git Bash（MSYS）下脚本路径加固：`chain-check.sh`/`chain-faildump.sh` 自关参数转换、收尾重建 Pod 改用相对路径并重试；`dev-certs.sh`/`migrate.sh`/`k3d-certs.sh`/`env-up.sh` 在命令级关转换并用 `winpath()` 预转宿主路径（#27）。
 - k3d 开发集群 kube API 固定 loopback（修代理回环）并加固停机/镜像检出；`chain`/`e10` 脚本按 epoch 重置基线、preflight 清理、faildump 修复后可重复运行（#25、#26）。
+- Git Bash 下 `k3d-up.sh` 的 `/readyz` 探针误报“kube API 不可达”：MSYS 把参数改写成 Windows 路径（`/Apps/Git/readyz`）导致 apiserver 404；改为命令级 `MSYS2_ARG_CONV_EXCL='--raw='` 豁免（#34）。
 
 ### Docs
 
