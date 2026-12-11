@@ -119,15 +119,15 @@ kubectl apply -k deploy/k3d/k8s
 
 # Best-effort evidence on failure: kubectl only prints the generic
 # "timed out waiting for the condition", which hides the real cause (e.g. a container
-# that cannot start). The CI job keeps out/ci/e10/ for 14 days, so dump into it here
-# too; e10-faildump.sh never changes the caller's exit status by design.
+# that cannot start). The CI job keeps out/ci/chain/ for 14 days, so dump into it here
+# too; chain-faildump.sh never changes the caller's exit status by design.
 dump_evidence() {
     local dir=""
-    dir="$(bash "$SCRIPT_DIR/e10-faildump.sh" 2>/dev/null | tail -n 1)" || true
+    dir="$(bash "$SCRIPT_DIR/chain-faildump.sh" 2>/dev/null | tail -n 1)" || true
     if [ -n "$dir" ]; then
         log "failure evidence: $dir"
     else
-        log "e10-faildump.sh produced no evidence; inspect: kubectl -n cc-train0 get pods"
+        log "chain-faildump.sh produced no evidence; inspect: kubectl -n cc-train0 get pods"
     fi
 }
 

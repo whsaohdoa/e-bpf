@@ -143,7 +143,7 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 3. `cc.watch.enabled=false` 时 `Watch` 回 `UNIMPLEMENTED`，agent 回退轮询；开关可热更新或重启生效（二选一，写清）。
 4. 契约更新：首帧/版本/心跳/错误语义；写 ADR 0022（推送/回退/背压）；测试推送 ≤500ms、断连重连、回退。
 
-**DoD**：发布后 ≤500ms 推送；关闭开关后 agent 回退轮询且 e10 PASS；无流泄漏。
+**DoD**：发布后 ≤500ms 推送；关闭开关后 agent 回退轮询且 chain-check PASS；无流泄漏。
 **依赖**：WP1（新版本事件）；D-C。
 
 ### WP4 样本保留与分区（3.5）
@@ -162,9 +162,9 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 
 **任务**
 1. **观测（2）**：Micrometer Prometheus；指标 `cc_report_lag`、`cc_query_latency`、`cc_watch_connections`、`cc_watch_push_latency`、`cc_retention_dropped`、`cc_report_rows`；结构化日志含 `request_id/agent_id/version`；readiness 覆盖 DB、gRPC、watch。
-2. **CI（1.5）**：`control-center.yml` 加 `backend-tests`（Postgres 16 service + `deploy/images/cc-pg/initdb` + `CC_IT_PG=1 mvn test`）；`proto-check` 保持第一道；`e10.yml` L3 加查询断言（summary 计数 >0、TopN 有数据、`truncated` 场景仍 PASS），先非阻断，连续 2 次绿转阻断。
+2. **CI（1.5）**：`control-center.yml` 加 `backend-tests`（Postgres 16 service + `deploy/images/cc-pg/initdb` + `CC_IT_PG=1 mvn test`）；`proto-check` 保持第一道；`chain.yml` L3 加查询断言（summary 计数 >0、TopN 有数据、`truncated` 场景仍 PASS），先非阻断，连续 2 次绿转阻断。
 3. **性能（0.5）**：nightly 跑 `p95.sh` + 新 `QueryLatencyTest`，非阻断但发趋势。
-4. **验收脚本**：扩展 `e10-check.sh` 或新增 `scripts/control-plane-check.sh`，覆盖 §8.2 A1–A8。
+4. **验收脚本**：扩展 `chain-check.sh` 或新增 `scripts/control-plane-check.sh`，覆盖 §8.2 A1–A8。
 
 **DoD**：指标/readiness 可查；CI 三类检查绿；A1–A8 可重复执行。
 **依赖**：WP1–WP4。
@@ -253,7 +253,7 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 | 单测 | proto 字段映射、ingest、查询参数校验、分区命名、Watch 状态机 | `mvn -Dtest=... test` | PR 阻断 |
 | PG 集成 | 迁移 fresh+upgrade、维度写入/查询、TopN、keyset、分区 drop、P95 | `CC_IT_PG=1 mvn test`（新 job） | PR 阻断 |
 | 契约 | 两份 v2 proto 字节一致；全字段校验；Watch 首帧/心跳；无 v1 生成代码/引用 | `scripts/proto-check.sh` + 单测 | PR 阻断 |
-| E2E | E10 report 字段对账 + 查询断言 + `truncated` 场景 | `e10-check.sh` | nightly（先非阻断） |
+| E2E | E10 report 字段对账 + 查询断言 + `truncated` 场景 | `chain-check.sh` | nightly（先非阻断） |
 | 性能 | G1 P95≤3s；查询 P95<500ms（1k 窗口）；关窗可见≤5s | `p95.sh` + `QueryLatencyTest` | nightly（先非阻断） |
 | 保留 | dry-run 不改数据；drop 后查询可用；时区边界 | PG IT | PR 阻断 |
 
@@ -299,7 +299,7 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 ### 10.1 CI
 
 - `control-center.yml` 新增 `backend-tests`：Postgres 16 service，按序执行 `deploy/images/cc-pg/initdb/*.sql`，`CC_IT_PG=1 mvn test`；保留 `mvn package`。
-- `proto-check` 保持第一道；`e10.yml` L3 加 report 查询断言（先非阻断，连续 2 次绿转阻断）。
+- `proto-check` 保持第一道；`chain.yml` L3 加 report 查询断言（先非阻断，连续 2 次绿转阻断）。
 - 性能 job：nightly 跑 `p95.sh` + `QueryLatencyTest`，非阻断但发趋势。
 - 不新增前端 job（本计划不含 Web）。
 
@@ -371,7 +371,7 @@ proto v2 的 schema/codegen、agent 字段映射、窗口边界配置、control 
 3. 落 `control-015-report-v2` + control 写入/校验；cutover 预检无旧 agent/无数据，dev 迁移演练。
 4. 实现查询 API + PG IT；先用合成数据跑通 G3-CC（源前缀级）。
 5. 实现 `WatchStreamRegistry` + `NotifyDispatcher`，保留 `cc.watch.enabled` 回退；设计 `control-016` 分区/保留。
-6. 加 `backend-tests` PG job；把查询断言接进 `e10-check.sh`（先非阻断）。
+6. 加 `backend-tests` PG job；把查询断言接进 `chain-check.sh`（先非阻断）。
 
 ---
 

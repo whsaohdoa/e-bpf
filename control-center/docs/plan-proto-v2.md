@@ -288,7 +288,7 @@ ALTER TABLE control.report_window
    - 配置在窗口中途到达：不提前 ACK、不混版本、窗口关闭后 apply；`window_ms` 变更；
    - 空窗口/无流量时立即 apply；shutdown 路径不丢 pending。
 
-**DoD**：agent 单测全绿；e10 的 `report_sample` 字段对账更新为 v2 字段；窗口边界行为有测试覆盖。
+**DoD**：agent 单测全绿；chain-check 的 `report_sample` 字段对账更新为 v2 字段；窗口边界行为有测试覆盖。
 
 ### WP3 control 校验、落库与迁移（2.5 人日：BE 2.0 / QA 0.5）
 
@@ -303,7 +303,7 @@ ALTER TABLE control.report_window
 
 1. 查询实现按 §5.3：`src_prefix` group/filter 使用窗口 bits 渲染 CIDR；`rule_index` 可选关联 `config_version`；不暴露 `src_addr/src_port`。
 2. 更新 API 文档：`group_by` 合法值、`src_prefix` 的 CIDR 语义、样本过滤方式、`truncated` 行为。
-3. CI：`proto-check` 检查 v2 两副本；删除旧 agent 兼容测试；`backend-tests` 加 PG；`e10` 断言改用 v2 字段。
+3. CI：`proto-check` 检查 v2 两副本；删除旧 agent 兼容测试；`backend-tests` 加 PG；`chain` 断言改用 v2 字段。
 4. 删除/归档 v1 文档与代码引用；更新 `control-center/README.md` 的“还没有的”清单。
 
 **DoD**：查询单测/PG IT 绿；文档无 v1 引用；CI 第一道 proto-check 绿。
@@ -312,7 +312,7 @@ ALTER TABLE control.report_window
 
 1. 预检脚本：`control.agent` 无登记、上报表为空；否则中止并输出证据。
 2. 非生产环境整套演练：快照 → cutover 清空 → 迁移 → 同时部署 control+agent → 上报 → 查询 → 校验字段。
-3. e10/L3：`report/report_window/report_sample` 计数、维度字段、`truncated`、`five_tuple` 关联。
+3. chain/L3：`report/report_window/report_sample` 计数、维度字段、`truncated`、`five_tuple` 关联。
 4. 回滚演练：恢复快照 + 回退 v1 镜像；确认 v1/v2 不混合、文档写明只支持成对回退。
 5. 输出验收记录与上线 checklist。
 
@@ -357,7 +357,7 @@ ALTER TABLE control.report_window
 | V5 | 迁移 | fresh + upgrade 均成功；列 NOT NULL；check 约束生效；无旧数据依赖 |
 | V6 | 查询 | `src_prefix` 分组/过滤按 CIDR；无 `src_addr/src_port` 端点；样本可 join `report`；空结果 200 |
 | V7 | 负向校验 | 非法 direction/family/长度/端口/protocol/bits 被拒绝，不产生部分行 |
-| V8 | E2E/回滚 | e10 字段对账；预检/演练/回滚可重复；control+agent 成对切换 |
+| V8 | E2E/回滚 | chain 字段对账；预检/演练/回滚可重复；control+agent 成对切换 |
 
 ---
 
@@ -397,7 +397,7 @@ ALTER TABLE control.report_window
 1. **预检**：`control.agent` 无登记；`report*` 为空或已确认可丢弃；输出证据并归档。
 2. **快照**：控制库快照 + 当前 v1 control/agent 镜像 tag 记录。
 3. **落地代码**：WP1–WP4 合并；CI 全绿；`proto-check` v2 绿。
-4. **非生产演练**：cutover 清空 → `control-015` → 同时部署 v2 → 上报/查询/负向校验 → e10。
+4. **非生产演练**：cutover 清空 → `control-015` → 同时部署 v2 → 上报/查询/负向校验 → chain-check。
 5. **生产切换**：维护窗口内成对部署；先 control 后 agent 的间隔尽量短；切换后立即跑 V1–V8。
 6. **观察**：上报 accepted/duplicates/rejected、窗口延迟、查询 P95、错误日志；异常则整体回退。
 7. **回退**：恢复库快照 + 回退 v1 镜像；不尝试把 v2 数据迁回 v1；回退后记录原因。
@@ -411,7 +411,7 @@ ALTER TABLE control.report_window
 3. WP2：先写 `report.rs` 映射单测（固定向量），再实现 pending config/窗口边界。
 4. WP3：写 `control-015` 与 `ReportRepository` 变更；用空库跑 fresh + upgrade。
 5. WP4：查询按 §5.3 接维度；删除旧 agent 兼容测试。
-6. WP5：预检脚本 + 非生产演练 + e10 字段对账。
+6. WP5：预检脚本 + 非生产演练 + chain 字段对账。
 
 ---
 

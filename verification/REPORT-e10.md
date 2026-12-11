@@ -1,5 +1,7 @@
 # E10 验收报告：环境编排 / 特权 agent / 数据面与造流 / CI 档位
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 - 日期：2026-12-01
 - 计划：[`../docs/design/E10-implementation-plan.md`](../docs/design/E10-implementation-plan.md)
 - 设计：[`../docs/design/E10-environment-and-harness.md`](../docs/design/E10-environment-and-harness.md)
@@ -14,9 +16,9 @@
 | DoD | 结论 | 证据 |
 |---|---|---|
 | G1 一键起环境 | **部分验证**：三脚本 + Makefile 静态与 `--help` 全绿；`docker compose config -q`、`kustomize` 通过；`env-up --profile dev` 与 `env-down` 残留检查尚无实跑记录（本机无法起 Docker/k3d CLI；CI L2 只跑 `up.sh` 轨，未调 env-up，见 §1、§8） | §1、§7 |
-| G2 真机链路入库 | **通过**：`e10-check.sh` PASS（`report_window=3 report=19 report_sample=19`，引用完整性 0 行，幂等二次发送窗口递增） | §2–§6 |
+| G2 真机链路入库 | **通过**：`chain-check.sh` PASS（`report_window=3 report=19 report_sample=19`，引用完整性 0 行，幂等二次发送窗口递增） | §2–§6 |
 | G3 ADR + 评审记录 | **通过**：ADR-0012…0015 落盘；`E10-review.md` 的 S1/S3/S4/S5 已回填，S2 保留“待 CI 首次 L3” | 评审 §2/§3 |
-| G4 CI 档位 | **L2 已通过（main）、L3 已首次 PASS**：`e10.yml` main 46682229662 全步骤绿；L3 经 PR #17 的 dispatch 46924833712 首次实跑成功（`cc-web` 1/1 Running、agent Ready、`e10-check.sh` PASS、`env-down` 无残留），S2 已验证；期间的 Maven 429 与 `mvn` 无超时挂起已在 PR #17 加固；两个 workflow actionlint 0 退 | §8 |
+| G4 CI 档位 | **L2 已通过（main）、L3 已首次 PASS**：`chain.yml` main 46682229662 全步骤绿；L3 经 PR #17 的 dispatch 46924833712 首次实跑成功（`cc-web` 1/1 Running、agent Ready、`chain-check.sh` PASS、`env-down` 无残留），S2 已验证；期间的 Maven 429 与 `mvn` 无超时挂起已在 PR #17 加固；两个 workflow actionlint 0 退 | §8 |
 | G5 文档同步 | **通过**：`CONTRIBUTING.md` §6.1、`control-center/README.md`、`verification/TEST-PLAN.md`、ADR 索引、backlog、本报告 | diff |
 
 ## 1. 环境与方法
@@ -145,11 +147,11 @@ Verification: OK
 server 证书 SAN 含 `DNS:cc-control.cc-train0.svc.cluster.local`（`k3d-certs.sh` 生成时已含 FQDN）。
 结论：**可行**。
 
-## 6. S5 + G2：上报延迟与 e10-check 全链路（通过）
+## 6. S5 + G2：上报延迟与 chain-check 全链路（通过）
 
 延迟实测（发包 → 新 `report_window` 行）：`max window_id 9419 -> 9468 after 999 ms`，远小于 30s 轮询上限。
 
-`bash control-center/scripts/e10-check.sh` 完整输出（摘录）：
+`bash control-center/scripts/chain-check.sh` 完整输出（摘录）：
 
 ```
 ==> 1/5 waiting for pod/probe-agent in namespace cc-agents (timeout 180s)
@@ -167,11 +169,11 @@ OK windows grew 1 -> 2, max window_id 9414 -> 9417, old rows intact
 PASS report_window=3 report=19 report_sample=19
 ```
 
-失败证据收集脚本（`e10-faildump.sh`）单独实跑一次（应恒 exit 0）：
+失败证据收集脚本（`chain-faildump.sh`）单独实跑一次（应恒 exit 0）：
 
 ```
 rc=0
-/repo/probe/out/ci/e10/20261130T214926Z
+/repo/probe/out/ci/chain/20261130T214926Z
 agent-row.txt agent.log control.log counts.txt describe-pod.txt errors.txt events.txt
 load.log netns.log pod.yaml pods.txt summary.txt windows.txt
 ```
@@ -184,29 +186,29 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
 |---|---|---|
 | bash 语法 | `for f in control-center/scripts/*.sh; do bash -n "$f"; done` | 全绿 |
 | 脚本 `--help` / 错误参数 | 5 个新脚本 `--help` rc=0、未知参数 rc=2、bad profile rc=1 | 通过 |
-| Makefile 别名 | `make -n env-up/env-down/env-check/e10-check` | 变量展开正确 |
+| Makefile 别名 | `make -n env-up/env-down/env-check/chain-check` | 变量展开正确 |
 | compose 静态 | `docker compose -f control-center/compose.yaml config -q` | 通过 |
 | kustomize | `kubectl kustomize control-center/deploy/k3d/k8s` | exit 0（无 80-agent） |
-| workflow lint | actionlint（`e10.yml`、`agent-image.yml`） | 0 告警 |
+| workflow lint | actionlint（`chain.yml`、`agent-image.yml`） | 0 告警 |
 | 镜像 | `docker build -f probe/Dockerfile.agent --target check probe/` | exit 0；`probe-agent 0.1.0`、`xtask --help` 0 |
 | 镜像内造流 | `docker run --rm --privileged --network none --entrypoint xtask probe-agent:check send --iface lo --count 3` | `sent 27 frame(s) from 9 fixture(s)` |
 | Rust 回归 | `cargo xtask test --layer all`（容器 `aya-dev`） | 见 §9 |
 
 ## 8. G4 CI 档位（L2 已绿；L3 已首次 PASS）
 
-- `.github/workflows/e10.yml`：L2（compose 四镜像 build + `up.sh` + `smoke.sh` + `audit-check.sh`，
-  PR 阻断，`gate` 聚合 skipped）与 L3（k3d + 特权 agent + `e10-check.sh`，schedule/dispatch，
-  `continue-on-error: true`，always 上传 `e10-evidence-<run_id>` 并 `env-down`）。
+- `.github/workflows/chain.yml`：L2（compose 四镜像 build + `up.sh` + `smoke.sh` + `audit-check.sh`，
+  PR 阻断，`gate` 聚合 skipped）与 L3（k3d + 特权 agent + `chain-check.sh`，schedule/dispatch，
+  `continue-on-error: true`，always 上传 `chain-evidence-<run_id>` 并 `env-down`）。
 - `.github/workflows/agent-image.yml`：`check` + `final` 两个 target，不推送，20 min。
 - `actionlint` 对两者 0 告警；job 环境变量/脚本引用与 `control-center/scripts/` 实测对齐。
 - **运行记录（2026-12-02 用 `gh run list/view --repo whsaohdoa/e-bpf` 核对）**：
-  - `e10.yml` 共 5 次运行：46522391539（PR `e10-impl`）、46522440727（main #14）、46679685537
+  - `chain.yml` 共 5 次运行：46522391539（PR `e10-impl`）、46522440727（main #14）、46679685537
     （PR #15 首跑）失败，均卡在 `构建四个镜像`——cc-java 基础镜像默认指向 ghcr.io；#15（`00a46bf`）
     把 `MAVEN_IMAGE`/`JRE_IMAGE` 默认改成 `docker.io/library/...` 后，46680941590（PR #15）与
     46682229662（main）转绿：L2 四步（四镜像 build → `up.sh` → `smoke.sh` → `audit-check.sh`）
     全过，`gate` 成功。
   - L3 每次都是 `skipped`：`if: github.event_name == 'schedule' || github.event_name ==
-    'workflow_dispatch'`（`.github/workflows/e10.yml:107`），schedule 仅 `cron '0 18 * * *'`（:24）；
+    'workflow_dispatch'`（`.github/workflows/chain.yml:107`），schedule 仅 `cron '0 18 * * *'`（:24）；
     核对时 0 次触发。
   - `agent-image.yml` 46522440362（main）成功：`agent 镜像 check` 5m24s，`check`/`final` target 与
     运行期冒烟都过。
@@ -215,11 +217,11 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
 - **2026-12-02 更新（PR #17，分支 `fix/e10-ci-hardening`）**：schedule 首次触发（46907817191）时 L2 因
   Maven Central 429 失败、L3 因 `cc-web` 只给了 `NET_BIND_SERVICE` 而在 120 s rollout 超时（官方 nginx
   以 root 启动还需 `CHOWN`/`SETUID`/`SETGID`）。修复后 dispatch 46924833712：L2 2m16s 绿、L3 首次
-  PASS——`cc-web` 1/1 Running、`probe-agent` Ready、`e10-check.sh` 输出
+  PASS——`cc-web` 1/1 Running、`probe-agent` Ready、`chain-check.sh` 输出
   `PASS report_window=3 report=14 report_sample=14`、`env-down` 无残留，**S2 由本次实跑验证通过**。
   另：被取消的 46918498686 暴露出 cc-java 的 `mvn` 会因网络无超时挂起 29 分钟（`-ntp` 吞掉下载进度），
   已加 `timeout 600` 并去掉 `-ntp`，让日志能看出卡在哪个 artifact。
-- **2026-12-09 更新（E8-5 合入 main 后）**：`e10.yml` 在 main 的 `workflow_dispatch` run 48106659294
+- **2026-12-09 更新（E8-5 合入 main 后）**：`chain.yml` 在 main 的 `workflow_dispatch` run 48106659294
   全绿——L2 四步与 L3 均 success，L3 输出 `PASS report_window=5 report=423 report_sample=23
   truncated=PASS`（0 orphan / 0 mismatched），CI 渲染的 k3d 真机链路已覆盖 E8-5 的样本上报改动
   （12-02 的 `report_sample=14` 发生在 E8-5 之前）；push 档 48100785371 与 PR #20 档 48099643522
@@ -241,7 +243,7 @@ load.log netns.log pod.yaml pods.txt summary.txt windows.txt
 ## 10. 交付物与未验证项
 
 新增：`probe/Dockerfile.agent`、`control-center/deploy/k3d/k8s/80-agent-pod.yaml`、
-`control-center/scripts/{env-up,env-check,env-down,e10-check,e10-faildump}.sh`、
+`control-center/scripts/{env-up,env-check,env-down,chain-check,chain-faildump}.sh`、
 `.github/workflows/{e10,agent-image}.yml`、`docs/adr/0012-0015`、`docs/design/E10-review.md`、本报告。
 
 修改：`control-center/scripts/k3d-agent-check.sh`（第 6 条 E10 检查）、`control-center/Makefile`
@@ -276,6 +278,6 @@ kubectl apply -f control-center/deploy/k3d/k8s/80-agent-pod.yaml
 kubectl -n cc-agents wait --for=condition=Ready pod/probe-agent --timeout=180s
 
 # 4) 验收
-bash control-center/scripts/e10-check.sh
-bash control-center/scripts/e10-faildump.sh   # 失败时由 e10-check 自动调用
+bash control-center/scripts/chain-check.sh
+bash control-center/scripts/chain-faildump.sh   # 失败时由 chain-check 自动调用
 ```

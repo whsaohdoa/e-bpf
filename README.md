@@ -531,7 +531,7 @@ agent 只对**收到的字节**求哈希，**不重新序列化**：字节由控
 真控制面（Spring）已实现上表六个方法（`Register`/`Heartbeat`/`GetConfig`/`AckConfig`/
 `ReportWindows`/`GetCursor`），`Watch` 仍返回 `UNIMPLEMENTED`；k3d 侧通道由 E8 接线、
 E10 的特权 `probe-agent` Pod 实跑验收（`control-center/scripts/k3d-agent-check.sh` 与
-`e10-check.sh`）。`control-mock` 仍是本地联调与 L4 用例的默认对端——它是给人和脚本手工戳
+`chain-check.sh`）。`control-mock` 仍是本地联调与 L4 用例的默认对端——它是给人和脚本手工戳
 agent 用的，不是生产控制面。
 
 ### 样本上报（E8）

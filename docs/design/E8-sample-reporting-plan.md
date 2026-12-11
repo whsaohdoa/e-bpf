@@ -1,5 +1,7 @@
 # E8 样本上报（ReportSink 填 WindowReport.samples）实现方案
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 - 状态：v0.4（2026-12-09；E8-1…E8-5 已合并 main——#13 `f7d151c`、#18 `dd746f9`、#19 `19fc198`、#20 `74394a4`；E8-6 为文档收尾（本分支，PR 待开），设计已按实现回写；待拍板项见 §10）
 - 依据：`docs/backlog.md:27`、`docs/Train0-Plan-6x1.md:236-254`、`docs/Control-Agent-API-v1.md` §2.5/§2.6/§2.7/§5.5、`docs/adr/0005-report-tables-and-key-hash.md`、`agent/proto/control.proto:237-294`
 - 代码基线（已核对）：`agent/src/report.rs`、`agent/src/agent_loop.rs`、`agent/src/bin/probe-agent.rs`、`probe/src/{sink,pipeline,aggregate,driver}.rs`、`control-center/app/src/main/java/dev/train0/cc/control/...`
@@ -264,8 +266,8 @@ admit(window):
 
 **E10（真机链路）**
 
-- 本地 k3d 实跑（`control-center/scripts/k3d-agent-check.sh`）：`PASS report_window=8 report=433 report_sample=33 truncated=PASS`；step5 `report_sample fields reconcile with report (0 mismatched rows)`（`e10-check.sh:323`）。**PASS（本地一次运行）**。
-- step6 在第二个短命实例不可用时输出 `truncated=SKIP`（`e10-check.sh:95-96`），不伪造 PASS。
+- 本地 k3d 实跑（`control-center/scripts/k3d-agent-check.sh`）：`PASS report_window=8 report=433 report_sample=33 truncated=PASS`；step5 `report_sample fields reconcile with report (0 mismatched rows)`（`chain-check.sh:323`）。**PASS（本地一次运行）**。
+- step6 在第二个短命实例不可用时输出 `truncated=SKIP`（`chain-check.sh:95-96`），不伪造 PASS。
 - **CI L3 已验证**：E8-5 合入后 main 的 `workflow_dispatch` run 48106659294 全绿，L3 输出 `PASS report_window=5 report=423 report_sample=23 truncated=PASS`（0 orphan / 0 mismatched；PR #20 档 48099643522 亦 success），CI 已覆盖样本上报。
 - **未验证**：真机重启（boot epoch 提升）验收仍需在 E10 回归补一次。
 

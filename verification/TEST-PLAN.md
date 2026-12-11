@@ -1,5 +1,7 @@
 # probe 功能测试工程化方案（Train 0 → 可持续）
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 - 日期：2026-11-10
 - 范围：`probe/`（workspace：`probe`、`probe-common`、`probe-ebpf`）+ `verification/` 现有验收资产
 - 结论摘要：现有功能测试**能证明一次验收，不能防止回归**。方案核心是**把 90% 的功能断言从内核搬到进程内**（L2 层），真机只保留 5 条连通性用例；bash 从"驱动 + 断言"退化为"环境搭建"；断言、报告、覆盖率全部机器化。
@@ -281,8 +283,8 @@ BLOCK 键的 16 列 schema），全部毫秒级、不加载 eBPF。
 |---|---|---|---|---|
 | E10-1 | 本地 / L2 | Docker + Compose v2；无遗留 `cc-*` 容器 | 一键起环境：`env-up.sh --profile dev` → `env-check.sh --profile dev` → 再执行一次 `env-up.sh` → `env-down.sh` | dev 就绪 ≤3 min、`env-check` 全绿、第二次 `up` 幂等无副作用、`down` 后 `docker ps` 无 `cc-*` 且 `k3d cluster list` 无 `cc-train0` |
 | E10-2 | 本地 / L3 | 宿主 Linux + k3d v5.9.0（特权 Pod）；E8 的 `cc-agents` 命名空间/TLS secret/netpol 已就绪 | agent 上报：`env-up.sh --profile train0 --agent` 后等 `kubectl -n cc-agents get pod probe-agent` Ready、agent 日志连上 9090；重启 Pod 两次再看 `control.agent` | Pod Ready 且 XDP 挂在 `veth1a`；`machine_id='probe-agent'` 的行数保持 1（不随 Pod 名漂移膨胀）；`env-up --agent` 自动写入准入行（`agent_id=agent-m1`、`status=active`）；日志无 `--window-ms must be between` 类拒绝 |
-| E10-3 | 本地 / L3 | E10-2 成功；E8-1 的 `report_sample` 已合并落库 | 造流入库：`e10-check.sh`（`kubectl exec -c load -- xtask send --iface veth1b --count 100 --only accept` → 30s 轮询三表 → 引用完整性 SQL → 二次发送） | `report_window ≥1`、`report ≥1`、`report_sample ≥1`，`report_sample(window_id,key_hash)` ⊆ `report` 0 行违规，窗口数继续递增；失败落 `out/ci/e10/<ts>/` 并非 0 退出 |
-| E10-4 | L2 / L3 | `.github/workflows/e10.yml` 已合入；PR 命中 `control-center/**`、`probe/**`、workflow 自身；L3 需 nightly 或 `workflow_dispatch` | CI 档位：PR 跑 L2；手动/定时跑 L3；故意改坏 `smoke.sh` 的断言看 L2 变红 | L2 在 PR 上绿且阻断（红则不能合并）、`gate` 把 skipped 聚合成绿；L3 成败都不影响 PR 合并，且每次运行都有 `e10-evidence-*` artifact（含 `out/ci/e10/`） |
+| E10-3 | 本地 / L3 | E10-2 成功；E8-1 的 `report_sample` 已合并落库 | 造流入库：`chain-check.sh`（`kubectl exec -c load -- xtask send --iface veth1b --count 100 --only accept` → 30s 轮询三表 → 引用完整性 SQL → 二次发送） | `report_window ≥1`、`report ≥1`、`report_sample ≥1`，`report_sample(window_id,key_hash)` ⊆ `report` 0 行违规，窗口数继续递增；失败落 `out/ci/chain/<ts>/` 并非 0 退出 |
+| E10-4 | L2 / L3 | `.github/workflows/chain.yml` 已合入；PR 命中 `control-center/**`、`probe/**`、workflow 自身；L3 需 nightly 或 `workflow_dispatch` | CI 档位：PR 跑 L2；手动/定时跑 L3；故意改坏 `smoke.sh` 的断言看 L2 变红 | L2 在 PR 上绿且阻断（红则不能合并）、`gate` 把 skipped 聚合成绿；L3 成败都不影响 PR 合并，且每次运行都有 `chain-evidence-*` artifact（含 `out/ci/chain/`） |
 
 ### 5.7 E8 样本上报（6 条，跨 Rust agent/Spring/k3d）
 
@@ -296,7 +298,7 @@ BLOCK 键的 16 列 schema），全部毫秒级、不加载 eBPF。
 | E8-2 | 本地 / L0 | E8-1 | 样本生成与上限：同一 `(window_id,key_hash)` 多次出现、单窗超 1000 条样本或超 3 500 000 字节；`agent/tests/batching.rs`、`happy.rs`，单测 `agent/src/report.rs` | 每 `(window_id,key_hash)` 至多 1 条样本；单窗 ≤1000 条且编码 ≤3.5 MB；排序 block 优先、同组 key_hash 升序；先保聚合再配样本，`truncated` 覆盖聚合或样本任一被略 |
 | E8-3 | 本地 / L2 | E8-2 | 磁盘 spool 与空间不足：小窗数/小字节配额、进程重启、`--spool-overflow=drop-newest\|drop-oldest`；`agent/tests/disk_full.rs`、`restart.rs`，单测 `agent/src/spool.rs` | `.smp` 先于 `.agg`、tmp→fsync→rename→fsync(dir)；先淘汰样本→墓碑窗口（`truncated=true`、聚合/样本为空）→整窗丢弃并计数；`drop-newest` 绝不删最旧未上报窗口 |
 | E8-4 | 本地 / L0+L2 | E8-3 | boot epoch 与错误矩阵：假定重启/换 boot、`classify` 七类响应、响应不一致、关闭顺序；`agent/tests/{boot_epoch,retry,reconcile,shutdown,cli,offline}.rs`，单测 `epoch.rs`/`client/classify.rs`/`reconcile.rs` | epoch 持久化在 `--state-dir`（非 spool）且原子写、每 boot 只增一次；仅 `sum(accepted+duplicates+rejected)==n` 才按响应删窗；INTERNAL 有限次后留 spool、UNKNOWN 3 次 deadletter；关闭顺序 flush→shutdown→final report→fsync |
-| E8-5 | 本地 / L3（k3d） | E8-4；控制面迁移到 `control-011`；`cc-agents` 命名空间/TLS secret/netpol 就绪 | 控制面接收与 truncated 端到端：`ReportSamplesTest`（`samplesAreStoredFieldByField`、`replayOfIdenticalSamplesIsAllDuplicates`、`truncatedWindowAndSampleDroppedAggregateRoundTrip`、`keyHashLengthIsEnforcedByTheSchema`、`windowNearLongMaxDoesNotOverflowTheRetentionCheck`）、真 PG IT、`bash control-center/scripts/k3d-agent-check.sh`（内部 `e10-check.sh` step1–6） | 样本字段级入库、相同重放全为 duplicates、truncated/sample_dropped 往返、`key_hash` 32 B CHECK、cursor 接近 `Long.MAX` 时保留不溢出；`PASS report_window≥1 report≥1 report_sample≥1 truncated=PASS` 且 0 orphan / 0 mismatched；Pod 不可用时 `truncated=SKIP` 不算通过（见 REPORT-e8 §5） |
+| E8-5 | 本地 / L3（k3d） | E8-4；控制面迁移到 `control-011`；`cc-agents` 命名空间/TLS secret/netpol 就绪 | 控制面接收与 truncated 端到端：`ReportSamplesTest`（`samplesAreStoredFieldByField`、`replayOfIdenticalSamplesIsAllDuplicates`、`truncatedWindowAndSampleDroppedAggregateRoundTrip`、`keyHashLengthIsEnforcedByTheSchema`、`windowNearLongMaxDoesNotOverflowTheRetentionCheck`）、真 PG IT、`bash control-center/scripts/k3d-agent-check.sh`（内部 `chain-check.sh` step1–6） | 样本字段级入库、相同重放全为 duplicates、truncated/sample_dropped 往返、`key_hash` 32 B CHECK、cursor 接近 `Long.MAX` 时保留不溢出；`PASS report_window≥1 report≥1 report_sample≥1 truncated=PASS` 且 0 orphan / 0 mismatched；Pod 不可用时 `truncated=SKIP` 不算通过（见 REPORT-e8 §5） |
 | E8-6 | 文档 | E8-1…E8-5 已合并 | 文档收尾：本报告、本表、设计偏差回写、ADR-0016/0017、README 过时表述 | 文档数字与仓库/运行记录一致；未实现项（D7 保留、生产默认样本）如实标注；仅文档改动，Rust 全层门禁本次重跑（428 passed / 0 failed），control-center/k3d 引用既有记录 |
 
 ---
@@ -324,8 +326,8 @@ BLOCK 键的 16 列 schema），全部毫秒级、不加载 eBPF。
 | e2e | push main / 打 tag / 手动 | 特权容器内 L3（`--privileged`，挂 `/sys/kernel/btf`），产物：JUnit + 归一化 CSV + `bpftool net` | < 6 min |
 | nightly | 定时 | L4（S-01..S-05）+ e2e×5 抖动探测 | 45 min |
 
-控制中心侧的 E10 档位不在本表：`.github/workflows/e10.yml` 的 L2（compose 四镜像 build +
-`smoke.sh`/`audit-check.sh`，PR 阻断）与 L3（k3d 特权 agent + `e10-check.sh`，nightly/手动，
+控制中心侧的 E10 档位不在本表：`.github/workflows/chain.yml` 的 L2（compose 四镜像 build +
+`smoke.sh`/`audit-check.sh`，PR 阻断）与 L3（k3d 特权 agent + `chain-check.sh`，nightly/手动，
 `continue-on-error` 非阻断）对应 §5.6 的 E10-4，职责划分见 `docs/adr/0015-ci-tiering.md`。
 
 

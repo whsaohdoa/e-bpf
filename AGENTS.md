@@ -75,7 +75,7 @@ cargo xtask soak --minutes N             # 占位，未实现
 - 构建：`bash control-center/scripts/up.sh` / `smoke.sh` / `k3d-up.sh`，或 `make`（宿主无 make 时用 Git Bash）。
 - CI：`.github/workflows/control-center.yml`（`mvn package` + `vite build` + compose/kustomize 静态校验），
   Rust 侧的 `ci.yml` 不会因为改这里而跑。
-- 与 Rust 侧的关系：k3d 侧 agent 通道已由 E8 接线（`cc-agents` 命名空间 + 两个 TLS secret + 单向 netpol，验收脚本 `control-center/scripts/k3d-agent-check.sh`）；E8-5 起样本真机上报端到端已验证（`e10-check.sh` 的 `report_sample` 字段对账 + `truncated` 场景，见 `verification/REPORT-e8.md`），特权 agent 容器见 ADR-0013 / E10；`probe` 二进制本身仍只写本地 CSV，上报由 `probe-agent` 承担。
+- 与 Rust 侧的关系：k3d 侧 agent 通道已由 E8 接线（`cc-agents` 命名空间 + 两个 TLS secret + 单向 netpol，验收脚本 `control-center/scripts/k3d-agent-check.sh`）；E8-5 起样本真机上报端到端已验证（`chain-check.sh` 的 `report_sample` 字段对账 + `truncated` 场景，见 `verification/REPORT-e8.md`），特权 agent 容器见 ADR-0013 / E10；`probe` 二进制本身仍只写本地 CSV，上报由 `probe-agent` 承担。
 
 ## 7. 文档索引
 

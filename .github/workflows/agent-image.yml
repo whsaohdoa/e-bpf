@@ -91,7 +91,7 @@ jobs:
             --build-arg UBUNTU_MIRROR \
             -t probe-agent:dev .
 
-      # The Pod manifest's initContainer and the e10 traffic generator both need
+      # The Pod manifest's initContainer and the chain traffic generator both need
       # packages the runtime stage installs; assert them instead of trusting the
       # build log.
       - name: 冒烟运行期工具

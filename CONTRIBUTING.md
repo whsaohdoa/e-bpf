@@ -188,10 +188,10 @@ bash control-center/Makefile             # make up/smoke/p95/audit-check/migrate
 - 宿主没有 `make`，Windows 下用 Git Bash 直接调 `scripts/*.sh`。
 - 该目录有自己的 workflow `.github/workflows/control-center.yml`：只改 `control-center/**` 时跑
   `mvn -B -ntp -DskipTests package`、`npm ci && npm run build`、`docker compose config -q`、
-  `kubectl kustomize deploy/k3d/k8s` 与 `bash -n scripts/*.sh`；E10 起另有两个档位见
-  `.github/workflows/e10.yml`（L2 compose 冒烟 PR 阻断、L3 k3d 真机链路 nightly 非阻断）。
+  `kubectl kustomize deploy/k3d/k8s` 与 `bash -n scripts/*.sh`；E10 设计起另有两个档位见
+  `.github/workflows/chain.yml`（L2 控制面冒烟 PR 阻断、L3 全链路真机验收 nightly 非阻断）。
 
-### 6.1 E10 一键环境：`env-up` / `env-check` / `env-down` / `e10-check`（命令唯一来源）
+### 6.1 全链路验收环境（原 E10）：`env-up` / `env-check` / `env-down` / `chain-check`（命令唯一来源）
 
 本小节是这四个命令的**唯一来源**；`control-center/Makefile` 只是同名薄别名（如
 `make env-up PROFILE=dev`），别处不再复制命令细节。脚本是 bash，Windows 下用 Git Bash 或
@@ -204,7 +204,7 @@ WSL 执行。
 bash control-center/scripts/env-up.sh   --profile dev|train0 [--agent] [--host-network] [--build] [--wipe] [--new-certs]
 bash control-center/scripts/env-check.sh --profile dev|train0     # 只读自检；非 0 退出即失败
 bash control-center/scripts/env-down.sh  --profile dev|train0 [--wipe] [--new-certs]
-bash control-center/scripts/e10-check.sh                          # 仅 train0 --agent 之后：造流 + 三表断言（可选 --timeout 30 --count 100）
+bash control-center/scripts/chain-check.sh                          # 仅 train0 --agent 之后：造流 + 三表断言 + 查询 API 对账（七步；可选 --timeout 30 --count 100）
 ```
 
 - `--profile dev`（默认）：`docker compose` 起 cc-pg/cc-mgmt/cc-control/cc-web，等 readiness；
@@ -224,9 +224,11 @@ bash control-center/scripts/e10-check.sh                          # 仅 train0 -
   PKI；两者分开，**不提供**合并的 `--reset`，避免误删 agent 证书（D9）。`--build` 强制重建镜像。
 - 幂等：`env-up.sh` 重复执行不报错（已存在的资源跳过/更新）；`env-check.sh` 只读；`env-down.sh`
   后 `docker ps` 无 `cc-*` 容器、`k3d cluster list` 无 `cc-train0`。
-- `e10-check.sh` 只在 `train0 --agent` 环境有意义：先 `kubectl exec -c load -- xtask send` 造流，
-  再 30s 内轮询 `control.report_window/report/report_sample` 三表并做引用完整性断言，失败落
-  `out/ci/e10/<ts>/`（`e10-faildump.sh`）。它不替代 `smoke.sh`（后者验 API/双角色/审计）。
+- `chain-check.sh` 只在 `train0 --agent` 环境有意义：先 `kubectl exec -c load -- xtask send` 造流，
+  再 30s 内轮询 `control.report_window/report/report_sample` 三表并做引用完整性断言，然后（step 7）
+  在 k8s 内 `curl` 打 `/internal/v1/traffic/*`，用 PG 作 oracle 对账 summary/windows/samples/timeseries/topn
+  并断言 3 个负向（HTTP 状态码 + 错误码）；失败落
+  `out/ci/chain/<ts>/`（`chain-faildump.sh`）。它不替代 `smoke.sh`（后者验 API/双角色/审计）。
 
 agent 镜像可单独本地构建与冒烟（不进 `image.yml` 的产物推送）：
 
@@ -250,7 +252,7 @@ docker build -f Dockerfile.agent --target check .
 | 架构决策记录 | `docs/adr/` |
 | 一次性/运维操作手册 | `docs/runbooks/` |
 | Train 0 计划 | `docs/Train0-Plan-6x1.md` |
-| CI 与工具链 | `.github/workflows/ci.yml`、`control-center.yml`、`image.yml`、`e10.yml`、`agent-image.yml`、`scripts/ci/*.sh` |
+| CI 与工具链 | `.github/workflows/ci.yml`、`control-center.yml`、`image.yml`、`chain.yml`、`agent-image.yml`、`scripts/ci/*.sh` |
 
 文档只保留单一来源，不要在工作区外层或其它目录复制一份。
 

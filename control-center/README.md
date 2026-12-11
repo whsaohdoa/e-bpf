@@ -56,7 +56,7 @@ k3d 下同样的名字走 Traefik Ingress，`/api` → `cc-mgmt`，`/` → `cc-w
 接线已由 E8 落地（`scripts/k3d-certs.sh`，清单见 `deploy/k3d/k8s/05-agents-namespace.yaml`、
 `75-agent-netpol.yaml`）；特权 agent 容器与真机造流由 E10 落地（`probe/Dockerfile.agent` 镜像 +
 `deploy/k3d/k8s/80-agent-pod.yaml`，`scripts/env-up.sh --profile train0 --agent` 拉起，
-`scripts/e10-check.sh` 断言入库）。
+`scripts/chain-check.sh` 断言入库）。
 
 ## 3. 快速开始（compose）
 
@@ -130,9 +130,9 @@ bash scripts/k3d-down.sh
 两库物理隔离、compose + k3d 两套部署、全程 UTC、`control.agent.v2.AgentControl` gRPC
 服务端（9090，mTLS `clientAuth=REQUIRE`；Watch 仍 `UNIMPLEMENTED`）、k3d 的 `cc-agents`
 命名空间 + 两个 TLS secret + 9090 单向放行（E8，`scripts/k3d-agent-check.sh` 验收）+
-特权 `probe-agent` Pod（E10：固定 machine_id、Pod 内 veth 对、`e10-check.sh` 断言三表入库）、
+特权 `probe-agent` Pod（E10：固定 machine_id、Pod 内 veth 对、`chain-check.sh` 断言三表入库 + 查询 API 对账）、
 一键环境编排（E10：`scripts/env-up.sh`/`env-check.sh`/`env-down.sh`）、CI 档位
-（`.github/workflows/e10.yml`：L2 compose 冒烟 PR 阻断、L3 k3d 真机链路 nightly 非阻断）、
+（`.github/workflows/chain.yml`：L2 控制面冒烟 PR 阻断、L3 全链路真机验收 nightly 非阻断）、
 **只读流量查询 API**（`/internal/v1/traffic/{summary,timeseries,topn,windows,samples}`，
 按源前缀级口径查询 `control.report`/`report_window`/`report_sample`，契约见 `docs/query-api.md`；
 无鉴权、靠 netpol/loopback 限制；不返回精确 `src_addr/src_port`，`five_tuple` 仅展示；
@@ -153,7 +153,7 @@ bash scripts/k3d-down.sh
   配套 schema 已就位（`control-006…011`：agent 侧列、`config_version.document` 改 `bytea`；`control-011` 给 `report_sample.key_hash` 加 32 字节 `CHECK`；
   report/report_window/report_sample/config_ack），结构断言在 `scripts/db-verify.sql`
 - 6 个负向验收用例（`Train0-Plan-6x1.md:36`）目前只有 `/api/machines` 一条形状断言
-- 流量查询 API 的配套运维观测与 CI 验收（O5/WP5）、样本分区保留（O4/WP4）、Watch（O3/WP3）均未做；
+- 流量查询 API 的配套运维观测与 CI 验收（O5/WP5）：**CI 验收已做（本分支）**——`chain-check.sh` step 7 做 API/PG 对账、L3 已接入；运维观测仍缺，样本分区保留（O4/WP4）、Watch（O3/WP3）仍未做；
   查询 API 本身无鉴权（与现有 `/internal/v1/*` 一致），只在 `cc.role=control` 注册
 - 种子里的 `password_hash` 是 `!pending` 占位，S1-2 换 Argon2id，不允许手写 hash
 
@@ -165,7 +165,7 @@ app/                     Maven 单模块 cc-service（Boot 4.1.2 / Java 21）
 web/                     Vite + React SPA（dev 代理 /api → 127.0.0.1:8081）
 deploy/images/           四个镜像的 Dockerfile + cc-pg initdb + nginx.conf
 deploy/k3d/              cluster.yaml + k8s/ 清单（kustomize；含 05-agents-namespace.yaml、75-agent-netpol.yaml、80-agent-pod.yaml）
-scripts/                 up/down/smoke/p95/audit-check/migrate/psql/k3d-up/k3d-down/k3d-certs/k3d-agent-check，以及 E10 的 env-up/env-check/env-down/e10-check/e10-faildump
+scripts/                 up/down/smoke/p95/audit-check/migrate/psql/k3d-up/k3d-down/k3d-certs/k3d-agent-check，以及全链路验收的 env-up/env-check/env-down/chain-check/chain-faildump（原 E10）
 compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(profile tools)
 ```
 
@@ -175,18 +175,18 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
 - 单实例假设原样保留（内存防重放、单副本 StatefulSet），这是计划明确的范围。
 - `cc-toolbox` 需要 `--profile tools` 才起，且不挂 docker.sock：它查库、造 token，不编排容器。
 - 首次 `migrate.sh` 会在容器里下载 Liquibase 插件，几分钟；之后有 Maven 缓存则很快。
-- **CI 分两档（E10）**：`.github/workflows/control-center.yml` 仍只跑「不装 Docker 的校验」
+- **CI 分两档（E10 设计，现全链路验收）**：`.github/workflows/control-center.yml` 仍只跑「不装 Docker 的校验」
   （`mvn package`、`npm ci && npm run build`、compose/kustomize 清单与脚本语法）；E10 新增
-  `.github/workflows/e10.yml`——L2 在 PR 上**阻断**，跑 `docker compose build` 四镜像 +
+  `.github/workflows/chain.yml`——L2 控制面冒烟在 PR 上**阻断**，跑 `docker compose build` 四镜像 +
   `scripts/up.sh`/`smoke.sh`/`audit-check.sh`；L3 只在 nightly/手动触发、`continue-on-error`
-  **非阻断**，起 k3d + 特权 agent 并跑 `e10-check.sh`，把 `out/ci/e10/` 作为 artifact 留档。
+  **非阻断**，起 k3d + 特权 agent 并跑 `chain-check.sh`（七步，末步对账查询 API），把 `out/ci/chain/` 作为 artifact 留档。
   所以 CI 绿只代表 compose 栈能起；k3d 真机链路仍是报告态（S2 观察期，见 ADR-0015）。截至
   2026-12-09 核对：L2 已在 main 绿（push 48100785371、PR #20 档均 success，四镜像 build → up →
   smoke → audit 全过）；L3 经 PR #17 的 `workflow_dispatch`（run 46924833712）首次实跑 PASS，
   E8-5 合入后 main 的 dispatch 档（run 48106659294）再次 PASS 并覆盖样本上报：
   `PASS report_window=5 report=423 report_sample=23 truncated=PASS`。真机重启导致的 boot epoch
   提升仍未验收（见 `verification/REPORT-e8.md` §4）。
-- **E8 样本上报 + E10 特权 agent 容器**：`probe-agent` 会说 gRPC 并上报窗口聚合与样本
+- **E8 样本上报 + E10 特权 agent 容器（现全链路验收）**：`probe-agent` 会说 gRPC 并上报窗口聚合与样本
   （E8，见 `probe/README.md` 的「控制面通信」），`AgentControl` 服务端已就绪；k3d 侧有
   `cc-agents` 命名空间（`deploy/k3d/k8s/05-agents-namespace.yaml`）、两个 TLS secret
   （`scripts/k3d-certs.sh` 把 `dev-certs.sh` 的 PKI 发布为 `cc-train0/control-plane-tls` 与
@@ -194,10 +194,11 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
   与特权 Pod（`deploy/k3d/k8s/80-agent-pod.yaml`：固定 `machine_id=probe-agent`、`veth1a` 挂
   XDP、同 Pod 的 `load` 容器从 `veth1b` 造流）；`scripts/env-up.sh --profile train0 --agent`
   一条命令拉起。样本经 `control-011` 的 32 B `key_hash` CHECK 落 `report_sample` 表；
-  `scripts/e10-check.sh` 六步断言：Pod Ready → 第一批上报 → 三表有行 → 引用完整性 0 orphan →
+  `scripts/chain-check.sh` 七步断言：Pod Ready → 第一批上报 → 三表有行 → 引用完整性 0 orphan →
   `report_sample` 与 `report` 字段级对账 0 mismatched → `truncated` 端到端（短命第二实例、
-  不同 `machine_id`、`--iface lo`、`--max-samples-per-window 1`）。汇总输出
-  `PASS report_window=N report=M report_sample=K truncated=PASS|SKIP`；Pod 不可用时 step6
+  不同 `machine_id`、`--iface lo`、`--max-samples-per-window 1`）→ 查询 API 与 PG 对账
+  （summary/windows/samples/timeseries/topn + 3 个负向）。汇总输出
+  `PASS report_window=N report=M report_sample=K truncated=PASS|SKIP query=ok`；Pod 不可用时 step6
   输出 `truncated=SKIP`（SKIP 不伪造 PASS）。**E8-5 本地 k3d 实跑
   `PASS report_window=8 report=433 report_sample=33 truncated=PASS` 且 0 mismatched**，
   证据见 `verification/REPORT-e8.md` 与 `verification/REPORT-e10.md`，`Watch` 仍

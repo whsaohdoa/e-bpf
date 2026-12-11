@@ -84,7 +84,7 @@ spec:
           value: /tls/client.key
         # Fixed identity, not the Pod name (D6): the Pod is recreated by
         # `kubectl apply` and by node restarts, and a per-restart machine id
-        # would grow control.agent and break the e10-check queries.
+        # would grow control.agent and break the chain-check queries.
         - name: PROBE_AGENT_MACHINE_ID
           value: probe-agent
         - name: PROBE_AGENT_STATE_DIR
@@ -107,9 +107,9 @@ spec:
           mountPath: /sys/fs/bpf
       # No liveness/readiness probe: ingress is denied wholesale
       # (75-agent-netpol.yaml:9-15), so an HTTP probe cannot pass, and Data
-      # availability is asserted by e10-check.sh polling the control.* tables
+      # availability is asserted by chain-check.sh polling the control.* tables
       # instead.
-    # Traffic generator for e10-check.sh: shares the Pod netns, so
+    # Traffic generator for chain-check.sh: shares the Pod netns, so
     #   kubectl -n cc-agents exec probe-agent -c load -- \
     #     /usr/local/bin/xtask send --iface veth1b --count 100 --only accept
     # sends into veth1a through the agent's XDP program. Idle forever between

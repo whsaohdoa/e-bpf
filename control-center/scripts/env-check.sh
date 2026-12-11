@@ -3,13 +3,13 @@
 #
 # It never brings anything up and never fixes anything: it only answers "is what
 # env-up.sh started actually healthy?" so a broken environment is caught before
-# e10-check.sh is blamed for it.
+# chain-check.sh is blamed for it.
 #
 #   dev     container state + health, published ports 8081/8082/9090/55432, and
 #           the key assertions of smoke.sh (SPA proxy, both roles, seed data,
 #           control schema present)
 #   train0  workloads rolled out, ingress reachable, k3d-agent-check.sh (E8
-#           boundary) and e10-check.sh (E10 application level)
+#           boundary) and chain-check.sh (full-chain application level)
 #
 # All checks are attempted even after the first failure; the script then prints a
 # FAIL list and exits non-zero. Success prints PASS lines and exits 0.
@@ -202,13 +202,13 @@ check_train0() {
     fi
 
     if kubectl -n "$AGENT_NS" get pod "$AGENT_POD" >/dev/null 2>&1; then
-        body="$(bash "$SCRIPT_DIR/e10-check.sh" 2>&1)"
+        body="$(bash "$SCRIPT_DIR/chain-check.sh" 2>&1)"
         if [ $? -eq 0 ]; then
             printf '    %s\n' "$(printf '%s\n' "$body" | tail -n 1)"
-            pass "e10-check.sh (agent reporting)"
+            pass "chain-check.sh (agent reporting)"
         else
             printf '%s\n' "$body" | tail -n 15 >&2
-            fail_check "e10-check.sh (agent reporting)"
+            fail_check "chain-check.sh (agent reporting)"
         fi
     else
         fail_check "pod/$AGENT_POD is not present in namespace $AGENT_NS (start it with: bash scripts/env-up.sh --profile train0 --agent)"

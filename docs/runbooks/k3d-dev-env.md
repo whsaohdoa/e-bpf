@@ -1,9 +1,11 @@
 # k3d 开发集群：kubeconfig server 与 `host.docker.internal`
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 - 状态：**已执行**（2026-12-10，by Lead agent；验证记录见 §6）
 - 适用对象：在 Docker Desktop（Windows/macOS）上起 k3d 开发集群，换过网络后 `kubectl` 全部不可用
 - 涉及文件：`control-center/deploy/k3d/cluster.yaml`、`control-center/scripts/k3d-up.sh`、
-  `control-center/scripts/e10-check.sh`、`control-center/scripts/e10-faildump.sh`
+  `control-center/scripts/chain-check.sh`、`control-center/scripts/chain-faildump.sh`
 - 一句话结论：kubeconfig 的 `server` 若是 `https://host.docker.internal:6550`，它依赖 Docker Desktop
   一次性写进宿主 hosts 的静态 IP 条目；换网后条目不会更新，名字仍能解析但指向已不存在的旧 IP。
   把 `kubeAPI.host` 固定为 `127.0.0.1`，可让 API 地址与宿主机网络变化解耦。
@@ -82,7 +84,7 @@ kubectl get --raw=/readyz --request-timeout=10s
 > Git Bash 注意：MSYS 会把形如 `/readyz`、`/usr/local/bin/xtask` 的参数改写成 Windows 路径，
 > 于是 `--raw=/readyz` 报 `NotFound`、`kubectl exec` 报 `no such file or directory`。这是 Git Bash
 > 的问题，不是脚本的问题，所以脚本里不做平台特判，只让需要保护的脚本自洽：
-> `e10-check.sh`/`e10-faildump.sh` 在脚本内整段 `export MSYS2_ARG_CONV_EXCL='*'`；`dev-certs.sh`/
+> `chain-check.sh`/`chain-faildump.sh` 在脚本内整段 `export MSYS2_ARG_CONV_EXCL='*'`；`dev-certs.sh`/
 > `migrate.sh`/`k3d-certs.sh`/`env-up.sh`（dev-agent 容器）只在那个 `docker run` 上命令级关掉转换，
 > 并用 `winpath`（`lib.sh`，Windows 上即 `cygpath -m`）预先给出宿主路径。直接 `bash scripts/<name>.sh`
 > 即可；手工敲单条命令时用 `MSYS_NO_PATHCONV=1` 前缀。**不要全局 export `MSYS2_ARG_CONV_EXCL`**：
@@ -163,9 +165,9 @@ kubeAPI:
   的 server 不是 `https://127.0.0.1:6550`，用 `kubectl config set-cluster` 归一化；`kubectl apply`
   之前先执行 `kubectl get --raw=/readyz --request-timeout=10s` 探针，失败时打印三条恢复路径。
   探针在 `docker compose build` 之前，坏环境不会先白跑几分钟构建。
-- `scripts/e10-check.sh`：context 校验之后加了 `kubectl get pod` 前置探针，避免直接落进 180s 的
+- `scripts/chain-check.sh`：context 校验之后加了 `kubectl get pod` 前置探针，避免直接落进 180s 的
   Pod wait 超时，把“API 不可达”和“Pod 没起来”区分开。
-- `scripts/e10-faildump.sh`：收集 `kubectl config view --minify` 的 server、`k3d cluster list`、
+- `scripts/chain-faildump.sh`：收集 `kubectl config view --minify` 的 server、`k3d cluster list`、
   `probe-agent` 的 imageID 与容器状态，便于事后确认是地址问题还是镜像/容器问题。
 
 ## 4. 验证
@@ -188,8 +190,8 @@ kubectl get nodes
 # 预期：节点 Ready，无 Connection refused / no route to host
 ```
 
-端到端复验（需要集群与 agent 就绪）：`bash scripts/e10-check.sh` 输出 `PASS ...`（Git Bash 下无需前缀，
-脚本已自处理 MSYS 参数转换，见 §3.2 注）；失败时运行 `bash scripts/e10-faildump.sh` 留档，
+端到端复验（需要集群与 agent 就绪）：`bash scripts/chain-check.sh` 输出 `PASS ...`（Git Bash 下无需前缀，
+脚本已自处理 MSYS 参数转换，见 §3.2 注）；失败时运行 `bash scripts/chain-faildump.sh` 留档，
 先看它收集的 server 与 `k3d cluster list`。
 
 ## 5. 回滚
@@ -219,5 +221,5 @@ cp ~/.kube/config ~/.kube/config.bak-$(date +%Y%m%d%H%M%S)
 - 换网模拟：把 server 手工改回 `https://host.docker.internal:6550` 并停集群，再跑 `k3d-up.sh`，
   日志出现 `normalizing kubeconfig server ...`，随后 apply 成功。
 - 端到端：`env-up.sh --profile train0 --agent --build` 先构建 agent 镜像（在 k3d-up 之前），
-  Pod `2/2 Running`；`e10-check.sh` 6/6 通过；Pod 的 `imageID` 与
+  Pod `2/2 Running`；`chain-check.sh` 6/6 通过；Pod 的 `imageID` 与
   `docker image inspect --format '{{.Id}}' probe-agent:dev` 一致，证明 `--build` 进了集群。

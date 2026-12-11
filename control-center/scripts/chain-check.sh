@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# E10 acceptance for the privileged probe-agent Pod (W3, design §5.3).
+# Full-chain acceptance (traffic injection -> XDP -> report -> three tables ->
+# query API) for the privileged probe-agent Pod (W3, design §5.3).
 #
-# Six steps; steps 1-5 are fatal on failure while step 6 degrades to a printed
+# Seven steps. Steps 1-5 and 7 are fatal on failure while step 6 degrades to a printed
 # SKIP when its short-lived second instance cannot run (no binary, no TLS
-# material, no loopback XDP, no permission). A failure runs e10-faildump.sh
+# material, no loopback XDP, no permission). A failure runs chain-faildump.sh
 # first so the run always leaves evidence:
 #
 #   1. wait until cc-agents/probe-agent is Ready (timeout, then a clear hint)
@@ -27,6 +28,11 @@
 #      (same client certificate, different machine id, --max-samples-per-window
 #      1), drive loopback traffic so it must drop samples, and assert its
 #      report_window.truncated = true with a sample stored for that window
+#   7. query API reconcile: the read-only /internal/v1/traffic endpoints must
+#      return the same numbers as Postgres for this agent (summary packets and
+#      samples, every window through keyset pagination, samples of the newest
+#      window without src_addr/src_port, timeseries/topn sanity), and the three
+#      negative cases must answer 400 with the documented error code
 #
 # Step 6 mechanics: the main agent flushes with --grace-ms 2000 / --flush-ms 500
 # while the second instance uses grace 200 / flush 100, so the truncated header
@@ -47,9 +53,10 @@
 #   control.report         :143-157 (FK -> report_window)
 #   control.report_sample  :158-165 (PK includes ts_offset_ns, no FK)
 #
-# Usage: e10-check.sh [--timeout SEC] [--ready-timeout SEC] [--count N]
+# Usage: chain-check.sh [--timeout SEC] [--ready-timeout SEC] [--count N]
 #                      [--frames DIR] [--help]
-# Only bash, kubectl and psql in the cluster are used; no jq, no yq, no host psql.
+# Only bash and kubectl on the host, plus curl and psql inside the cluster, are
+# used; no jq, no yq, no host curl and no host psql.
 set -euo pipefail
 
 # Git Bash rewrites arguments that look like POSIX paths before a native Windows
@@ -81,19 +88,19 @@ MACHINE_ID="${CC_AGENT_MACHINE_ID:-probe-agent}"
 # Step 6: the short-lived second instance. It shares the Pod netns (and therefore
 # CLOCK_MONOTONIC) with the main agent, so it reports overlapping window ids; the
 # machine id has to differ or the control plane rejects the registration.
-TRUNC_MACHINE_ID="${CC_AGENT_TRUNC_MACHINE_ID:-e10-trunc-probe}"
+TRUNC_MACHINE_ID="${CC_AGENT_TRUNC_MACHINE_ID:-chain-trunc-probe}"
 TRUNC_IFACE="${CC_AGENT_TRUNC_IFACE:-lo}"
-TRUNC_STATE_DIR=/tmp/e10-trunc-state
+TRUNC_STATE_DIR=/tmp/chain-trunc-state
 AGENT_BIN=/usr/local/bin/probe-agent
 
 TIMEOUT=30
 READY_TIMEOUT=180
 COUNT=100
-FRAMES_DIR="${E10_FRAMES_DIR:-}"
+FRAMES_DIR="${CHAIN_FRAMES_DIR:-}"
 
 usage() {
     cat <<'EOF'
-Usage: e10-check.sh [options]
+Usage: chain-check.sh [options]
 
 Prove that the privileged probe-agent Pod registers, reports aggregated windows
 and samples, and stays idempotent over two traffic batches.
@@ -105,9 +112,9 @@ and samples, and stays idempotent over two traffic batches.
   -h, --help           show this help
 
 On success prints, as its last line:
-  PASS report_window=N report=M report_sample=K truncated=PASS|SKIP
+  PASS report_window=N report=M report_sample=K truncated=PASS|SKIP query=ok
 `truncated=SKIP` means step 6 could not run here; the reason is printed above it.
-On failure it dumps evidence with e10-faildump.sh and exits non-zero.
+On failure it dumps evidence with chain-faildump.sh and exits non-zero.
 EOF
 }
 
@@ -146,7 +153,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         *)
-            printf 'e10-check: unknown argument: %s\n' "$1" >&2
+            printf 'chain-check: unknown argument: %s\n' "$1" >&2
             usage >&2
             exit 2
             ;;
@@ -171,15 +178,15 @@ psql_scalar() {
     printf '%s\n' "$out"
 }
 
-# evidence_dump -- run e10-faildump.sh and echo where it wrote, best effort.
+# evidence_dump -- run chain-faildump.sh and echo where it wrote, best effort.
 evidence_dump() {
     local dir=""
     warn "collecting failure evidence"
-    dir="$(bash "$SCRIPT_DIR/e10-faildump.sh" 2>/dev/null | tail -n 1 || true)"
+    dir="$(bash "$SCRIPT_DIR/chain-faildump.sh" 2>/dev/null | tail -n 1 || true)"
     if [ -n "$dir" ]; then
         printf 'evidence: %s\n' "$dir" >&2
     else
-        printf 'evidence: e10-faildump.sh produced no directory\n' >&2
+        printf 'evidence: chain-faildump.sh produced no directory\n' >&2
     fi
 }
 
@@ -238,7 +245,7 @@ kubectl -n "$AGENT_NS" get pod "$AGENT_POD" --request-timeout=10s >/dev/null 2>&
 # ------------------------------------------------------------------------------
 # step 1: the Pod is Ready
 # ------------------------------------------------------------------------------
-log "1/6 waiting for pod/$AGENT_POD in namespace $AGENT_NS (timeout ${READY_TIMEOUT}s)"
+log "1/7 waiting for pod/$AGENT_POD in namespace $AGENT_NS (timeout ${READY_TIMEOUT}s)"
 kubectl -n "$AGENT_NS" wait --for=condition=Ready "pod/$AGENT_POD" \
     --timeout="${READY_TIMEOUT}s" \
     || die "pod/$AGENT_POD did not become Ready within ${READY_TIMEOUT}s; inspect: kubectl -n $AGENT_NS describe pod $AGENT_POD"
@@ -306,7 +313,7 @@ send_batch "$COUNT"
 # ------------------------------------------------------------------------------
 # step 3: wait until all three tables hold at least one row for this agent
 # ------------------------------------------------------------------------------
-log "3/6 polling for new report_window/report/report_sample rows (timeout ${TIMEOUT}s)"
+log "3/7 polling for new report_window/report/report_sample rows (timeout ${TIMEOUT}s)"
 AGENT_ID=""
 WINDOWS=$BASE_WINDOWS
 REPORTS=$BASE_REPORTS
@@ -342,7 +349,7 @@ ok "report_window=$WINDOWS (baseline $BASE_WINDOWS) report=$REPORTS (baseline $B
 # ------------------------------------------------------------------------------
 # step 4: referential integrity -- every child row has its parent
 # ------------------------------------------------------------------------------
-log "4/6 checking referential integrity (0 orphan rows expected)"
+log "4/7 checking referential integrity (0 orphan rows expected)"
 # report has an explicit FK to report_window, report_sample has none, so the two
 # invariants are asserted the same way: LEFT JOIN ... IS NULL counts orphans.
 if orphans="$(psql_scalar "select
@@ -412,7 +419,7 @@ fi
 # prefix lengths to control.report_window. The CHECK constraints already reject
 # bad rows at insert time; this step asserts the STORED rows still match the
 # contract, so a dropped constraint or a bad proto->row mapping is caught here.
-# All three queries below are read-only: e10 never writes the report tables.
+# All three queries below are read-only: chain-check never writes the report tables.
 #
 # reason and rule_index are plain integers in the schema (unsigned rule ids), so
 # they have no range to assert; the columns that do carry a range are the CHECKed
@@ -527,7 +534,7 @@ ok "v2 dimension reconcile passed (3 read-only assertions, 0 violations)"
 # ------------------------------------------------------------------------------
 # step 5: idempotency -- a second batch only appends newer windows
 # ------------------------------------------------------------------------------
-log "5/6 idempotency: second batch, then compare window state"
+log "5/7 idempotency: second batch, then compare window state"
 PREV_WINDOWS=$WINDOWS
 PREV_MAX="$(psql_scalar "select coalesce(max(window_id), 0) from control.report_window where agent_id = '$AGENT_ID'" 2>/dev/null)" \
     || die "cannot read max(window_id)"
@@ -575,7 +582,7 @@ ok "windows grew $PREV_WINDOWS -> $WINDOWS, max window_id $PREV_MAX -> $MAX2, ol
 # main agent's (2000/500 ms), so its truncated window header lands first and the
 # main agent's later empty replay does not overwrite it (the header insert is
 # `on conflict do nothing`).
-log "6/6 truncated scenario: short-lived second instance (max 1 sample/window)"
+log "6/7 truncated scenario: short-lived second instance (max 1 sample/window)"
 TRUNCATED=SKIP
 TRUNC_WINDOWS=0
 RESTORE_MACHINE=0
@@ -654,7 +661,7 @@ fi
 # Step 6 poisons the environment for the NEXT run: the second instance reported in
 # its own epoch and pushed control.agent.reported_cursor there, so the warm
 # probe-agent (older epoch) would have every window rejected as window_too_old.
-# Recreate the Pod so the next e10-check starts from a fresh state directory, which
+# Recreate the Pod so the next chain-check starts from a fresh state directory, which
 # resolves to epoch_of(cursor)+1. This is a bare Pod with no controller, so deleting
 # it is not enough -- the manifest has to be re-applied. Best effort on purpose: a
 # cleanup problem must never turn a PASS into a failure.
@@ -716,6 +723,278 @@ if [ "$TRUNCATED" = PASS ]; then
     recreate_agent_pod
 fi
 
+# ------------------------------------------------------------------------------
+# step 7: the read-only query API agrees with Postgres
+# ------------------------------------------------------------------------------
+# The endpoints only exist under the `control` role and are served inside the
+# control Pod (k3d Service port 8080; the compose stack publishes 8082 instead).
+# curl deliberately runs inside the Pod instead of through a port-forward: no host
+# port is taken, so CI and a developer machine can run this concurrently without
+# colliding on 8080/8082.
+#
+# The oracle is always Postgres. Nothing here compares the API with itself, and
+# `samples` is reconciled as an independent aggregate: the contract counts
+# report_sample rows per group, so joining samples to report before SUM(packets)
+# would multiply the packet total.
+log "7/7 reconciling the query API against Postgres (agent_id=$AGENT_ID)"
+
+CONTROL_NS="${CC_CONTROL_NS:-cc-train0}"
+CONTROL_DEPLOY="${CC_CONTROL_DEPLOY:-cc-control}"
+QUERY_BASE="${CC_QUERY_URL:-http://127.0.0.1:8080}/internal/v1/traffic"
+
+# Probe for curl first: a missing curl would otherwise surface as a generic
+# kubectl exec error after the whole run.
+kubectl -n "$CONTROL_NS" exec "deploy/$CONTROL_DEPLOY" -- sh -c 'command -v curl' >/dev/null 2>&1 \
+    || die "curl is missing inside $CONTROL_NS/deploy/$CONTROL_DEPLOY, so the query API cannot be probed from inside the cluster; rebuild the cc-control image with curl installed, or probe the same endpoints from the host with: kubectl -n $CONTROL_NS port-forward deploy/$CONTROL_DEPLOY 18080:8080"
+
+# http_json URL -- GET the URL inside the control Pod; sets HTTP_STATUS/HTTP_BODY.
+# `-w '\n%{http_code}'` appends the status as its own line; a 4xx/5xx still exits
+# 0, which the negative cases below depend on, while a connection error exits
+# non-zero and kubectl propagates it.
+HTTP_STATUS=""
+HTTP_BODY=""
+http_json() { # http_json URL
+    local resp
+    resp="$(kubectl -n "$CONTROL_NS" exec "deploy/$CONTROL_DEPLOY" -- \
+        curl -sS --max-time 20 -w '\n%{http_code}' "$1")" \
+        || die "curl failed inside $CONTROL_NS/deploy/$CONTROL_DEPLOY for $1"
+    HTTP_STATUS="${resp##*$'\n'}"
+    HTTP_BODY="${resp%$'\n'*}"
+    [[ "$HTTP_STATUS" =~ ^[0-9]{3}$ ]] \
+        || die "could not parse the HTTP status for $1 (got '$HTTP_STATUS')"
+}
+
+# json_matches JSON PATTERN -- every grep -o match, one per line (empty when none).
+json_matches() {
+    printf '%s' "$1" | grep -o "$2" || true
+}
+
+# json_int_sum JSON KEY -- sum of every `"KEY":<int>` value, 0 when absent.
+json_int_sum() {
+    json_matches "$1" "\"$2\":[[:space:]]*[0-9]*" | sed 's/.*:[[:space:]]*//' \
+        | awk '{ total += $1 } END { printf "%d\n", total + 0 }'
+}
+
+# json_count JSON KEY -- number of `"KEY":` occurrences.
+json_count() {
+    json_matches "$1" "\"$2\":[[:space:]]*:" | wc -l | tr -d ' '
+}
+
+# json_string JSON KEY -- first `"KEY":"..."` value, empty for null/absent.
+json_string() {
+    local value
+    value="$(json_matches "$1" "\"$2\":\"[^\"]*\"" | head -n 1 | sed 's/^[^:]*:"//; s/"$//')"
+    printf '%s\n' "$value"
+}
+
+# expect_http_error STATUS CODE LABEL -- assert the last http_json response.
+expect_http_error() { # expect_http_error STATUS CODE LABEL
+    [ "$HTTP_STATUS" = "$1" ] \
+        || die "$3: expected HTTP $1, got $HTTP_STATUS: $HTTP_BODY"
+    grep -q "\"code\"[[:space:]]*:[[:space:]]*\"$2\"" <<<"$HTTP_BODY" \
+        || die "$3: expected error code '$2', got: $HTTP_BODY"
+    ok "$3: HTTP $1 $2"
+}
+
+# Settle the tables first: steps 2-6 just injected traffic and the agent commits a
+# new window every few seconds. Wait until the row count, the packet sum and the
+# newest window_start are unchanged for two consecutive reads, so the PG snapshot
+# and the API snapshot below cannot drift apart mid-assertion.
+SETTLE_PREV=""
+SETTLE_SIG=""
+for _ in $(seq 1 15); do
+    SETTLE_SIG="$(psql_scalar "select count(*) || '|' || coalesce(sum(r.packets), 0) || '|' ||
+        coalesce(to_char(max(w.window_start) at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), '')
+      from control.report_window w
+      left join control.report r using (agent_id, window_id)
+      where w.agent_id = '$AGENT_ID'")" \
+        || die "could not read the settle signature from Postgres"
+    if [ "$SETTLE_SIG" = "$SETTLE_PREV" ]; then
+        break
+    fi
+    SETTLE_PREV="$SETTLE_SIG"
+    sleep 2
+done
+ok "settle: $SETTLE_SIG (unchanged across a 2s interval)"
+
+# The range is the agent's own [min(window_start), max(window_start)+1s), so it
+# contains every window the API can return for this agent. The timeseries range
+# starts 10 minutes before the newest window: at interval=1m that is at most 11
+# buckets, which stays under the documented 2000-point cap even with a handful of
+# src_prefix groups, and it still contains the windows steps 2-5 just produced.
+RANGE_OUT="$(psql_scalar "select
+  to_char(min(w.window_start) at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+  to_char(max(w.window_start) at time zone 'UTC' + interval '1 second', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+  to_char(max(w.window_start) at time zone 'UTC' - interval '10 minutes', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
+from control.report_window w
+where w.agent_id = '$AGENT_ID' and w.window_start is not null")" \
+    || die "could not read the agent's window range from Postgres"
+IFS='|' read -r Q_FROM Q_TO Q_TS_FROM <<<"$RANGE_OUT"
+[ -n "$Q_FROM" ] && [ -n "$Q_TO" ] && [ -n "$Q_TS_FROM" ] \
+    || die "unexpected window range from Postgres: '$RANGE_OUT'"
+[ "$Q_FROM" != "$Q_TO" ] || die "degenerate window range from Postgres: '$RANGE_OUT'"
+ok "range: from=$Q_FROM to=$Q_TO (timeseries from=$Q_TS_FROM)"
+
+# The SQL side of every assertion below; all three share this WHERE clause.
+RANGE_WHERE="w.agent_id = '$AGENT_ID' and w.window_start >= '$Q_FROM'::timestamptz and w.window_start < '$Q_TO'::timestamptz"
+
+SQL_PACKETS="$(psql_scalar "select coalesce(sum(r.packets), 0) from control.report r join control.report_window w using (agent_id, window_id) where r.agent_id = '$AGENT_ID' and w.window_start >= '$Q_FROM'::timestamptz and w.window_start < '$Q_TO'::timestamptz")" \
+    || die "could not read the packets total from Postgres"
+SQL_SAMPLES="$(psql_scalar "select count(*) from control.report_sample s join control.report_window w using (agent_id, window_id) where s.agent_id = '$AGENT_ID' and w.window_start >= '$Q_FROM'::timestamptz and w.window_start < '$Q_TO'::timestamptz")" \
+    || die "could not read the report_sample total from Postgres"
+SQL_WINDOWS="$(psql_scalar "select count(*) from control.report_window w where $RANGE_WHERE")" \
+    || die "could not read the report_window total from Postgres"
+[[ "$SQL_PACKETS" =~ ^[0-9]+$ ]] || die "unexpected Postgres packets total: '$SQL_PACKETS'"
+[[ "$SQL_SAMPLES" =~ ^[0-9]+$ ]] || die "unexpected Postgres report_sample total: '$SQL_SAMPLES'"
+[[ "$SQL_WINDOWS" =~ ^[0-9]+$ ]] || die "unexpected Postgres report_window total: '$SQL_WINDOWS'"
+
+# summary -- poll while the commit that steps 2-5 produced is still in flight, then
+# reconcile BOTH columns against Postgres.
+SUMMARY_BODY=""
+SUMMARY_PACKETS=0
+SUMMARY_DEADLINE=$((SECONDS + TIMEOUT))
+while :; do
+    http_json "$QUERY_BASE/summary?agent_ids=$AGENT_ID&from=$Q_FROM&to=$Q_TO&group_by=src_prefix&limit=200"
+    [ "$HTTP_STATUS" = 200 ] || die "summary: expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
+    SUMMARY_BODY="$HTTP_BODY"
+    SUMMARY_PACKETS="$(json_int_sum "$SUMMARY_BODY" packets)"
+    if [ "$SUMMARY_PACKETS" -gt 0 ]; then
+        break
+    fi
+    if [ "$SECONDS" -ge "$SUMMARY_DEADLINE" ]; then
+        die "summary still returns 0 packets after ${TIMEOUT}s for from=$Q_FROM to=$Q_TO (the API does not see the committed windows yet)"
+    fi
+    sleep 2
+done
+SUMMARY_SAMPLES="$(json_int_sum "$SUMMARY_BODY" samples)"
+SUMMARY_GROUPS="$(json_count "$SUMMARY_BODY" group_by)"
+[ "$SUMMARY_PACKETS" = "$SQL_PACKETS" ] \
+    || die "summary: packets=$SUMMARY_PACKETS over $SUMMARY_GROUPS group(s), but Postgres sums to $SQL_PACKETS for the same range"
+[ "$SUMMARY_SAMPLES" = "$SQL_SAMPLES" ] \
+    || die "summary: samples=$SUMMARY_SAMPLES, but Postgres counts $SQL_SAMPLES report_sample row(s) for the same range (the contract requires samples to be aggregated independently of packets)"
+ok "summary: packets=$SUMMARY_PACKETS (SQL $SQL_PACKETS), samples=$SUMMARY_SAMPLES (SQL $SQL_SAMPLES), groups=$SUMMARY_GROUPS"
+
+# windows -- walk the keyset pagination with limit=1 all the way to next_cursor
+# null: the row count must equal count(*) and window_start must never repeat.
+WIN_PAGES=0
+WIN_TOTAL=0
+WIN_CURSOR=""
+WIN_PREV_CURSOR=""
+WINDOW_STARTS=""
+while :; do
+    WIN_URL="$QUERY_BASE/windows?agent_ids=$AGENT_ID&from=$Q_FROM&to=$Q_TO&limit=1"
+    if [ -n "$WIN_CURSOR" ]; then
+        WIN_URL="$WIN_URL&cursor=$WIN_CURSOR"
+    fi
+    http_json "$WIN_URL"
+    [ "$HTTP_STATUS" = 200 ] || die "windows: expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
+    WIN_PAGE_ROWS="$(json_count "$HTTP_BODY" window_start)"
+    WIN_TOTAL=$((WIN_TOTAL + WIN_PAGE_ROWS))
+    WIN_PAGES=$((WIN_PAGES + 1))
+    if [ "$WIN_PAGE_ROWS" -gt 0 ]; then
+        while IFS= read -r WIN_ROW_START; do
+            WINDOW_STARTS="$WINDOW_STARTS$WIN_ROW_START"$'\n'
+        done < <(json_matches "$HTTP_BODY" '"window_start":"[^"]*"' | sed 's/^[^:]*:"//; s/"$//')
+    fi
+    WIN_CURSOR="$(json_string "$HTTP_BODY" next_cursor)"
+    if [ -z "$WIN_CURSOR" ]; then
+        break
+    fi
+    [ "$WIN_PAGE_ROWS" -gt 0 ] \
+        || die "windows: page $WIN_PAGES has no items but a non-null cursor, so keyset pagination cannot terminate"
+    [ "$WIN_CURSOR" != "$WIN_PREV_CURSOR" ] \
+        || die "windows: next_cursor did not advance on page $WIN_PAGES (keyset is stuck)"
+    WIN_PREV_CURSOR="$WIN_CURSOR"
+    [ "$WIN_PAGES" -lt 5000 ] || die "windows: pagination did not terminate after 5000 pages"
+done
+[ "$WIN_TOTAL" = "$SQL_WINDOWS" ] \
+    || die "windows: $WIN_TOTAL row(s) over $WIN_PAGES page(s), but Postgres count(*) is $SQL_WINDOWS for the same range (duplicate or missing windows)"
+WIN_DUPS="$(printf '%s' "$WINDOW_STARTS" | sort | uniq -d)"
+[ -z "$WIN_DUPS" ] \
+    || die "windows: window_start repeated across pages (keyset returned the same window twice): $(printf '%s' "$WIN_DUPS" | head -n 3 | tr '\n' ' ')"
+ok "windows: $WIN_TOTAL row(s) over $WIN_PAGES page(s), window_start unique (SQL $SQL_WINDOWS)"
+
+# samples -- the newest window's exact window_start, one page walk; privacy
+# (no src_addr/src_port) and the 64 lowercase hex key_hash are contract checks.
+Q_SAMPLE_WS="$(printf '%s' "$WINDOW_STARTS" | head -n 1)"
+[ -n "$Q_SAMPLE_WS" ] || die "windows returned no window_start, so samples cannot be probed"
+SQL_WINDOW_SAMPLES="$(psql_scalar "select count(*) from control.report_sample s join control.report_window w using (agent_id, window_id) where s.agent_id = '$AGENT_ID' and w.window_start = '$Q_SAMPLE_WS'::timestamptz")" \
+    || die "could not count report_sample rows for window $Q_SAMPLE_WS"
+[[ "$SQL_WINDOW_SAMPLES" =~ ^[0-9]+$ ]] \
+    || die "unexpected Postgres sample count for window $Q_SAMPLE_WS: '$SQL_WINDOW_SAMPLES'"
+SAMPLE_TOTAL=0
+SAMPLE_PAGES=0
+SAMPLE_CURSOR=""
+SAMPLE_PREV_CURSOR=""
+SAMPLE_KEY_HASH=""
+while :; do
+    SAMPLE_URL="$QUERY_BASE/samples?agent_ids=$AGENT_ID&window_start=$Q_SAMPLE_WS&limit=200"
+    if [ -n "$SAMPLE_CURSOR" ]; then
+        SAMPLE_URL="$SAMPLE_URL&cursor=$SAMPLE_CURSOR"
+    fi
+    http_json "$SAMPLE_URL"
+    [ "$HTTP_STATUS" = 200 ] || die "samples: expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
+    SAMPLE_ROWS="$(json_count "$HTTP_BODY" key_hash)"
+    SAMPLE_TOTAL=$((SAMPLE_TOTAL + SAMPLE_ROWS))
+    SAMPLE_PAGES=$((SAMPLE_PAGES + 1))
+    if [ -z "$SAMPLE_KEY_HASH" ]; then
+        SAMPLE_KEY_HASH="$(json_string "$HTTP_BODY" key_hash)"
+    fi
+    case "$HTTP_BODY" in
+        *'"src_addr"'*) die "samples: privacy breach, the response exposes src_addr" ;;
+        *'"src_port"'*) die "samples: privacy breach, the response exposes src_port" ;;
+    esac
+    SAMPLE_CURSOR="$(json_string "$HTTP_BODY" next_cursor)"
+    if [ -z "$SAMPLE_CURSOR" ]; then
+        break
+    fi
+    [ "$SAMPLE_ROWS" -gt 0 ] \
+        || die "samples: page $SAMPLE_PAGES has no items but a non-null cursor, so keyset pagination cannot terminate"
+    [ "$SAMPLE_CURSOR" != "$SAMPLE_PREV_CURSOR" ] \
+        || die "samples: next_cursor did not advance on page $SAMPLE_PAGES (keyset is stuck)"
+    SAMPLE_PREV_CURSOR="$SAMPLE_CURSOR"
+    [ "$SAMPLE_PAGES" -lt 500 ] || die "samples: pagination did not terminate after 500 pages"
+done
+[ "$SAMPLE_TOTAL" = "$SQL_WINDOW_SAMPLES" ] \
+    || die "samples: $SAMPLE_TOTAL row(s) for window $Q_SAMPLE_WS, but Postgres has $SQL_WINDOW_SAMPLES"
+if [ "$SAMPLE_TOTAL" -gt 0 ]; then
+    [[ "$SAMPLE_KEY_HASH" =~ ^[0-9a-f]{64}$ ]] \
+        || die "samples: key_hash '$SAMPLE_KEY_HASH' is not 64 lowercase hex characters"
+else
+    warn "samples: window $Q_SAMPLE_WS has no stored samples; only the row count was reconciled"
+fi
+ok "samples: window $Q_SAMPLE_WS rows=$SAMPLE_TOTAL (SQL $SQL_WINDOW_SAMPLES) pages=$SAMPLE_PAGES key_hash=${SAMPLE_KEY_HASH:-n/a}, no src_addr/src_port"
+
+# timeseries/topn -- both must answer 200 with data whenever the range has
+# packets; topn's packet sum can only be a projection of the summary, never more.
+http_json "$QUERY_BASE/timeseries?agent_ids=$AGENT_ID&from=$Q_TS_FROM&to=$Q_TO&interval=1m"
+[ "$HTTP_STATUS" = 200 ] || die "timeseries: expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
+TS_POINTS="$(json_count "$HTTP_BODY" bucket_start)"
+if [ "$SUMMARY_PACKETS" -gt 0 ] && [ "$TS_POINTS" -le 0 ]; then
+    die "timeseries: returned no points for from=$Q_TS_FROM to=$Q_TO even though the range has traffic (empty implementation?)"
+fi
+ok "timeseries: points=$TS_POINTS over $Q_TS_FROM..$Q_TO (interval=1m)"
+
+http_json "$QUERY_BASE/topn?agent_ids=$AGENT_ID&from=$Q_FROM&to=$Q_TO&by=dst_port&limit=100"
+[ "$HTTP_STATUS" = 200 ] || die "topn: expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
+TOPN_ROWS="$(json_count "$HTTP_BODY" rank)"
+TOPN_PACKETS="$(json_int_sum "$HTTP_BODY" packets)"
+if [ "$SUMMARY_PACKETS" -gt 0 ] && [ "$TOPN_ROWS" -le 0 ]; then
+    die "topn: returned no rows for a range with $SUMMARY_PACKETS packets (empty implementation?)"
+fi
+[ "$TOPN_PACKETS" -le "$SUMMARY_PACKETS" ] \
+    || die "topn: sums to $TOPN_PACKETS packets, which exceeds the summary total $SUMMARY_PACKETS"
+ok "topn: rows=$TOPN_ROWS packets=$TOPN_PACKETS (<= summary $SUMMARY_PACKETS, by=dst_port)"
+
+# Negative cases: assert both the HTTP status and the documented error code, not
+# just "a 400 happened".
+http_json "$QUERY_BASE/summary?from=$Q_FROM&to=$Q_TO"
+expect_http_error 400 invalid_range "negative missing agent_ids"
+http_json "$QUERY_BASE/summary?agent_ids=$AGENT_ID&from=$Q_TO&to=$Q_FROM"
+expect_http_error 400 invalid_range "negative from>=to"
+http_json "$QUERY_BASE/summary?agent_ids=$AGENT_ID&from=$Q_FROM&to=$Q_TO&group_by=bogus"
+expect_http_error 400 invalid_dimension "negative group_by=bogus"
+
 # Final snapshot for the PASS line (the second batch may have added rows meanwhile).
 if raw="$(three_counts 2>/dev/null)"; then
     IFS='|' read -r WINDOWS REPORTS SAMPLES <<<"$raw" || true
@@ -726,5 +1005,5 @@ else
     die "final count query failed"
 fi
 
-printf 'PASS report_window=%s report=%s report_sample=%s truncated=%s\n' \
+printf 'PASS report_window=%s report=%s report_sample=%s truncated=%s query=ok\n' \
     "$WINDOWS" "$REPORTS" "$SAMPLES" "$TRUNCATED"

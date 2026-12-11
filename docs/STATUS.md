@@ -1,7 +1,7 @@
 # 项目状态（STATUS）
 
-更新 2026-12-09（E8 已完成合并；Actions 已核对：E8-5 合入后 CI L3 在 main 实跑 PASS，含 `truncated=PASS`）｜**本文件是当前进度的唯一权威**；计划文档只写计划，不写状态。
-更新触发：每次合并到 main、每次 demo 后 24h 内；其余时间不维护。
+更新 2026-12-11（O2 查询 API 已落地 #24 `c1fb2c5`；全链路脚本 e10-* 更名 chain-* 且 step 7 增加查询 API 对账；E8 已完成合并；Actions 已核对：E8-5 合入后 CI L3 在 main 实跑 PASS，含 `truncated=PASS`）｜**本文件是当前进度的唯一权威**；计划文档只写计划，不写状态。
+更新触发：每次合并到 main、每次 demo 后 24h 内；其余时间不维护。2026-12-11 因 O2 查询 API 落地（#24）与验收脚本改名（本分支）追加一次。
 
 ## 1. 口径仲裁
 | 争议 | 冲突双方 | 裁决 |
@@ -18,9 +18,11 @@
 | S1-8b E6 规则匹配 | 未开始 | `probe/README.md` 已知限制 E6 行：action 恒 pass、rule_id=0 |
 | E10 环境与真机链路 | **已实现并合并 main** | PR #14（`158a267`，25 文件）+ #15（`00a46bf`，修 CI 基础镜像）；证据 `verification/REPORT-e10.md`、`docs/design/E10-review.md`、ADR 0012–0015 |
 | E8 样本上报 | **已完成**（E8-1 #13 `f7d151c`；E8-2/E8-3 #18 `dd746f9`；E8-4 #19 `19fc198`；E8-5 #20 `74394a4`；E8-6 文档收尾＝本分支，未合入、PR 待开） | `docs/design/E8-sample-reporting-plan.md` §9、`verification/REPORT-e8.md`、`docs/backlog.md` §2 |
+| O2 控制面查询 API | **已落地并合并 main**（#24 `c1fb2c5`，2026-12-09） | `control-center/docs/query-api.md`；`control-center/app/src/main/java/dev/train0/cc/control/query/`；`TrafficQueryIT`（真 PG）；本分支 `chain-check.sh` step 7 + L3 接入 |
 
 ## 3. 进行中
 - E10 剩余验证：L3 已两次实跑 PASS（PR #17 dispatch 46924833712、E8-5 合入后 main dispatch 48106659294：L2 阻断档 + L3 `report_window=5 report=423 report_sample=23 truncated=PASS`）；剩余 `env-up --profile dev` 无实跑记录、真机重启导致的 epoch 提升未验收（见 `docs/design/E8-sample-reporting-plan.md` §11）。
+- O2 查询 API：`/internal/v1/traffic/{summary,timeseries,topn,windows,samples}` 已合并（#24 `c1fb2c5`，2026-12-09，契约 `control-center/docs/query-api.md`，`TrafficQueryIT` 真 PG 覆盖）；`chain-check.sh` step 7 做 PG 对账、L3 已接入；仍缺 Web 流量页（S2-7）与运维观测（O5/WP5 余项）。
 - M4 部署与验收：`smoke.sh` 已断言 9090 角色门，`PollingLatencyTest` 已打印 `g1_p95_ms`（`control-center/scripts/smoke.sh:96-106`、`control-center/app/src/test/java/dev/train0/cc/control/PollingLatencyTest.java:96-99`）；通过性未核实。
 - 文档基线：本文件、`docs/README.md`、`docs/backlog.md` 与并行的 PROCESS/adr/runbooks 一起落地（入口见 `docs/README.md`）。
 
@@ -40,12 +42,14 @@
 |---|---|---|
 | `ci.yml` | 48100785420（push @ main） | success |
 | `control-center.yml` | 48100785454（push @ main） | success |
-| `e10.yml` | 48106659294（`workflow_dispatch` @ main，2026-12-09 00:29 +08） | success：L2 阻断档绿；L3 报告态 **PASS** `report_window=5 report=423 report_sample=23 truncated=PASS`（0 orphan、0 mismatched）；同日 push 档 48100785371 亦 success |
+| `chain.yml` | 48106659294（`workflow_dispatch` @ main，2026-12-09 00:29 +08） | success：L2 阻断档绿；L3 报告态 **PASS** `report_window=5 report=423 report_sample=23 truncated=PASS`（0 orphan、0 mismatched）；同日 push 档 48100785371 亦 success |
 | `agent-image.yml`（probe-agent 镜像） | 46522440362 | success（check/final + 运行期冒烟，5m24s） |
 | `image.yml`（probe 镜像） | 46516429874 | success |
 
-- **E8-5 合入后 CI L3 已实跑并覆盖样本上报**：main 的 push 档（48100785371）与 dispatch 档（48106659294）均 success，PR #20 的 PR 档 e10（48099643522）亦 success；「E8-5 后 L3 未重跑」的缺口已关闭，剩余缺口是真机重启导致的 boot epoch 提升（见 `docs/design/E8-sample-reporting-plan.md` §11）。
-- `e10.yml` 的 L2 步骤：`构建四个镜像` → `起 compose 栈并等就绪` → `冒烟（代理、双角色、种子数据）` → `审计表 append-only`，`gate` 成功。
+> `chain.yml` 由 `e10.yml` 于 2026-12-11 更名（本分支）；上表 2026-12-09 的运行记录均发生在旧 workflow 名 `e10.yml` 下。
+
+- **E8-5 合入后 CI L3 已实跑并覆盖样本上报**：main 的 push 档（48100785371）与 dispatch 档（48106659294）均 success，PR #20 的 PR 档（旧名 `e10.yml`，48099643522）亦 success；「E8-5 后 L3 未重跑」的缺口已关闭，剩余缺口是真机重启导致的 boot epoch 提升（见 `docs/design/E8-sample-reporting-plan.md` §11）。
+- `chain.yml` 的 L2 步骤：`构建四个镜像` → `起 compose 栈并等就绪` → `冒烟（代理、双角色、种子数据）` → `审计表 append-only`，`gate` 成功。
 - 历史失败根因（留档）：46522391539 / 46522440727 卡在 `构建四个镜像`，`#15`（`00a46bf`）把基础镜像默认改为 `docker.io/library/...` 后转绿；PR #17 前 `cc-web` 缺 `CHOWN/SETUID/SETGID` 导致 L3 首发 rollout 超时，修复后 dispatch 46924833712 首跑 PASS。详见 `verification/REPORT-e10.md`。
 - 本地门禁：2026-12-09 在 `feat/e8-6-docs` 上 `cargo xtask test --layer all` = **428 passed / 0 failed**（`verification/REPORT-e8.md` §2.3）；历史 2026-12-01 为 248 passed（`REPORT-e10.md` §7、§9）。
 

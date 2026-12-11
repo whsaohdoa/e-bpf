@@ -1,5 +1,7 @@
 # ADR-0013 特权 agent 容器：独立 Dockerfile.agent + 特权 Pod + 固定 machine_id
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 - 状态：已接受
 - 日期：2026-12-01
 - 决策者：Train0 团队
@@ -51,7 +53,7 @@ machine_id 固定为 `probe-agent` 且不随 Pod 名变化（D2/D6）。
    apply Pod 前写 `control.agent`（`agent_id` = 证书 CN、`cert_fingerprint` = 证书 DER 的
    SHA-256、`status='active'`，幂等 upsert；`--new-certs` 重跑即重钉指纹）——见
    `control-center/scripts/env-up.sh:163-207` 与评审记录偏差 5。检查点：Pod 日志
-   `registered as agent-m1 (machine probe-agent, group )`，`e10-check.sh` PASS。
+   `registered as agent-m1 (machine probe-agent, group )`，`chain-check.sh` PASS。
 ## 替代方案与被否原因（≥1 条，写清代价）
 
 - **B-1：在 `Dockerfile.ci` 增一个 stage**：同一 toolchain、cache 复用最好，代价是

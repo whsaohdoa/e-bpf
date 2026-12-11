@@ -21,14 +21,15 @@
 
 ### Changed
 
+- `control-center/scripts/e10-check.sh` / `e10-faildump.sh` 与 `.github/workflows/e10.yml` 更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`（同步 `out/ci/chain/`、`CHAIN_FRAMES_DIR` / `CHAIN_EVIDENCE_ROOT`、artifact `chain-evidence-*`、并发组 `chain-*`）；`chain-check.sh` 新增 step 7 查询 API 对账（summary/windows/samples/timeseries/topn + 3 个负向，PG 作 oracle）并由 L3 覆盖（本 PR）。
 - 评审规则从“需要 GitHub approve”降为“≥1 条实质评审 + 自检清单逐条勾”，`reviewDecision` 允许为空（本 PR，理由见 `docs/PROCESS.md` §4）。
 - PR 大小门定为 `additions ≤ 400` 且 `changedFiles ≤ 20`，超出需写拆分理由（本 PR，依据 #3/#5/#6 的体量）。
 - 控制面报告契约升破坏性 v2：proto 包改 `control.agent.v2`，`WindowReport` 增窗口级 `config_version`/`src_prefix_v4_bits`/`src_prefix_v6_bits`，`Aggregate` 增 9 个查询维度；control 按 v2 整窗校验入库并新增破坏性迁移 `control-015-report-v2`（cutover 前须经 `preflight-report-v2.sh` 清空三表）；agent 改为窗口关闭后再 apply/ACK（#22）。
 
 ### Fixed
 
-- E10 CI 加固：L2 显式排除 `schedule` 触发、镜像构建整步重试 3 次（Maven Central 429 曾打红门禁）、新增 `bash -n` 脚本语法门；L3 的 `cc-web` 补 `CHOWN/SETUID/SETGID` 能力、rollout 超时提到 300s、`k3d-up.sh` 失败自动落 `out/ci/e10/` 证据（本 PR）。
-- Git Bash（MSYS）下脚本路径加固：`e10-check.sh`/`e10-faildump.sh` 自关参数转换、收尾重建 Pod 改用相对路径并重试；`dev-certs.sh`/`migrate.sh`/`k3d-certs.sh`/`env-up.sh` 在命令级关转换并用 `winpath()` 预转宿主路径（#27）。
+- E10 CI 加固：L2 显式排除 `schedule` 触发、镜像构建整步重试 3 次（Maven Central 429 曾打红门禁）、新增 `bash -n` 脚本语法门；L3 的 `cc-web` 补 `CHOWN/SETUID/SETGID` 能力、rollout 超时提到 300s、`k3d-up.sh` 失败自动落 `out/ci/chain/` 证据（本 PR）。
+- Git Bash（MSYS）下脚本路径加固：`chain-check.sh`/`chain-faildump.sh` 自关参数转换、收尾重建 Pod 改用相对路径并重试；`dev-certs.sh`/`migrate.sh`/`k3d-certs.sh`/`env-up.sh` 在命令级关转换并用 `winpath()` 预转宿主路径（#27）。
 
 ### Docs
 
