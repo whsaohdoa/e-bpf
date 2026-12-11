@@ -36,3 +36,4 @@
 | `agent-worktree.md` | agent 在容器内创建功能分支 worktree（宿主路径映射、收尾、为什么不在宿主编） | 已执行（2026-12-11，见该文件 §7） |
 | `agent-verify-loop.md` | agent 改完脚本/YAML 后一次跑完的四条门禁（bash -n / shellcheck / YAML / 实时对账） | 已执行（2026-12-11，见该文件 §7） |
 | `agent-push-api.md` | `git push`/SSH 均不可用时，用 GitHub Git Data API 把本地提交链重建为远端新分支（含 sha 归一化限制） | 已执行（2026-12-11，见该文件 §验证） |
+| `agent-env-proposal.md` | 宿主环境提案：沙箱命名管道、Docker TCP/pipe ACL、CI actionlint、分支保护、SSH key 授权 | 未执行（需宿主管理员/用户授权） |
