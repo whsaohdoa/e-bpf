@@ -16,6 +16,22 @@ warn() { printf '\033[1;33mWARN\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31mFAIL\033[0m %s\n' "$*" >&2; exit 1; }
 ok()   { printf '\033[1;32mOK\033[0m %s\n' "$*"; }
 
+# winpath PATH -- a host path in the form docker expects (D:/... on Windows).
+# Docker arguments on Git Bash are rewritten by MSYS: every value that looks like
+# a POSIX absolute path is turned into a Windows one -- including container-side
+# paths such as `-w /app`, `--entrypoint /bin/bash`, `-e CA=/tls/ca.crt` and the
+# container half of `-v host:container`. Scripts that must hand docker a
+# container path therefore opt that one command out of the conversion with
+# MSYS2_ARG_CONV_EXCL='*' and pre-convert the host path here. Both are no-ops on
+# Linux, where cygpath does not exist.
+winpath() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
 # wait_http URL [tries] -- 1s between attempts, no output on success.
 wait_http() {
     local url=$1 tries=${2:-60} i

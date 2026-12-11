@@ -59,6 +59,15 @@
 # used; no jq, no yq, no host curl and no host psql.
 set -euo pipefail
 
+# Git Bash rewrites arguments that look like POSIX paths before a native Windows
+# binary sees them, which corrupts the container paths this script hands to
+# `kubectl exec` (/usr/local/bin/xtask, /var/lib/probe-agent/epoch.json, --frames)
+# and fails step 2 when the caller did not prefix MSYS2_ARG_CONV_EXCL='*' --
+# env-check.sh and k3d-agent-check.sh call this script without the prefix.
+# Disable the conversion here (a no-op on Linux); host-side paths stay relative on
+# purpose, see recreate_agent_pod.
+export MSYS2_ARG_CONV_EXCL='*'
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
@@ -656,21 +665,62 @@ fi
 # resolves to epoch_of(cursor)+1. This is a bare Pod with no controller, so deleting
 # it is not enough -- the manifest has to be re-applied. Best effort on purpose: a
 # cleanup problem must never turn a PASS into a failure.
+# recreate_agent_pod -- delete + re-apply the bare agent Pod (see the step-6
+# comment). Best effort on purpose, but loud and retried: `kubectl delete --wait`
+# can return while the object is still terminating, and one transient API error
+# here would leave the namespace without probe-agent, which breaks the NEXT run
+# in step 1 (180 s timeout) instead of this one.
+recreate_agent_pod() {
+    # Apply from the manifest's own root with a RELATIVE path, the way env-up.sh
+    # does: kubectl is a native Windows binary under Git Bash, and with
+    # MSYS2_ARG_CONV_EXCL="*" (the documented way to run this script) it gets no
+    # POSIX->Windows argument conversion, so "$SCRIPT_DIR/..." would reach it as
+    # "/d/repos/..." and fail with "the path does not exist".
+    local manifest_rel="deploy/k3d/k8s/80-agent-pod.yaml"
+    local manifest="$SCRIPT_DIR/../$manifest_rel"
+    local gone=false applied=false attempt apply_err=""
+
+    if ! kubectl -n "$AGENT_NS" delete pod "$AGENT_POD" --ignore-not-found --wait=true --timeout="${READY_TIMEOUT}s" >/dev/null 2>&1; then
+        warn "could not delete pod/$AGENT_POD; the next run may be stopped by the epoch preflight"
+        return 0
+    fi
+    # `kubectl delete --wait` returns once the API server has accepted the
+    # deletion, not necessarily after the object disappears; re-applying into
+    # that window fails, so poll for NotFound before applying.
+    for _ in $(seq 1 30); do
+        if ! kubectl -n "$AGENT_NS" get pod "$AGENT_POD" >/dev/null 2>&1; then
+            gone=true
+            break
+        fi
+        sleep 1
+    done
+    if [ "$gone" != true ]; then
+        warn "pod/$AGENT_POD still exists 30s after the delete; the next run may be stopped by the epoch preflight"
+        return 0
+    fi
+    for attempt in 1 2 3; do
+        # Drop stdout but keep stderr: on failure that text is the useful part.
+        if apply_err="$(cd "$SCRIPT_DIR/.." && kubectl apply -f "$manifest_rel" 2>&1 >/dev/null)"; then
+            applied=true
+            break
+        fi
+        [ -n "$apply_err" ] || apply_err="kubectl apply exited non-zero (attempt $attempt)"
+        [ "$attempt" -ge 3 ] || sleep 2
+    done
+    if [ "$applied" = true ]; then
+        if kubectl -n "$AGENT_NS" wait --for=condition=Ready pod/"$AGENT_POD" --timeout="${READY_TIMEOUT}s" >/dev/null 2>&1; then
+            ok "pod/$AGENT_POD recreated with a fresh state directory (next run starts at a new epoch)"
+            return 0
+        fi
+        warn "pod/$AGENT_POD did not become Ready within ${READY_TIMEOUT}s; the next run may be stopped by the epoch preflight"
+        return 0
+    fi
+    warn "could not re-apply $manifest after 3 attempts: ${apply_err:-unknown error}; the next run may be stopped by the epoch preflight"
+}
+
 if [ "$TRUNCATED" = PASS ]; then
     log "recreating pod/$AGENT_POD so the next run starts at a fresh epoch"
-    if kubectl -n "$AGENT_NS" delete pod "$AGENT_POD" --wait=true --timeout="${READY_TIMEOUT}s" >/dev/null 2>&1; then
-        if kubectl apply -f "$SCRIPT_DIR/../deploy/k3d/k8s/80-agent-pod.yaml" >/dev/null 2>&1; then
-            if kubectl -n "$AGENT_NS" wait --for=condition=Ready pod/"$AGENT_POD" --timeout="${READY_TIMEOUT}s" >/dev/null 2>&1; then
-                ok "pod/$AGENT_POD recreated with a fresh state directory (next run starts at a new epoch)"
-            else
-                warn "pod/$AGENT_POD did not become Ready within ${READY_TIMEOUT}s; the next run may be stopped by the epoch preflight"
-            fi
-        else
-            warn "could not re-apply $SCRIPT_DIR/../deploy/k3d/k8s/80-agent-pod.yaml; the next run may be stopped by the epoch preflight"
-        fi
-    else
-        warn "could not delete pod/$AGENT_POD; the next run may be stopped by the epoch preflight"
-    fi
+    recreate_agent_pod
 fi
 
 # ------------------------------------------------------------------------------

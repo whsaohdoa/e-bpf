@@ -37,7 +37,11 @@ log "generating development PKI in $TLS_DIR"
 if [ "${CC_CERTS_IN_DOCKER:-1}" = "0" ] && command -v openssl >/dev/null 2>&1; then
   run_certs() { CERT_OUT_DIR="$TLS_DIR" bash -c "$1"; }
 else
-  run_certs() { docker run --rm -e CERT_OUT_DIR=/tls -v "$TLS_DIR:/tls" -w /tls --entrypoint /bin/bash "$CERTS_IMAGE" -c "$1"; }
+  # Git Bash would rewrite `-w /tls`, `--entrypoint /bin/bash` and the
+  # `-e CERT_OUT_DIR=/tls` value to D:/..., and the container side of -v too.
+  # Opt this command out of the conversion and pass the host path already
+  # converted; the body below cds into $CERT_OUT_DIR, so -w is a convenience.
+  run_certs() { MSYS2_ARG_CONV_EXCL='*' docker run --rm -e CERT_OUT_DIR=/tls -v "$(winpath "$TLS_DIR"):/tls" -w /tls --entrypoint /bin/bash "$CERTS_IMAGE" -c "$1"; }
 fi
 
 run_certs '

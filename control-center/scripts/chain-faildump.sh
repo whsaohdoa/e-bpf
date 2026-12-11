@@ -40,6 +40,11 @@
 #   --out DIR   write into DIR instead of out/ci/chain/<timestamp>
 set -uo pipefail
 
+# Same caveat as chain-check.sh: the probes below read container paths through
+# `kubectl exec` (cat "$STATE_DIR/epoch.json"), and Git Bash rewrites such
+# arguments into Windows paths when this script is run on its own.
+export MSYS2_ARG_CONV_EXCL='*'
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 # lib.sh enables `set -e`; a dump must survive every failed probe.
