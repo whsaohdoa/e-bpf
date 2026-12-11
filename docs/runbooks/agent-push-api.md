@@ -18,7 +18,10 @@ SSH 也不可用；容器 `aya-dev` 能走 HTTPS `git fetch`，但没有可用�
   远端 tree 时作为 `base_tree` 使用。
 - 历史：`base..HEAD` 必须是**线性**链（每个提交的父提交就是链上前一个），不支持 merge/乱序；
   不支持子模块条目（`160000`）。
-- 远端目标分支必须**不存在**；脚本只 `POST /git/refs` 创建 `refs/heads/<new>`，绝不 force/update-ref。
+- 远端目标分支默认必须**不存在**：脚本只 `POST /git/refs` 创建 `refs/heads/<new>`，绝不 force/update-ref。
+  确需重建已有分支（例如 rebase 到新 main 之后）时，显式传 `--expect-head <远端当前 head sha>`：
+  脚本先校验远端 head 仍等于该 sha，才 `PATCH /git/refs/heads/<branch>`（`force:true`）；
+  远端已前进则非零退出，**绝不盲 force**。
 
 ## 影响面
 
@@ -65,6 +68,10 @@ tree，并断言本地 tree 与父 tree 相同。
 
    ```bash
    tools/gh-push-branch.sh test/gh-push-$(date +%s) --base origin/main
+
+   # 更新已有分支（rebase 后）：--expect-head 是旧远端 head 的 lease 校验值
+   tools/gh-push-branch.sh chore/agent-env-hardening --base origin/main \
+     --expect-head <旧远端 head sha>
    ```
 
    成功时 stdout 输出 `branch` / `remote` / `local` / `url`，以及逐个提交的
@@ -85,7 +92,9 @@ git rev-parse 'HEAD^{tree}'
 ```
 
 预期：每个远端 commit 的 tree sha 与本地对应 commit 的 tree sha 相等；远端 parent 链与映射一致；
-重复执行同一分支名必须**非零退出**（`已存在；拒绝覆盖`），且远端 ref sha 不变。
+重复执行同一分支名且**不传** `--expect-head` 必须非零退出（`已存在；拒绝覆盖`），且远端 ref sha 不变。
+租约模式下：传 stale 的 `--expect-head` 必须非零退出（`远端分支已前进`）；只有当远端 head 仍等于
+`--expect-head` 时才允许 `force:true` 更新，并在更新后复查远端 ref sha == 新 head。
 
 ### 本次执行记录（2026-12-11，容器 aya-dev）
 

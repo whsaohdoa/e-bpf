@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # gh-push-branch.sh — 在 git push / SSH 均不可用时，用 GitHub Git Data API
-# 把本地提交链 <base>..HEAD 重建成一个**新的**远端分支（绝不 force / update-ref）。
+# 把本地提交链 <base>..HEAD 重建为一个远端分支：默认只创建新分支（绝不 force / update-ref）；
+# 显式传 --expect-head <sha> 时允许以 lease 语义更新既有分支（先校验远端 head 仍是该 sha，
+# 相等才 force 更新；远端已前进则失败退出，绝不盲 force）。
 #
 # 依赖：bash 4+、git、gh（已登录，或环境变量 GH_TOKEN / GITHUB_TOKEN 提供 repo 权限）。
 #
 # 用法：
-#   tools/gh-push-branch.sh <new-branch> [--base <ref>]
+#   tools/gh-push-branch.sh <new-branch> [--base <ref>] [--expect-head <sha>]
 #
 # 等价性说明：GitHub 会把 author/committer 日期归一化到 UTC，远端 commit sha 与
 # 本地必然不同；脚本逐 blob 对比 blob sha、逐 commit 对比 tree sha，不一致立即失败。
@@ -16,9 +18,11 @@ die() { printf '[gh-push] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat >&2 <<'EOF'
-用法: gh-push-branch.sh <new-branch> [--base <ref>]
-  <new-branch>  必填。远端新分支短名（如 test/gh-push-<epoch>）；已存在则失败退出
+用法: gh-push-branch.sh <new-branch> [--base <ref>] [--expect-head <sha>]
+  <new-branch>  必填。远端分支短名（如 test/gh-push-<epoch>）；已存在则失败退出
   --base <ref>  可选。基线 ref，默认 origin/main；其 commit 必须已在远端
+  --expect-head <sha>  可选。允许更新已存在的分支：先校验远端 head == <sha>（lease），
+                       相等才 force 更新；远端已前进则失败退出，绝不盲 force
 环境变量:
   BASE_REF     同 --base
   REPO/GH_REPO owner/repo 覆盖（默认从 git remote get-url origin 推导）
@@ -28,10 +32,13 @@ EOF
 
 BRANCH=""
 BASE_REF="${BASE_REF:-origin/main}"
+EXPECT_HEAD="${EXPECT_HEAD:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) [ $# -ge 2 ] || die "--base 需要参数"; BASE_REF="$2"; shift 2 ;;
     --base=*) BASE_REF="${1#*=}"; shift ;;
+    --expect-head) [ $# -ge 2 ] || die "--expect-head 需要参数"; EXPECT_HEAD="$2"; shift 2 ;;
+    --expect-head=*) EXPECT_HEAD="${1#*=}"; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     -*) die "未知参数：$1" ;;
@@ -43,6 +50,9 @@ done
 if ! [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$BRANCH" == *..* ]] \
   || [[ "$BRANCH" == /* ]] || [[ "$BRANCH" == */ ]]; then
   die "非法分支名：$BRANCH"
+fi
+if [ -n "$EXPECT_HEAD" ] && ! [[ "$EXPECT_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+  die "--expect-head 需要完整 40 位小写 sha：$EXPECT_HEAD"
 fi
 
 command -v gh >/dev/null 2>&1 || die "找不到 gh（需要 GitHub CLI）"
@@ -86,14 +96,24 @@ git diff --quiet || log "注意：工作树有未提交改动；本脚本只重�
 log "owner/repo=$OWNER/$REPO_NAME branch=$BRANCH"
 log "base=$BASE_REF sha=$BASE_SHA tree=$BASE_TREE commits=${#COMMITS[@]} head=$HEAD_SHA"
 
-# ---- 前置：远端分支必须不存在（只创建，绝不覆盖） ---------------------------
+# ---- 前置：远端分支状态（默认只创建；--expect-head 允许 lease 更新） ----------
+UPDATE=0
 if err="$(gh api "$API/git/ref/heads/$BRANCH" 2>&1 >/dev/null)"; then
-  die "远端分支 refs/heads/$BRANCH 已存在；拒绝覆盖（本脚本只创建新分支）"
+  if [ -z "$EXPECT_HEAD" ]; then
+    die "远端分支 refs/heads/$BRANCH 已存在；拒绝覆盖（本脚本默认只创建新分支；要重建既有分支请显式传 --expect-head <精确的远端 head sha>）"
+  fi
+  current="$(gh api "$API/git/ref/heads/$BRANCH" --jq .object.sha)"
+  if [ "$current" != "$EXPECT_HEAD" ]; then
+    die "远端分支已前进：$current != 期望 $EXPECT_HEAD；拒绝盲 force（确认没被别人改过再决定）"
+  fi
+  UPDATE=1
+  log "lease 校验通过：远端 $BRANCH 仍停在 $EXPECT_HEAD，将 force 更新为新提交链"
 else
   case "$err" in
     *404*) : ;;
     *) die "检查远端分支失败（非 404）：$err" ;;
   esac
+  [ -z "$EXPECT_HEAD" ] || die "远端分支不存在，与 --expect-head 矛盾：refs/heads/$BRANCH"
 fi
 
 # ---- 前置：基线 commit 必须已在远端（否则其 tree 在远端不可用） --------------
@@ -208,18 +228,27 @@ for c in "${COMMITS[@]}"; do
   prev_tree="$tree"
 done
 
-# ---- 只创建 refs/heads/<new>（先查重，绝不 force） ---------------------------
+# ---- 写 ref：默认只创建；--expect-head 时按 lease 更新（绝不盲 force） -------
 HEAD_REMOTE="${REMOTE_OF[$HEAD_SHA]}"
 [ -n "$HEAD_REMOTE" ] || die "HEAD 不在 base..HEAD 链中：$HEAD_SHA"
-if gh api "$API/git/ref/heads/$BRANCH" >/dev/null 2>&1; then
-  die "远端分支 refs/heads/$BRANCH 已存在（竞态检查）；拒绝覆盖"
+if [ "$UPDATE" -eq 1 ]; then
+  current="$(gh api "$API/git/ref/heads/$BRANCH" --jq .object.sha)"
+  [ "$current" = "$EXPECT_HEAD" ] || die "更新前远端已变化：$current != $EXPECT_HEAD；放弃"
+  printf '{"sha":"%s","force":true}' "$HEAD_REMOTE" \
+    | gh api --method PATCH "$API/git/refs/heads/$BRANCH" --input - >/dev/null
+  created="$(gh api "$API/git/ref/heads/$BRANCH" --jq .object.sha)"
+  [ "$created" = "$HEAD_REMOTE" ] || die "更新后远端 ref 校验失败：$created != $HEAD_REMOTE"
+  echo "远端分支已更新（lease 校验：旧 head $EXPECT_HEAD 未变；force=true 但非盲目）："
+else
+  if gh api "$API/git/ref/heads/$BRANCH" >/dev/null 2>&1; then
+    die "远端分支 refs/heads/$BRANCH 已存在（竞态检查）；拒绝覆盖"
+  fi
+  printf '{"ref":"refs/heads/%s","sha":"%s"}' "$BRANCH" "$HEAD_REMOTE" \
+    | gh api --method POST "$API/git/refs" --input - >/dev/null
+  created="$(gh api "$API/git/ref/heads/$BRANCH" --jq .object.sha)"
+  [ "$created" = "$HEAD_REMOTE" ] || die "创建后远端 ref 校验失败：$created != $HEAD_REMOTE"
+  echo "远端分支已创建（未 force、未 update-ref）："
 fi
-printf '{"ref":"refs/heads/%s","sha":"%s"}' "$BRANCH" "$HEAD_REMOTE" \
-  | gh api --method POST "$API/git/refs" --input - >/dev/null
-created="$(gh api "$API/git/ref/heads/$BRANCH" --jq .object.sha)"
-[ "$created" = "$HEAD_REMOTE" ] || die "创建后远端 ref 校验失败：$created != $HEAD_REMOTE"
-
-echo "远端分支已创建（未 force、未 update-ref）："
 echo "  branch : $BRANCH"
 echo "  remote : $HEAD_REMOTE"
 echo "  local  : $HEAD_SHA"
