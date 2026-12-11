@@ -204,6 +204,19 @@ RUN apt-get update \
     && chmod 0440 /etc/sudoers.d/10-cargo-path \
     && visudo -c
 
+# actionlint lints .github/workflows and is used by the agent verification loop.
+# It is a static Go binary copied out of the official rhysd/actionlint image
+# instead of being downloaded from GitHub releases: the release download times
+# out on this machine's network, while that image is already present locally.
+# Build prerequisite: the image must exist on the machine that builds this
+# image (`docker pull rhysd/actionlint:latest` once; see CONTRIBUTING.md §1).
+# Keep this after the expensive install layers so changing it does not
+# invalidate the toolchain builds. `actionlint --version` also proves the
+# copied binary runs on this base image at build time.
+COPY --from=rhysd/actionlint:latest /usr/local/bin/actionlint /usr/local/bin/actionlint
+RUN chmod 0755 /usr/local/bin/actionlint \
+    && actionlint --version
+
 # cargo-generate expands templates using the current user name and aborts with
 # "could not determine the current user, please set $USER" when it is unset.
 # Containers run as root but do not inherit $USER, so define it here. This is
