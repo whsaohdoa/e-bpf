@@ -18,6 +18,7 @@
 - 状态与索引文档：`docs/STATUS.md`（唯一状态看板）、`docs/backlog.md`（未排期池）、`docs/README.md`（文档索引）、`docs/adr/`（架构决策记录）、`docs/runbooks/`（操作手顺）（本 PR）。
 - `.github/PULL_REQUEST_TEMPLATE.md`：自检清单 7 项、拆分理由、风险与回滚（本 PR）。
 - `.github/ISSUE_TEMPLATE/task.md` 与 `bug.md`：任务必填验收门（命令 + 期望输出），缺陷必填复现与环境（本 PR）。
+- agent 环境加固：容器内 worktree / 验证环（`bash -n` → shellcheck → actionlint → `kubectl exec` 对账）/ API 推分支三篇 runbook 与 `tools/gh-push-branch.sh`；CI 增 actionlint 与 git 依赖、`Dockerfile` 补工具链；`AGENTS.md` 写明「远程仓库操作先加载 `gh` skill，push 失败转容器 / `gh api`」（#30）。
 
 ### Changed
 
@@ -25,16 +26,20 @@
 - 评审规则从“需要 GitHub approve”降为“≥1 条实质评审 + 自检清单逐条勾”，`reviewDecision` 允许为空（本 PR，理由见 `docs/PROCESS.md` §4）。
 - PR 大小门定为 `additions ≤ 400` 且 `changedFiles ≤ 20`，超出需写拆分理由（本 PR，依据 #3/#5/#6 的体量）。
 - 控制面报告契约升破坏性 v2：proto 包改 `control.agent.v2`，`WindowReport` 增窗口级 `config_version`/`src_prefix_v4_bits`/`src_prefix_v6_bits`，`Aggregate` 增 9 个查询维度；control 按 v2 整窗校验入库并新增破坏性迁移 `control-015-report-v2`（cutover 前须经 `preflight-report-v2.sh` 清空三表）；agent 改为窗口关闭后再 apply/ACK（#22）。
+- 控制面 v2 报告契约允许混合地址族窗口：`WindowReport` 的 `Aggregate` 可按 v4/v6 前缀共存，控制面校验与 `ReportValidationTest` 同步放宽（#26）。
 
 ### Fixed
 
 - E10 CI 加固：L2 显式排除 `schedule` 触发、镜像构建整步重试 3 次（Maven Central 429 曾打红门禁）、新增 `bash -n` 脚本语法门；L3 的 `cc-web` 补 `CHOWN/SETUID/SETGID` 能力、rollout 超时提到 300s、`k3d-up.sh` 失败自动落 `out/ci/chain/` 证据（本 PR）。
 - Git Bash（MSYS）下脚本路径加固：`chain-check.sh`/`chain-faildump.sh` 自关参数转换、收尾重建 Pod 改用相对路径并重试；`dev-certs.sh`/`migrate.sh`/`k3d-certs.sh`/`env-up.sh` 在命令级关转换并用 `winpath()` 预转宿主路径（#27）。
+- k3d 开发集群 kube API 固定 loopback（修代理回环）并加固停机/镜像检出；`chain`/`e10` 脚本按 epoch 重置基线、preflight 清理、faildump 修复后可重复运行（#25、#26）。
 
 ### Docs
 
 - 状态只写在 issue 与 `docs/STATUS.md`，计划文档（`docs/Train0-Plan-6x1.md`）只保留目标与验收门（本 PR）。
 - 明确 `CONTRIBUTING.md` 管构建与门禁命令、`docs/PROCESS.md` 管协同时序（本 PR）。
+- `docs/runbooks/` 新增 agent 侧四篇手顺（worktree、验证环、API 推分支、环境提案）并建 `00-README.md` 索引（#30）。
+- 台账同步：#29/#30 合并后的 `STATUS.md` / `backlog.md` 门禁证据、main 分支保护回填（`runbooks/repo-hardening.md` §9），并建 P0-B / P0-C issue 回链（#33）。
 
 ## [0.0.0] - 2026-10-31..2026-11-18
 
