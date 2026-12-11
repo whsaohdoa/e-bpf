@@ -1,14 +1,19 @@
 # 环境提案：沙箱管道 / Docker TCP / CI 工具 / 分支保护
 
-- 状态：**未执行**（本文件只给方案与验收命令；每一项都需要宿主管理员或用户授权，agent 不能自行完成）
-- 适用对象：dsh agent 在 Windows 宿主上维护 `probe` 仓库时遇到的四类环境瓶颈
-- 一句话结论：本次 P0/P1 已用「绕行」落地（容器内 worktree、GitHub API 推分支、镜像内置 actionlint）；
-  若愿意改宿主或仓库设置，下列各项能去掉绕行成本。**未获授权前不要执行本文件里的任何变更命令。**
+- 状态：**部分执行（2026-12-11）**：§2 由 dsh 会话策略变更（`danger-full-access`）自然解决，§3/§4 已落地并
+  回填真实证据；§1 的 Node 部分已可用、Git Bash 路径待确认；§5 仍缺 `admin:public_key` 凭据，需用户执行。
+  各项状态与验证输出见 §6。
+- 适用对象：dsh agent 在 Windows 宿主上维护 `probe` 仓库时遇到的环境瓶颈
+- 一句话结论：P0/P1 曾用「绕行」落地（容器内 worktree、GitHub API 推分支、镜像内置 actionlint）；
+  本次把 actionlint 与 required check 固化进仓库设置（§3/§4），剩下的宿主级项（§1/§5）仍需授权。
 
 ## 1. 沙箱放开命名管道（Windows）
 
 - 现状：agent 的 pwsh 沙箱里起 Git Bash 报 `couldn't create signal pipe, Win32 error 5`；
   Node 的 `child_process` 同样 EPERM（沙箱禁止命名管道）。
+- 2026-12-11 复测（会话策略改为 `danger-full-access` 后）：Node `child_process` 已可执行
+  （`node -e "…execSync('echo node-ok')"` → `node-ok`）；宿主 pwsh 里的
+  `C:\Program Files\Git\bin\bash.exe` 不存在（Git Bash 安装位置待确认），bash 部分未验证。
 - 痛点：宿主无法直接跑 `.sh` 脚本、无法用 node 工具链做脚本化校验，一切 bash 逻辑都要绕到容器。
 - 提案：允许 dsh agent 进程创建/打开命名管道（`\\.\pipe\*`），或把 agent 放进与容器同一隔离子系统。
   最小范围授权优于整体放开。
@@ -23,46 +28,51 @@
 
 ## 2. Docker Desktop 暴露 TCP daemon 或修 named pipe ACL
 
-- 现状：宿主 pwsh 里 `docker` CLI 被 Docker Desktop 管道 ACL 拒绝（`docker ps` 失败）；
-  agent 只能走 dsh 的 `docker_*` 工具，脚本里不能直接 `docker compose build`。
-- 提案（二选一，优先 B）：
-  - A. Docker Desktop → Settings → General → 勾选 `Expose daemon on tcp://localhost:2375 without TLS`。
-  - B. 修正 `//./pipe/docker_engine` 的 ACL，让 agent 账号可读写（更安全）。
-- 验证：
+- **已解决（2026-12-11，无需改宿主）**：dsh 会话策略从 `workspace-write` 改为 `danger-full-access` 后，
+  宿主 pwsh 里的 `docker` CLI 不再被 Docker Desktop 管道 ACL 拒绝，agent 可直接跑 docker 命令，
+  不必再一律走 `docker_*` 工具绕行。
+- 实测（宿主 pwsh）：
   ```powershell
-  curl.exe -s http://127.0.0.1:2375/_ping          # 方案 A，预期 OK
-  docker --host tcp://127.0.0.1:2375 ps --format '{{.Names}}'
+  docker version --format '{{.Client.Version}}'   # 29.7.2
+  docker version --format '{{.Server.Version}}'   # 29.7.2（能连上 daemon）
+  docker compose version --short                  # 5.3.1
+  docker ps --format '{{.Names}}'                 # rc=0，列出 k3d-*/aya-dev
+  curl.exe -s -m 2 -o NUL -w '%{http_code}' http://127.0.0.1:2375/_ping   # 000（未开 TCP）
   ```
-- 影响面/风险：**A 无 TLS 的 2375 等价本机 root**；必须只绑 `127.0.0.1` 并用防火墙禁止外部访问，
-  更推荐 B。仅在开发机使用。
-- 回滚：关闭开关 / 还原 ACL。
+- 结论：**不需要**执行原提案的 A（暴露 2375）或 B（改 pipe ACL）；2375 保持关闭
+  （无 TLS 的 2375 等价本机 root）。若以后又回到受限沙箱，A/B 仍可作备选，优先 B。
+- 回滚：无持久变更（会话策略由用户/宿主控制）。
 
 ## 3. CI 里跑 actionlint
 
-- 现状：仓库 5 个 workflow（`agent-image.yml` / `ci.yml` / `control-center.yml` / `e10.yml` / `image.yml`）
-  没有 actionlint 门禁；表达式错误要等 CI 跑完才暴露。agent 侧本次已把 actionlint 内置进 aya-dev 镜像
-  （见 `CONTRIBUTING.md` §1），但 CI 仍不跑。
-- 提案：在 `.github/workflows/ci.yml` 的 `fast` job 加一步 actionlint（用官方镜像 `rhysd/actionlint`
-  或 `docker run --rm -v $PWD:/repo -w /repo rhysd/actionlint:latest -color`）。
-- 验证：
+- **已执行（2026-12-11）**：`.github/workflows/ci.yml` 新增独立 `actionlint` job
+  （镜像固定 `rhysd/actionlint:1.7.12`），并把它并入 `gate` 的 `needs`、`env` 与 summary 循环。
+- 为什么不是原提案的「加在 `fast` job」：`fast` 只在 `changes` 判定 `rust=true` 时跑，只改
+  `.github/workflows/*` 的 PR 会漏检；独立 job 不设 `if:`，任何 push/PR 都跑，再由 `gate` 汇总成单一状态。
+- 验证（本机真实输出）：
   ```bash
-  # 故意引入 ${{ nonexistent }} 上下文，actionlint 应非 0
-  docker run --rm -v "$PWD":/repo -w /repo rhysd/actionlint:latest -color .github/workflows/*.yml
+  docker run --rm -v "$PWD":/repo -w /repo rhysd/actionlint:latest -color
+  # exitCode 0，无输出（5 个 workflow：agent-image / chain / ci / control-center / image）
+  # 负向测试：临时 bad.yml 写入 ${{ nonexistent.ctx }} → exitCode 1：
+  #   bad/bad.yml:7:23: undefined variable "nonexistent" ... [expression]
   ```
-- 影响面：新增 job 会改变 PR 检查列表；**先只加 step 不加 required check**，稳定后再按 §4 收紧。
-- 回滚：删除该 step。
+- 首次 CI 运行未跟踪（按用户要求不盯流水线）；预期 `actionlint` 与 `gate` 为 green。
+- 回滚：删除该 job，并从 `gate` 的 `needs`/`env`/循环里去掉 `actionlint`。
 
 ## 4. 分支保护 required checks 与 push 触发范围
 
-- 现状：`CONTRIBUTING.md:131-135` 声明「`gate` 恒执行，只看它一个检查」；实际 ruleset 是否配置未知
-  （见 `docs/runbooks/repo-hardening.md`，该手册状态仍是「未执行」）。
-- 提案：required checks 只设 `gate`；`push` 触发只保留 `main`（PR 走 `pull_request`），避免功能分支双跑。
-- 验证（只读）：
+- **已执行（2026-12-11）**：`gh api --method PUT repos/whsaohdoa/e-bpf/branches/main/protection`
+  设置 `required_status_checks.contexts=["gate"]`（`strict=false`），保留 `enforce_admins.enabled=true`、
+  `required_approving_review_count=0`、`allow_force_pushes/allow_deletions=false`。
+- 变更前/后 JSON 备份在工作区（不进仓库）：`.tmp/protection-before.json`、`.tmp/protection-after.json`。
+- `push` 触发范围本来就是 `branches: [main]`（`ci.yml:22-23`），PR 走 `pull_request`，无需改动。
+- 验证：
   ```bash
-  gh api repos/whsaohdoa/e-bpf/branches/main/protection --jq '.required_status_checks.contexts' 2>&1
+  gh api repos/whsaohdoa/e-bpf/branches/main/protection --jq '.required_status_checks.contexts'
+  # ["gate"]
   ```
-- 影响面/风险：配错会阻塞所有合并；必须由用户在评审后操作，agent 不自行改。
-- 回滚：删除 ruleset（不可逆处先记录现状 JSON 到 `.tmp/`）。
+- 影响：此后合并 main 需要 `gate` green（含 actionlint）。配错会阻塞合并；
+  回滚=按备份 JSON 重新 PUT，或去掉 `required_status_checks` 字段。
 
 ## 5. SSH key 授权（P0-1 遗留，需用户执行）
 
@@ -88,5 +98,12 @@
 
 ## 6. 是否已执行
 
-**未执行。** 以上 5 项均需宿主管理员/用户授权或交互式登录；agent 只提交了本提案与验收命令。
-授权后建议按 1 → 2 → 3 → 4 → 5 的顺序逐项执行并回填本节。
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 1 沙箱放开命名管道 | 部分（Node 可用；Git Bash 路径待确认） | §1 的 2026-12-11 复测输出 |
+| 2 Docker daemon 可达 | **已解决（策略变更，无宿主改动）** | §2 的 `docker version` / `compose version` / `docker ps` |
+| 3 CI actionlint | **已执行** | `ci.yml` 的 `actionlint` job + `gate`；本地正向 exit 0、负向 exit 1 |
+| 4 required checks=gate、push 只 main | **已执行** | `contexts=["gate"]`；`ci.yml:22-23` 原本只 `main` |
+| 5 SSH key 授权 | 未执行（缺 `admin:public_key`） | `.tmp/agent-env/p0-1-ssh.md` |
+
+未执行项（§1 的 Git Bash 部分、§5）仍需用户操作；§2/§3/§4 的证据已回填并随本分支提交。
