@@ -74,27 +74,28 @@
 - 影响：此后合并 main 需要 `gate` green（含 actionlint）。配错会阻塞合并；
   回滚=按备份 JSON 重新 PUT，或去掉 `required_status_checks` 字段。
 
-## 5. SSH key 授权（P0-1 遗留，需用户执行）
+## 5. SSH key 授权（P0-1，已执行 2026-12-11）
 
-- 现状：宿主 gh OAuth token 只有 `gist, read:org, repo, workflow`，缺 `admin:public_key`，
-  agent 无法注册公钥 → SSH over 443 通道建立不了（不是网络问题，`ssh.github.com:443` TCP 可达）。
-- 用户命令（按顺序，在宿主终端）：
+- 结论：`~/.ssh/id_ed25519_dsh`（comment `dsh-agent-env-p0-1`，指纹
+  `SHA256:nbTSNO2pyWnVVjuGuiuDbIIEcbjrKryQS5roUA9AhVM`）已注册到账号 whsaohdoa，SSH over 443 已打通。
+  `~/.ssh/config` 已有 `Host github.com → HostName ssh.github.com, Port 443, User git,
+  IdentityFile ~/.ssh/id_ed25519_dsh`。
+- 验收输出（宿主，2026-12-11）：
   ```bash
-  gh auth refresh -h github.com -s admin:public_key
-  gh ssh-key add ~/.ssh/id_ed25519_dsh.pub --title 'dsh-agent-env-p0-1'   # 或 gh api -X POST user/keys -f title=... -f key=...
-  # 在 ~/.ssh/config 追加：
-  # Host github.com
-  #   HostName ssh.github.com
-  #   Port 443
-  #   User git
-  #   IdentityFile ~/.ssh/id_ed25519_dsh
-  #   IdentitiesOnly yes
-  ssh -T git@github.com        # 预期 Hi <user>! You've successfully authenticated...
+  ssh -T git@github.com      # exit 1，但内容是成功
+  # Hi whsaohdoa! You've successfully authenticated, but GitHub does not provide shell access.
+
+  # 临时空分支推一次再删（本地上游 sha 与远端一致：git push 不改写提交）
+  git init t && cd t && git commit --allow-empty -m 'test: ssh channel'
+  git push git@github.com:whsaohdoa/e-bpf.git HEAD:refs/heads/tmp/ssh-443-verify
+  # local sha: 51aedf0d7cc009c72a003a40c47de88faa0eee4a
+  # remote sha: 51aedf0d7cc009c72a003a40c47de88faa0eee4a   → match
+  git push git@github.com:whsaohdoa/e-bpf.git --delete tmp/ssh-443-verify   # 已清理
   ```
-- 验证：临时空分支 `git push -u origin <tmp>` 成功，记录本地/远端 sha（commit 内容相同；远端 sha 可能因
-  日期归一化不同，见 `docs/runbooks/agent-push-api.md`），随后删临时分支。
-- 影响面：新增一把可写公钥；私钥留在用户机器、不进仓库。
-- 回滚：`gh ssh-key delete <id>`。
+- 坑：**不要**直接 `ssh -T git@ssh.github.com`——主机名不匹配 `Host github.com`，config 不生效，
+  会退回默认 `id_ed25519` 并 `Permission denied (publickey)`。用 `git@github.com`，或显式 `ssh -i`。
+- 余项：gh token 仍缺 `admin:public_key`，agent 不能自助注册/删除 key（需要用户 `gh auth refresh`）。
+- 回滚：用户执行 `gh ssh-key delete <id>`。
 
 ## 6. 是否已执行
 
@@ -104,6 +105,7 @@
 | 2 Docker daemon 可达 | **已解决（策略变更，无宿主改动）** | §2 的 `docker version` / `compose version` / `docker ps` |
 | 3 CI actionlint | **已执行** | `ci.yml` 的 `actionlint` job + `gate`；本地正向 exit 0、负向 exit 1 |
 | 4 required checks=gate、push 只 main | **已执行** | `contexts=["gate"]`；`ci.yml:22-23` 原本只 `main` |
-| 5 SSH key 授权 | 未执行（缺 `admin:public_key`） | `.tmp/agent-env/p0-1-ssh.md` |
+| 5 SSH key 授权 | **已执行**（key 已注册，SSH 443 可用） | §5 的 `ssh -T` 与临时分支 sha 对照 |
 
-未执行项（§1 的 Git Bash 部分、§5）仍需用户操作；§2/§3/§4 的证据已回填并随本分支提交。
+未执行项：只剩 §1 的 Git Bash 路径确认（宿主没有 `C:\Program Files\Git\bin\bash.exe`）与 §5 的 token 权限补齐
+（`admin:public_key`，仅在需要 agent 自助管理 key 时）。§2/§3/§4/§5 的证据已回填并随本分支提交。

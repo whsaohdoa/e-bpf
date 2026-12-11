@@ -2,13 +2,27 @@
 
 ## 背景与使用场景
 
-本机现状：Windows 宿主上 `git push` 到 `github.com:443` 不通（schannel `SEC_E_NO_CREDENTIALS`），
-SSH 也不可用；容器 `aya-dev` 能走 HTTPS `git fetch`，但没有可用的 push 凭据/SSH key。
-唯一稳定可用的是 `gh api`（宿主的 gh token scopes 含 `repo`，容器内 gh 同样可调用）。
+本机现状（2026-12-11 更新）：宿主 `origin` 是 HTTPS URL，`git push/fetch origin` 仍不通（schannel
+`SEC_E_NO_CREDENTIALS`）；但 **SSH over 443 已打通**（见下节），`git push git@github.com:…` 可用；
+容器 `aya-dev` 能走 HTTPS `git fetch`，但没有 push 凭据/SSH key。
 
-因此当需要把本地提交链交付到远端（开 PR 前的分支）时，用 `tools/gh-push-branch.sh`：
-读取本地 `base..HEAD` 的提交，经 **Git Data API**（blobs → trees → commits → ref）在远端
-重建出同内容的**新分支**。它是 push 的替代通道，不是 push 的加速通道。
+推送优先级：**`git push`（SSH URL）→ `tools/gh-push-branch.sh`**。脚本仍是必要的兜底：两者都不可用、
+或需要把本地链以「非 Fast-forward」方式重建成远端分支（例如本仓库早期 API 链，其 commit sha 因日期归一化
+与本地不同）时，只能用它。它是 push 的替代通道，不是 push 的加速通道。
+
+## SSH 通道（2026-12-11 起可用）
+
+```bash
+ssh -T git@github.com        # Hi whsaohdoa! You've successfully authenticated, but GitHub does not provide shell access.
+git push -u git@github.com:whsaohdoa/e-bpf.git HEAD:refs/heads/<branch>
+```
+
+- 依赖 `~/.ssh/config` 的 `Host github.com → HostName ssh.github.com, Port 443, IdentityFile ~/.ssh/id_ed25519_dsh`；
+  **不要**直接 `ssh -T git@ssh.github.com`（主机名不匹配 config，会退回默认 key 并 Permission denied）。
+- `git push` 保留原始 commit sha（不像 API 重建会被归一化日期），验收直接比对 `git rev-parse HEAD` 与
+  `git ls-remote … refs/heads/<branch>`；临时分支已实测 51aedf0d… == 51aedf0d…。
+- 已存在的 API 链分支与本地链 sha 不同，直接 push 是 non-fast-forward；本项目禁 force，
+  要么用脚本 `--expect-head` 更新，要么开新分支。
 
 ## 前置条件
 

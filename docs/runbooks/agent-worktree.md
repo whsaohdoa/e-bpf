@@ -8,7 +8,8 @@
 ## 1. 前置条件
 
 - 容器 `aya-dev` 已运行：`docker_ps` 能看到 `aya-dev`（`Up`）。
-- 容器到远端可读：`git fetch` 能成功（本机宿主 git 的 https/SSH 均不通，**只能在容器里 fetch**）。
+- 容器到远端可读：`git fetch` 能成功（宿主 `origin` 是 https，`git push/fetch origin` 仍不通；SSH over 443
+  已于 2026-12-11 打通，但要走 `git@github.com:` URL，见 `docs/runbooks/agent-push-api.md`。**默认在容器里 fetch**）。
 - 工作区外层的 `.tmp/` 可写（`D:\repos\rust\eBPF\.tmp`；不进版本库，由 `probe/AGENTS.md` 声明为临时区）。
 
 ```bash
