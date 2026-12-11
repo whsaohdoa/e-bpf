@@ -56,7 +56,7 @@ k3d 下同样的名字走 Traefik Ingress，`/api` → `cc-mgmt`，`/` → `cc-w
 接线已由 E8 落地（`scripts/k3d-certs.sh`，清单见 `deploy/k3d/k8s/05-agents-namespace.yaml`、
 `75-agent-netpol.yaml`）；特权 agent 容器与真机造流由 E10 落地（`probe/Dockerfile.agent` 镜像 +
 `deploy/k3d/k8s/80-agent-pod.yaml`，`scripts/env-up.sh --profile train0 --agent` 拉起，
-`scripts/e10-check.sh` 断言入库）。
+`scripts/chain-check.sh` 断言入库）。
 
 ## 3. 快速开始（compose）
 
@@ -130,9 +130,9 @@ bash scripts/k3d-down.sh
 两库物理隔离、compose + k3d 两套部署、全程 UTC、`control.agent.v2.AgentControl` gRPC
 服务端（9090，mTLS `clientAuth=REQUIRE`；Watch 仍 `UNIMPLEMENTED`）、k3d 的 `cc-agents`
 命名空间 + 两个 TLS secret + 9090 单向放行（E8，`scripts/k3d-agent-check.sh` 验收）+
-特权 `probe-agent` Pod（E10：固定 machine_id、Pod 内 veth 对、`e10-check.sh` 断言三表入库）、
+特权 `probe-agent` Pod（E10：固定 machine_id、Pod 内 veth 对、`chain-check.sh` 断言三表入库）、
 一键环境编排（E10：`scripts/env-up.sh`/`env-check.sh`/`env-down.sh`）、CI 档位
-（`.github/workflows/e10.yml`：L2 compose 冒烟 PR 阻断、L3 k3d 真机链路 nightly 非阻断）、
+（`.github/workflows/chain.yml`：L2 compose 冒烟 PR 阻断、L3 k3d 真机链路 nightly 非阻断）、
 **只读流量查询 API**（`/internal/v1/traffic/{summary,timeseries,topn,windows,samples}`，
 按源前缀级口径查询 `control.report`/`report_window`/`report_sample`，契约见 `docs/query-api.md`；
 无鉴权、靠 netpol/loopback 限制；不返回精确 `src_addr/src_port`，`five_tuple` 仅展示；
@@ -165,7 +165,7 @@ app/                     Maven 单模块 cc-service（Boot 4.1.2 / Java 21）
 web/                     Vite + React SPA（dev 代理 /api → 127.0.0.1:8081）
 deploy/images/           四个镜像的 Dockerfile + cc-pg initdb + nginx.conf
 deploy/k3d/              cluster.yaml + k8s/ 清单（kustomize；含 05-agents-namespace.yaml、75-agent-netpol.yaml、80-agent-pod.yaml）
-scripts/                 up/down/smoke/p95/audit-check/migrate/psql/k3d-up/k3d-down/k3d-certs/k3d-agent-check，以及 E10 的 env-up/env-check/env-down/e10-check/e10-faildump
+scripts/                 up/down/smoke/p95/audit-check/migrate/psql/k3d-up/k3d-down/k3d-certs/k3d-agent-check，以及 E10 的 env-up/env-check/env-down/chain-check/chain-faildump
 compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(profile tools)
 ```
 
@@ -177,9 +177,9 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
 - 首次 `migrate.sh` 会在容器里下载 Liquibase 插件，几分钟；之后有 Maven 缓存则很快。
 - **CI 分两档（E10）**：`.github/workflows/control-center.yml` 仍只跑「不装 Docker 的校验」
   （`mvn package`、`npm ci && npm run build`、compose/kustomize 清单与脚本语法）；E10 新增
-  `.github/workflows/e10.yml`——L2 在 PR 上**阻断**，跑 `docker compose build` 四镜像 +
+  `.github/workflows/chain.yml`——L2 在 PR 上**阻断**，跑 `docker compose build` 四镜像 +
   `scripts/up.sh`/`smoke.sh`/`audit-check.sh`；L3 只在 nightly/手动触发、`continue-on-error`
-  **非阻断**，起 k3d + 特权 agent 并跑 `e10-check.sh`，把 `out/ci/e10/` 作为 artifact 留档。
+  **非阻断**，起 k3d + 特权 agent 并跑 `chain-check.sh`，把 `out/ci/chain/` 作为 artifact 留档。
   所以 CI 绿只代表 compose 栈能起；k3d 真机链路仍是报告态（S2 观察期，见 ADR-0015）。截至
   2026-12-09 核对：L2 已在 main 绿（push 48100785371、PR #20 档均 success，四镜像 build → up →
   smoke → audit 全过）；L3 经 PR #17 的 `workflow_dispatch`（run 46924833712）首次实跑 PASS，
@@ -194,7 +194,7 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
   与特权 Pod（`deploy/k3d/k8s/80-agent-pod.yaml`：固定 `machine_id=probe-agent`、`veth1a` 挂
   XDP、同 Pod 的 `load` 容器从 `veth1b` 造流）；`scripts/env-up.sh --profile train0 --agent`
   一条命令拉起。样本经 `control-011` 的 32 B `key_hash` CHECK 落 `report_sample` 表；
-  `scripts/e10-check.sh` 六步断言：Pod Ready → 第一批上报 → 三表有行 → 引用完整性 0 orphan →
+  `scripts/chain-check.sh` 六步断言：Pod Ready → 第一批上报 → 三表有行 → 引用完整性 0 orphan →
   `report_sample` 与 `report` 字段级对账 0 mismatched → `truncated` 端到端（短命第二实例、
   不同 `machine_id`、`--iface lo`、`--max-samples-per-window 1`）。汇总输出
   `PASS report_window=N report=M report_sample=K truncated=PASS|SKIP`；Pod 不可用时 step6

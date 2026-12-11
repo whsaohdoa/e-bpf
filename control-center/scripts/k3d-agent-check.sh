@@ -128,16 +128,16 @@ ok "gRPC port 9090 is denied outside $AGENT_NS"
 # The privileged probe-agent Pod is started by env-up.sh --profile train0 --agent.
 # When it is absent this is a skip, not a failure: the E8 boundary must stay
 # runnable on its own (the E8 acceptance predates the agent Pod).
-E10_AGENT_NS=cc-agents
-E10_AGENT_POD=probe-agent
-if kubectl -n "$E10_AGENT_NS" get pod "$E10_AGENT_POD" >/dev/null 2>&1 \
-    && kubectl -n "$E10_AGENT_NS" wait --for=condition=Ready "pod/$E10_AGENT_POD" --timeout=10s >/dev/null 2>&1; then
-    log "running E10 application-level check (pod/$E10_AGENT_POD is Ready)"
-    bash "$ROOT/scripts/e10-check.sh" \
-        || fail "e10-check failed: pod/$E10_AGENT_POD is not reporting windows/samples to the control plane"
+CHAIN_AGENT_NS=cc-agents
+CHAIN_AGENT_POD=probe-agent
+if kubectl -n "$CHAIN_AGENT_NS" get pod "$CHAIN_AGENT_POD" >/dev/null 2>&1 \
+    && kubectl -n "$CHAIN_AGENT_NS" wait --for=condition=Ready "pod/$CHAIN_AGENT_POD" --timeout=10s >/dev/null 2>&1; then
+    log "running the full-chain application check (pod/$CHAIN_AGENT_POD is Ready)"
+    bash "$ROOT/scripts/chain-check.sh" \
+        || fail "chain-check failed: pod/$CHAIN_AGENT_POD is not reporting windows/samples to the control plane"
     ok "probe-agent reports windows, reports and samples to the control plane"
 else
-    log "SKIP e10-check (probe-agent pod not running)"
+    log "SKIP chain-check (probe-agent pod not running)"
 fi
 
 ok "E8 wiring verified: one-way mTLS channel, management port and other namespaces closed"

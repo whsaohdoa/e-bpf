@@ -55,7 +55,7 @@
 | `docs/Train0-Plan-6x1.md` §2.5 | `POST /agent/v1/reports`；“游标只存内存、重启续传不在 Train 0 验收范围” | gRPC `ReportWindows`；spool + `epoch.json` 重启续传已进 E8 并验证 | 已修（E8-6） |
 | `docs/design/E8-sample-reporting-plan.md` §9/§10 | “E8-2 提交 `868a3d8`”“E8-4/E8-5/E8-6 未开始” | 按 PR #13/#18/#19/#20 与 main commit 重建；D7 保留策略标“未实现” | 已修（E8-6） |
 | `control-center/README.md:179-196` | “L3 尚未运行”“k3d 真机链路报告态、真机上报未打通” | PR #17 dispatch 首次实跑 PASS；E8-5 六步断言与 `truncated=PASS\|SKIP` | 已修（E8-6） |
-| `docs/STATUS.md:36-51` §6、`docs/backlog.md:28` | 门禁表停在 2026-12-02；E10 行“L3 尚未触发” | 补 2026-12-09 核对：e10 main push/dispatch 均 success，L3 PASS 含 `truncated=PASS` | 已修（E8-6） |
+| `docs/STATUS.md:36-51` §6、`docs/backlog.md:28` | 门禁表停在 2026-12-02；E10 行“L3 尚未触发” | 补 2026-12-09 核对：`e10.yml`（现名 `chain.yml`）main push/dispatch 均 success，L3 PASS 含 `truncated=PASS` | 已修（E8-6） |
 | `verification/REPORT-e8.md:112,121`、`control-center/README.md:177-180` | “CI 的 L3 在 E8-5 后尚未再跑”“nightly 档 L3 尚未重跑” | CI L3 run 48106659294 PASS 已覆盖样本上报；剩余缺口改为真机重启 epoch | 已修（E8-6） |
 | `docs/design/E8-sample-reporting-plan.md` §11 | “CI nightly 未重跑” | CI L3 已实跑 PASS；缺口改为真机重启 epoch | 已修（E8-6） |
 | `docs/STATUS.md:20`、`docs/backlog.md:27` | “E8-6 文档收尾＝本 PR”（PR 未开） | 改“本分支（未合入，PR 待开）” | 已修（E8-6） |

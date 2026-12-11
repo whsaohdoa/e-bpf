@@ -1,5 +1,7 @@
 # E10 环境与真机链路 — 设计草案（v0.2，决策已定稿）
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 > 状态：**v0.2（2026-12-01）**：§8 的 D1–D10 已按建议全部拍板并写回正文；**待设计评审归档**。
 > 实现步骤与逐文件改动见 [E10-implementation-plan.md](E10-implementation-plan.md)。
 > 依据：计划 `docs/Train0-Plan-6x1.md:61`（“kind/k3d、agent 容器、veth、造流、CI；4 份设计 |
@@ -255,7 +257,7 @@ XDP 可用）；C-2 作为可选 spike 演示；C-3 留给 Train 1（真机）�
 决策（D3）：**C-a**。复用测试台，语义与 e2e 一致（“同一份帧、同一份期望”）；把 `xtask` 二进制
 一并打进 agent 镜像（`/usr/local/bin/xtask`），镜像体积增量可接受。C-b/C-c 不采用。
 
-### 5.3 端到端断言（e10-check.sh）
+### 5.3 端到端断言（chain-check.sh）
 
 ```bash
 # 1) 起栈 + agent + 等 Ready（env-up.sh --profile train0 --agent）
@@ -270,11 +272,11 @@ psql "control" -c "select five_tuple, ts_offset_ns from control.report_sample li
 # 5) 幂等：重复同一批窗口再报，行数不变（AgentControlService 的 on conflict do nothing）
 ```
 
-断言建议写成 SQL 文件（`control-center/scripts/e10-check.sh` 内联或 `deploy/sql/e10-check.sql`），
-退出码非 0 即失败；失败时 dump `kubectl describe pod` + agent 日志 + 三表快照到 `out/ci/e10/`。
+断言建议写成 SQL 文件（`control-center/scripts/chain-check.sh` 内联或 `deploy/sql/chain-check.sql`），
+退出码非 0 即失败；失败时 dump `kubectl describe pod` + agent 日志 + 三表快照到 `out/ci/chain/`。
 
 扩展 `k3d-agent-check.sh`：现有 5 条（命名空间/证书/握手/8080 拒绝/9090 拒绝）保留，新增第 6 条
-“应用层上报”指向 `e10-check.sh`（保持 E8 的边界验收可单独跑）。
+“应用层上报”指向 `chain-check.sh`（保持 E8 的边界验收可单独跑）。
 
 ### 5.4 窗口/延迟参数
 
@@ -283,8 +285,8 @@ agent 默认窗口与 flush 由 env 控制；断言脚本显式传 `--window-ms 
 
 ### 5.5 验收
 
-- 一条命令：`bash control-center/scripts/e10-check.sh` 在 `train0` 上全绿；
-- 失败可定位：三类证据（Pod 事件、agent 日志、三表 SQL）落到 `out/ci/e10/`；
+- 一条命令：`bash control-center/scripts/chain-check.sh` 在 `train0` 上全绿；
+- 失败可定位：三类证据（Pod 事件、agent 日志、三表 SQL）落到 `out/ci/chain/`；
 - 工作量：≈2 人日（含造流器打包）。
 
 ## 6. 设计 D：CI 档位与验收门
@@ -303,8 +305,8 @@ agent 默认窗口与 flush 由 env 控制；断言脚本显式传 `--window-ms 
 |---|---|---|---|---|
 | L1 PR 常规 | 所有 PR | 现有 `ci.yml` + `control-center.yml` 不变 | 阻断 | 现状 |
 | L2 PR（路径过滤 `control-center/**`、`probe/**`） | PR | 四镜像 `docker compose build` + `up.sh` + `smoke.sh` + `audit-check.sh`（compose 档） | 阻断（稳定后） | 10–15 min |
-| L3 主干/定时 | push main、nightly | k3d 全栈 + `k3d-agent-check.sh` + `e10-check.sh`（真机样本入库）；可选 `cargo xtask e2e`（特权容器） | **非阻断（报告态）**；观察 2 周无 flaky 再评估 | 20–30 min |
-| L4 本地门禁 | 评审前 | `env-up.sh --profile train0 --agent && e10-check.sh` | 人工执行并留档 | 手工 |
+| L3 主干/定时 | push main、nightly | k3d 全栈 + `k3d-agent-check.sh` + `chain-check.sh`（真机样本入库）；可选 `cargo xtask e2e`（特权容器） | **非阻断（报告态）**；观察 2 周无 flaky 再评估 | 20–30 min |
+| L4 本地门禁 | 评审前 | `env-up.sh --profile train0 --agent && chain-check.sh` | 人工执行并留档 | 手工 |
 
 理由：L2 是“四镜像 build + compose 冒烟”的最小 CI 化；L3 是 G5 需要的“设计评审有真机证据”，
 但 k3d-in-CI（k3s 节点容器需要 Privileged）本身有 flaky 风险，不宜当 PR 阻断。
@@ -314,7 +316,7 @@ agent 默认窗口与 flush 由 env 控制；断言脚本显式传 `--window-ms 
 - S2：GitHub `ubuntu-24.04` runner 上 k3d + privileged pod 是否稳定（k3s 容器、sysctl、内核 > 5.10）。
   若不行，L3 降级为：runner 上只跑 compose 档 + 真机证据靠本地留档（`docs/runbooks/` 记录）。
 - L3 里跑 `cargo xtask e2e`（需要 `--privileged` 容器与 nightly；`image.yml` 已有镜像构建先例），
-  与 k3d + `e10-check` 同档、同为非阻断。
+  与 k3d + `chain-check` 同档、同为非阻断。
 - 决策（D5）：L2 稳定后作为 PR 阻断；L3 不阻断，观察 2 周后再定是否升为主干阻断；S2 若证明
   runner 跑不了 k3d，L3 降级为本地门禁 + 证据留档（不影响 A/B/C 的验收）。
 
@@ -342,7 +344,7 @@ agent 默认窗口与 flush 由 env 控制；断言脚本显式传 `--window-ms 
 | D2 | agent 镜像走 B-3：`probe/Dockerfile.agent`，镜像名 `probe-agent:<ver>` | 与 `Dockerfile.ci` 共享 RUNTIME_BASE；新增 `--version` 冒烟 |
 | D3 | 造流复用 `cargo xtask send`，`xtask` 二进制打进 agent 镜像 | 语义与 E-03 一致，不引入 tcpreplay |
 | D4 | 数据面拓扑用 C-1（同 Pod 同 netns 的 veth 对），C-2 仅 spike 演示 | 与 E-01…E-07 同构；不碰节点网络 |
-| D5 | L2 稳定后 PR 阻断；L3（k3d + `e10-check` + 可选 `xtask e2e`）非阻断、观察 2 周 | S2 决定 L3 能否在 GitHub runner 跑 |
+| D5 | L2 稳定后 PR 阻断；L3（k3d + `chain-check` + 可选 `xtask e2e`）非阻断、观察 2 周 | S2 决定 L3 能否在 GitHub runner 跑 |
 | D6 | machine_id 用固定值 `probe-agent`（env 注入），不用 pod 名；state 用 emptyDir | S3 验证重启不触发 `agent.machine_conflict` |
 | D7 | 不在 E10 补 `report_sample` 的 `CHECK (octet_length(key_hash)=32)` | 标 E8-5 依赖，避免混切片 |
 | D8 | C 的断言只覆盖现有恒 false 路径，不覆盖 `truncated`/`sample_dropped` 语义 | 后者属 E8-2/3/5，E10 只证“样本入库”链路 |
@@ -355,7 +357,7 @@ agent 默认窗口与 flush 由 env 控制；断言脚本显式传 `--window-ms 
 |---|---|---|
 | M1 | S1/S3/S4/S5 spike，评审材料（本草案 + spike 记录） | 0.5–1 |
 | M2 | B：镜像 + Pod 清单 + 日志就绪 | 2 |
-| M3 | C：造流器打包 + `e10-check.sh` + 三表断言 | 2 |
+| M3 | C：造流器打包 + `chain-check.sh` + 三表断言 | 2 |
 | M4 | A：`env-up/check/down` 三脚本 + 幂等与清理 | 1.5 |
 | M5 | D：L2 工作流 + L3 工作流 + 失败证据落盘 | 1.5 |
 | M6 | 文档：`docs/README.md` 索引、backlog E10 行、ADR 0012–0015、`docs/STATUS.md` 合并后更新 | 0.5 |
@@ -376,11 +378,11 @@ agent 默认窗口与 flush 由 env 控制；断言脚本显式传 `--window-ms 
 | `docs/design/E10-review.md` | 评审记录（4 份设计逐条结论 + spike 结果） |
 | `probe/Dockerfile.agent` | agent 镜像（D2=B-3，含 `/usr/local/bin/xtask`） |
 | `.github/workflows/agent-image.yml` | agent 镜像 glibc/`--version` 冒烟 |
-| `.github/workflows/e10.yml` | L2/L3 档位 |
+| `.github/workflows/chain.yml` | L2/L3 档位 |
 | `control-center/deploy/k3d/k8s/80-agent-pod.yaml` | 特权 agent Pod（D6：固定 machine_id） |
 | `control-center/scripts/env-up.sh` / `env-check.sh` / `env-down.sh` | A |
-| `control-center/scripts/e10-check.sh` | C 的端到端断言 |
-| `control-center/scripts/e10-faildump.sh` | 失败证据落盘到 `out/ci/e10/` |
+| `control-center/scripts/chain-check.sh` | C 的端到端断言 |
+| `control-center/scripts/chain-faildump.sh` | 失败证据落盘到 `out/ci/chain/` |
 | `verification/TEST-PLAN.md` 新增用例编号 | E10-1 一键起环境 / E10-2 agent 上报 / E10-3 造流入库 / E10-4 CI 档位（用例编号唯一来源） |
 | `docs/adr/0012`–`0015` | 评审后：环境编排 / agent 容器 / 数据面与造流 / CI 档位 |
 
@@ -390,7 +392,7 @@ agent 默认窗口与 flush 由 env 控制；断言脚本显式传 `--window-ms 
 - `docs/backlog.md:28`：E10 行补本文与评审记录链接、状态改 `进行中`。
 - `docs/STATUS.md`：合并到 main 后按该文件自述的触发条件更新（`docs/STATUS.md:4`）。
 - `control-center/README.md:57`、`:92`、`:169-176`：agent 容器落地后把“还没有的”改掉。
-- `CONTRIBUTING.md`：新增命令（`env-up`/`e10-check`）的唯一来源。
+- `CONTRIBUTING.md`：新增命令（`env-up`/`chain-check`）的唯一来源。
 
 ## 附录 A：评审检查单（决策已定，评审只需确认口径并归档）
 

@@ -40,12 +40,12 @@
 |---|---|---|
 | `ci.yml` | 48100785420（push @ main） | success |
 | `control-center.yml` | 48100785454（push @ main） | success |
-| `e10.yml` | 48106659294（`workflow_dispatch` @ main，2026-12-09 00:29 +08） | success：L2 阻断档绿；L3 报告态 **PASS** `report_window=5 report=423 report_sample=23 truncated=PASS`（0 orphan、0 mismatched）；同日 push 档 48100785371 亦 success |
+| `chain.yml` | 48106659294（`workflow_dispatch` @ main，2026-12-09 00:29 +08） | success：L2 阻断档绿；L3 报告态 **PASS** `report_window=5 report=423 report_sample=23 truncated=PASS`（0 orphan、0 mismatched）；同日 push 档 48100785371 亦 success |
 | `agent-image.yml`（probe-agent 镜像） | 46522440362 | success（check/final + 运行期冒烟，5m24s） |
 | `image.yml`（probe 镜像） | 46516429874 | success |
 
 - **E8-5 合入后 CI L3 已实跑并覆盖样本上报**：main 的 push 档（48100785371）与 dispatch 档（48106659294）均 success，PR #20 的 PR 档 e10（48099643522）亦 success；「E8-5 后 L3 未重跑」的缺口已关闭，剩余缺口是真机重启导致的 boot epoch 提升（见 `docs/design/E8-sample-reporting-plan.md` §11）。
-- `e10.yml` 的 L2 步骤：`构建四个镜像` → `起 compose 栈并等就绪` → `冒烟（代理、双角色、种子数据）` → `审计表 append-only`，`gate` 成功。
+- `chain.yml` 的 L2 步骤：`构建四个镜像` → `起 compose 栈并等就绪` → `冒烟（代理、双角色、种子数据）` → `审计表 append-only`，`gate` 成功。
 - 历史失败根因（留档）：46522391539 / 46522440727 卡在 `构建四个镜像`，`#15`（`00a46bf`）把基础镜像默认改为 `docker.io/library/...` 后转绿；PR #17 前 `cc-web` 缺 `CHOWN/SETUID/SETGID` 导致 L3 首发 rollout 超时，修复后 dispatch 46924833712 首跑 PASS。详见 `verification/REPORT-e10.md`。
 - 本地门禁：2026-12-09 在 `feat/e8-6-docs` 上 `cargo xtask test --layer all` = **428 passed / 0 failed**（`verification/REPORT-e8.md` §2.3）；历史 2026-12-01 为 248 passed（`REPORT-e10.md` §7、§9）。
 

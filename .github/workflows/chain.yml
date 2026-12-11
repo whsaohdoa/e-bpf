@@ -1,4 +1,4 @@
-name: e10
+name: chain
 
 # E10 的 CI 档位（设计 D5，决策记录见 docs/adr/0015-ci-tiering.md）。
 #
@@ -6,8 +6,8 @@ name: e10
 #       路径过滤命中 `control-center/**`、`probe/**`、本文件才跑；这是 CI 第一次真的
 #       `docker build` 四个镜像并把栈起起来（`control-center.yml` 只做不装 Docker 的校验）。
 #   L3（nightly + 手动，报告态）：k3d 全栈 + 特权 agent Pod + “造流 → XDP → 上报 → 三表”
-#       端到端断言（`e10-check.sh`）。`continue-on-error: true`：k3d-in-CI 有 flaky 风险，
-#       先观察 2 周再决定是否升级为阻断（D5）；失败/成功都上传 `out/ci/e10/` 证据。
+#       端到端断言（`chain-check.sh`）。`continue-on-error: true`：k3d-in-CI 有 flaky 风险，
+#       先观察 2 周再决定是否升级为阻断（D5）；失败/成功都上传 `out/ci/chain/` 证据。
 #
 # 为什么 L2 不用 workflow 级 `paths:` 过滤：ADR-0011 已定——被跳过的 job 不会上报状态，
 # 分支保护里把它设成 required 就会永远 pending。这里沿用仓库现有写法：`changes` 用
@@ -30,7 +30,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: e10-${{ github.ref }}
+  group: chain-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      e10: ${{ steps.filter.outputs.e10 }}
+      chain: ${{ steps.filter.outputs.chain }}
     steps:
       # 拉全历史：push 事件下过滤器要本地 diff 一次提交区间。
       - name: checkout
@@ -52,19 +52,19 @@ jobs:
         uses: dorny/paths-filter@v3
         with:
           filters: |
-            e10:
+            chain:
               - 'control-center/**'
               - 'probe/**'
-              - '.github/workflows/e10.yml'
+              - '.github/workflows/chain.yml'
 
   l2:
     name: L2 compose 冒烟（阻断）
     needs: changes
     # schedule 只跑 L3；push/dispatch 视为“全部改过”；PR 按 paths-filter 决定。
     # 显式排除 schedule：该事件的 payload 没有 `before`，dorny/paths-filter 会退化成
-    # “看最后一个 commit”，nightly 照样可能命中 e10=true 而跑起阻断的 L2
+    # “看最后一个 commit”，nightly 照样可能命中 chain=true 而跑起阻断的 L2
     # （46907817191 就是这样在 Maven Central 429 上变红的）。
-    if: github.event_name != 'schedule' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.e10 == 'true')
+    if: github.event_name != 'schedule' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.chain == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -77,7 +77,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
-      # 脚本语法门：k3d-up.sh / e10-faildump.sh 只在 nightly 的 L3 里执行，PR 上
+      # 脚本语法门：k3d-up.sh / chain-faildump.sh 只在 nightly 的 L3 里执行，PR 上
       # 没人碰它们，`bash -n` 是最便宜的一道防线（L2 只在 control-center/** 变化时跑，
       # 正好覆盖这些脚本）。
       - name: 脚本语法检查
@@ -155,21 +155,21 @@ jobs:
         run: bash control-center/scripts/env-up.sh --profile train0 --agent
 
       # 端到端断言：等 Pod Ready → 在 load 容器里 `xtask send` 造流 →
-      # 轮询三表计数 → 引用完整性 → 幂等。失败自动落 e10-faildump。
+      # 轮询三表计数 → 引用完整性 → 幂等。失败自动落 chain-faildump。
       - name: 端到端断言（造流 → XDP → 上报 → 三表）
-        run: bash control-center/scripts/e10-check.sh
+        run: bash control-center/scripts/chain-check.sh
 
-      # 成功也上传：G5 要的是“至少 1 次 green 记录 + out/ci/e10/ 证据”。
-      # 两个候选路径都收：脚本以 control-center 为工作目录时是 control-center/out/ci/e10/，
-      # 以仓库根为工作目录时是 out/ci/e10/；不存在的路径靠 if-no-files-found: ignore 放过。
+      # 成功也上传：G5 要的是“至少 1 次 green 记录 + out/ci/chain/ 证据”。
+      # 两个候选路径都收：脚本以 control-center 为工作目录时是 control-center/out/ci/chain/，
+      # 以仓库根为工作目录时是 out/ci/chain/；不存在的路径靠 if-no-files-found: ignore 放过。
       - name: 上传 E10 证据
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e10-evidence-${{ github.run_id }}
+          name: chain-evidence-${{ github.run_id }}
           path: |
-            out/ci/e10/
-            control-center/out/ci/e10/
+            out/ci/chain/
+            control-center/out/ci/chain/
           if-no-files-found: ignore
           retention-days: 14
 

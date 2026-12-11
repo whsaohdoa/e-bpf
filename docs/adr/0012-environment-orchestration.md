@@ -1,9 +1,11 @@
 # ADR-0012 环境编排：dev/train0 双轨 + env-up/env-check/env-down 三脚本
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 - 状态：已接受
 - 日期：2026-12-01
 - 决策者：Train0 团队
-- 影响面：`control-center/scripts/`、`control-center/Makefile`、`CONTRIBUTING.md`、CI（`.github/workflows/e10.yml`）
+- 影响面：`control-center/scripts/`、`control-center/Makefile`、`CONTRIBUTING.md`、CI（`.github/workflows/chain.yml`）
 ## 背景（为什么现在必须有决定）
 
 E10 的验收句是“一键起环境”，但仓库本来就跑着两套互斥的栈：compose（日开发、PR 冒烟）与 k3d
@@ -23,7 +25,7 @@ E10 的验收句是“一键起环境”，但仓库本来就跑着两套互斥�
    （`k3d-up.sh` + `k3d-down.sh`）；`env-up.sh` 只做编排与就绪等待，不复制被调用脚本的逻辑。
    检查点：`bash control-center/scripts/env-up.sh --profile dev` 后 `docker ps` 见 cc-* 容器且
    `env-check.sh` 全绿；`--profile train0` 后 `kubectl -n cc-train0 get pods` 全 Ready。
-2. **入口只此一处**：四个新命令（`env-up` / `env-check` / `env-down` / `e10-check`）的语义只在
+2. **入口只此一处**：四个新命令（`env-up` / `env-check` / `env-down` / `chain-check`）的语义只在
    `CONTRIBUTING.md` 写一遍，其它文档只链接；`control-center/Makefile` 只加同名薄别名。
    检查点：仓库内 `grep -rn 'env-up.sh' --include='*.md'` 只有一个解释性小节。
 3. **旗标语义分开**：`--profile dev|train0` 选轨道；`--agent` 只在 train0 有意义（dev 默认不跑
@@ -49,7 +51,7 @@ E10 的验收句是“一键起环境”，但仓库本来就跑着两套互斥�
   D9 已把它降为别名。
 ## 后果（正面/负面/需要配套的动作）
 
-正面：一条命令起/停/自检，CI（`.github/workflows/e10.yml` 的 L2/L3）与本地用同一入口；
+正面：一条命令起/停/自检，CI（`.github/workflows/chain.yml` 的 L2/L3）与本地用同一入口；
 `--wipe`/`--new-certs` 拆开避免“清数据”顺带换掉 agent 身份；Windows 与 Linux 行为一致。
 
 负面：`env-*.sh` 是新增的一层 shell，仍有“被调脚本改了、编排没跟上”的漂移风险；dev/train0

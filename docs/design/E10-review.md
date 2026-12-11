@@ -1,5 +1,7 @@
 # E10 设计评审记录（环境编排 / 特权 agent 容器 / 数据面与造流 / CI 档位）
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 - 评审对象：[E10-environment-and-harness.md](E10-environment-and-harness.md) 四份设计草案（§3–§6）
 - 实施计划：[E10-implementation-plan.md](E10-implementation-plan.md)
 - 决策记录：ADR-0012…ADR-0015（`docs/adr/`）
@@ -31,7 +33,7 @@
   `probe-agent` 拒绝，实际注入 `1000/200/100/50`（见 §3）。
 - **落地文档**：ADR-0013（`docs/adr/0013-privileged-agent-container.md`）；镜像构建命令进
   `CONTRIBUTING.md`，Pod 清单在 `control-center/deploy/k3d/k8s/80-agent-pod.yaml`。
-### C. 数据面与造流（设计 §5，`e10-check.sh` / `e10-faildump.sh`）
+### C. 数据面与造流（设计 §5，`chain-check.sh` / `chain-faildump.sh`）
 
 - **覆盖范围**：同 Pod 同 netns 的 `veth1a`↔`veth1b` 对（C-1 门禁形态；C-2 仅演示、C-3 留
   Train 1），造流复用 `cargo xtask send`（D3），断言口径为“样本入库 + 引用完整性 + 幂等”（D8）。
@@ -39,19 +41,19 @@
   Pod 内可 `kubectl exec -c load`）。
 - **关键口径**：不做 tcpreplay、不碰节点网络；断言只要求 `report_window/report/report_sample`
   各 ≥1 + 引用完整性 0 行 + 窗口递增，**不**断言 `truncated`/`sample_dropped`（E10 内恒 false，
-  归 E8-2/3/5）；失败时 `e10-faildump.sh` 落 `out/ci/e10/<ts>/`。
+  归 E8-2/3/5）；失败时 `chain-faildump.sh` 落 `out/ci/chain/<ts>/`。
 - **落地文档**：ADR-0014（`docs/adr/0014-datapath-and-traffic.md`）；用例进
   `verification/TEST-PLAN.md` 的 E10-2/E10-3。
-### D. CI 档位（设计 §6，`.github/workflows/e10.yml`）
+### D. CI 档位（设计 §6，`.github/workflows/chain.yml`）
 
 - **覆盖范围**：L1 不动（`ci.yml` + `control-center.yml`）；新增 L2（compose 四镜像 build +
-  冒烟，**PR 阻断**）与 L3（k3d + 特权 agent + `e10-check.sh`，nightly/dispatch，**非阻断**）；
+  冒烟，**PR 阻断**）与 L3（k3d + 特权 agent + `chain-check.sh`，nightly/dispatch，**非阻断**）；
   L4 真机 e2e 只在发布前。
 - **结论：可行**（前置条件：S2 证明 GitHub runner 能起 k3d + 特权 Pod；否则按降级口径把 L3
   改为“本地门禁 + 证据留档”，L2 仍保留）。
 - **关键口径**：L2 用 changes + `gate` 聚合，而不是 workflow 级 `paths:`（被跳过 job 不上报状态，
   required check 会永远 pending，沿用 ADR-0011 的结论）；L3 `continue-on-error: true`，
-  失败/成功都上传 `out/ci/e10/` artifact；推行顺序先 L2 后 L3，避免同时引入两处失败源。
+  失败/成功都上传 `out/ci/chain/` artifact；推行顺序先 L2 后 L3，避免同时引入两处失败源。
 - **落地文档**：ADR-0015（`docs/adr/0015-ci-tiering.md`）；用例进 TEST-PLAN 的 E10-4。
 ## 2. S1–S5 Spike 结果
 <!-- SPIKE-RESULTS-START -->
@@ -59,10 +61,10 @@
 | 编号 | 问题 | 方法 | 判定 | 证据 |
 |---|---|---|---|---|
 | S1 | Pod 内能否在 veth 上挂 XDP（k3d 节点内核、privileged、bpffs） | 特权 tool pod 内 `ip link add veth` + 直接跑 `probe-agent`，查 `bpftool net` | **可行** | 特权 Pod `s1-xdp`（镜像 `probe:ci`）日志 `attached XDP program to 'lo'`；真机 Pod `probe-agent` 首启即 `[INFO probe::driver] attached XDP program to 'veth1a'`（见 `verification/REPORT-e10.md` §3）。无 pin/bpffs 依赖（agent 不 pin map，bpffs 只对 initContainer 可见）；镜像不含 bpftool，以 probe 自身日志为准（偏差 6）。 |
-| S2 | GitHub runner 能否起 k3d 且 Pod 持有特权 | 跑 L3 工作流（nightly 或 `workflow_dispatch`），看 k3d 起集群与 agent Pod Ready | **未验证（待 CI 首次 L3）** | 本地沙箱无法起 GitHub runner/嵌套容器；`e10.yml` L3 已按非阻断落地，首次 nightly/dispatch 运行结果决定去留（ADR-0015 决策 6 降级口径，观察 2 周）。截至 2026-12-02 核对 `gh run list`：`e10.yml` 5 次运行均为 push/PR，L3 全部 `skipped`，尚无首次运行；同批 L2 自 #15 起在 main 绿（run 46682229662，见 `verification/REPORT-e10.md` §8）。 |
+| S2 | GitHub runner 能否起 k3d 且 Pod 持有特权 | 跑 L3 工作流（nightly 或 `workflow_dispatch`），看 k3d 起集群与 agent Pod Ready | **未验证（待 CI 首次 L3）** | 本地沙箱无法起 GitHub runner/嵌套容器；`chain.yml` L3 已按非阻断落地，首次 nightly/dispatch 运行结果决定去留（ADR-0015 决策 6 降级口径，观察 2 周）。截至 2026-12-02 核对 `gh run list`：`chain.yml` 5 次运行均为 push/PR，L3 全部 `skipped`，尚无首次运行；同批 L2 自 #15 起在 main 绿（run 46682229662，见 `verification/REPORT-e10.md` §8）。 |
 | S3 | 固定 machine_id 重启后再 register 是否冲突 | 本地 agent 起停两次 + 查 `control.agent` 行数是否保持 1 | **可行（1 行、machine_id 不变）** | 删 Pod → 重新 apply：`control.agent` 仍 1 行（agent_id=agent-m1、machine_id=probe-agent、status=active、registered_at 21:47:35→21:49:14 刷新），agent 日志 `registered as agent-m1 (machine probe-agent, group )` + `resuming after window 9468`，`report_window` 行数 4→7（REPORT §4）。 |
 | S4 | k3d 证书 SAN 与 Pod 内 endpoint 是否对齐 | Pod 内 `openssl s_client -connect cc-control.cc-train0.svc.cluster.local:9090` | **可行（TLS1.3，Verification OK）** | Pod 内实跑 `-verify_return_error`：`CONNECTION ESTABLISHED`、`Protocol version: TLSv1.3`、`Verification: OK`、Peer `CN = cc-control`；server SAN 含 `DNS:cc-control.cc-train0.svc.cluster.local`（REPORT §5）。 |
-| S5 | agent 上报延迟是否满足轮询上限 | 发包后计时到 `report_window` 行出现，与 30s 轮询上限比较 | **满足（实测 ~1.0s ≤ 30s）** | `xtask send --iface veth1b --count 20` 后 999 ms 内 `max(window_id)` 前进；`e10-check.sh` 在 30s 轮询内 PASS（`report_window=3 report=19 report_sample=19`，REPORT §6）。 |
+| S5 | agent 上报延迟是否满足轮询上限 | 发包后计时到 `report_window` 行出现，与 30s 轮询上限比较 | **满足（实测 ~1.0s ≤ 30s）** | `xtask send --iface veth1b --count 20` 后 999 ms 内 `max(window_id)` 前进；`chain-check.sh` 在 30s 轮询内 PASS（`report_window=3 report=19 report_sample=19`，REPORT §6）。 |
 
 <!-- SPIKE-RESULTS-END -->
 
@@ -87,11 +89,11 @@
      `control-center/scripts/dev-certs.sh:72`），`machine_id` 才是 `probe-agent`
      （`PROBE_AGENT_MACHINE_ID`，`agent/src/bin/probe-agent.rs:100-101`；register 只校验
      machineId 非空：`control-center/app/src/main/java/dev/train0/cc/control/AgentControlService.java:94-114`）。
-   - 处置：`e10-check.sh` 先按 `machine_id='probe-agent'` 解析出 agent_id，再断言三表；查询不要
+   - 处置：`chain-check.sh` 先按 `machine_id='probe-agent'` 解析出 agent_id，再断言三表；查询不要
      硬编码 `agent_id`。
 3. **幂等口径的措辞差异**：设计 §5.3 写“幂等：再跑一次发送，窗口数仍递增（不重复旧窗口）”，
    而 DoD G1 的“重复执行幂等”指的是 `env-up.sh` 重复执行不报错。两者不冲突，但脚本里分属
-   `env-up.sh`（可重入）与 `e10-check.sh` 第 5 步（窗口递增），评审确认按此分工。
+   `env-up.sh`（可重入）与 `chain-check.sh` 第 5 步（窗口递增），评审确认按此分工。
 4. **实现计划 §5 的提交前缀**：`ci(e10):` 用于 workflow、`docs(e10):` 用于 ADR/评审记录，
    均在 `docs/PROCESS.md` §3 的 type 白名单内（`ci`/`docs`），无需扩表。
 5. **agent 准入（enrollment）缺失——运行期补的步骤**
@@ -113,7 +115,7 @@
 ## 4. 未决项
 
 - **S2 的最终判定**：本轮本地只能验证“脚本/workflow 静态正确 + 本地 k3d 全链路 PASS”；runner 的
-  特权能力必须等 `e10.yml` 首次 nightly/dispatch（本地无 GitHub runner，无法自证）。在此之前 L3
+  特权能力必须等 `chain.yml` 首次 nightly/dispatch（本地无 GitHub runner，无法自证）。在此之前 L3
   保持 `continue-on-error: true`（ADR-0015 决策 6：2 周无 flaky 再评估升级为阻断）。
 - **`truncated`/`sample_dropped` 的断言**：E10 内恒 false，等 E8-2/3/5 落地后再补断言（ADR-0014
   决策 3 明确不纳入）。
@@ -135,4 +137,4 @@
 - 实现计划：[E10-implementation-plan.md](E10-implementation-plan.md)（§0 DoD、§3 WBS、§5 提交约定、§6 风险）
 - ADR：`docs/adr/0012-environment-orchestration.md`、`0013-privileged-agent-container.md`、
   `0014-datapath-and-traffic.md`、`0015-ci-tiering.md`
-- 证据落点：`verification/REPORT-e10.md`（W7 产出）、`out/ci/e10/`（faildump）
+- 证据落点：`verification/REPORT-e10.md`（W7 产出）、`out/ci/chain/`（faildump）

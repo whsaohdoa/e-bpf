@@ -1,5 +1,7 @@
 # E8 验收报告：样本上报 / 磁盘 spool / boot epoch / 控制面接收
 
+> 注：`e10-check.sh` / `e10-faildump.sh` / `.github/workflows/e10.yml` 自 2026-12-11 起更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`；本文历史 PASS 数字与运行记录保持原样，路径已同步为新名。
+
 - 日期：2026-12-09
 - 分支：`feat/e8-6-docs`（基线 `origin/main` `74394a4`；本切片只改文档）
 - 计划/设计：[`../docs/design/E8-sample-reporting-plan.md`](../docs/design/E8-sample-reporting-plan.md)（验收口径见 §9；本文只引用 §号，不复述其状态）
@@ -28,7 +30,7 @@ control-center 与 k3d 复用既有运行记录；§2.5 另补一条 2026-12-09 
 - 宿主：Windows 11 + Docker Desktop（Linux 容器）。
 - Rust：`aya-dev` 容器，仓库挂载到 `/workspace/probe`；宿主无 Rust 工具链，命令一律经 `cargo xtask ...`（分层与 JUnit 输出都依赖它）。
 - control-center：JDK 21 容器内执行 Maven（宿主只有 JDK 17）；集成测试需要真 PG 时用 `CC_IT_PG=1` 打开。
-- 真机：本地 k3d 集群（E8-5 真机上报）；CI 侧 `e10.yml` 的 L3 是 nightly/手动档。
+- 真机：本地 k3d 集群（E8-5 真机上报）；CI 侧 `chain.yml` 的 L3 是 nightly/手动档。
 - 方法：E8-1…E8-5 的结论来自各自提交/PR 的运行记录与本地 k3d 实跑；E8-6 只做文档收敛，
   但在 `feat/e8-6-docs`（代码与 `origin/main` `74394a4` 一致）上**重跑了一次 Rust 全层门禁**（§2.3）；
   control-center 与 k3d 未在本次重跑，引用 PR #20 记录。§2 中每条结果都标注来源。
@@ -85,22 +87,22 @@ control-center 与 k3d 复用既有运行记录；§2.5 另补一条 2026-12-09 
 
 ### 2.5 本地 k3d 端到端（PR #20 记录）
 
-`control-center/scripts/k3d-agent-check.sh`（内部在 `:136` 调 `e10-check.sh`）输出：
+`control-center/scripts/k3d-agent-check.sh`（内部在 `:136` 调 `chain-check.sh`）输出：
 
 ```
 PASS report_window=8 report=433 report_sample=33 truncated=PASS
 ```
 
-并记录 `report_sample fields reconcile with report (0 mismatched rows)`。`e10-check.sh` 的 6 步口径：
+并记录 `report_sample fields reconcile with report (0 mismatched rows)`。`chain-check.sh` 的 6 步口径：
 
 1. Pod Ready；2. 第一批造流；3. `report_window`/`report`/`report_sample` 三表有行；
 4. 引用完整性 0 orphan；5. `report_sample` 字段级对账 0 mismatched；
 6. truncated 端到端（短命第二实例，不同 `machine-id`、`--iface lo`、`--max-samples-per-window 1`）。
 
 判据：`report_window ≥ 1`、`report ≥ 1`、`report_sample ≥ 1`、0 orphan、0 mismatched、`truncated=PASS`；
-失败时 `e10-check.sh` 非 0 退出并把现场落到 `out/ci/e10/<ts>/`（`out/` 已被仓库 `.gitignore` 忽略，不入库）。
+失败时 `chain-check.sh` 非 0 退出并把现场落到 `out/ci/chain/<ts>/`（`out/` 已被仓库 `.gitignore` 忽略，不入库）。
 
-**CI L3（main，E8-5 合入后，2026-12-09 核对）**：`.github/workflows/e10.yml` 在 main 的 `workflow_dispatch` run **48106659294** 全绿——L2 阻断档（四镜像 build → up → smoke → audit）与 L3 报告态档均 success；L3 日志的端到端断言为 `PASS report_window=5 report=423 report_sample=23 truncated=PASS`，并打印 `0 orphan rows` / `0 mismatched rows`。main 的 push 档 run 48100785371、PR #20 的 PR 档 run 48099643522 同样 success。此处数字来自 Actions 日志，不是本次本地重跑。
+**CI L3（main，E8-5 合入后，2026-12-09 核对）**：`.github/workflows/chain.yml` 在 main 的 `workflow_dispatch` run **48106659294** 全绿——L2 阻断档（四镜像 build → up → smoke → audit）与 L3 报告态档均 success；L3 日志的端到端断言为 `PASS report_window=5 report=423 report_sample=23 truncated=PASS`，并打印 `0 orphan rows` / `0 mismatched rows`。main 的 push 档 run 48100785371、PR #20 的 PR 档 run 48099643522 同样 success。此处数字来自 Actions 日志，不是本次本地重跑。
 
 ## 3. 分层门禁
 
@@ -120,13 +122,13 @@ PASS report_window=8 report=433 report_sample=33 truncated=PASS
 3. **memory spool 重启即丢**：`--spool memory` 为进程内队列，不跨重启；只有 disk spool 借 `epoch.json` + spool 文件续传。
 4. **样本淘汰与设计文本的偏差**：设计 §6.3 写“新→旧、pass→block”，实现是“新→旧、不区分 pass/block”（以 E8-3 实现为准，设计侧回写属文档收尾）。
 5. **本次只重跑了 Rust 门禁**：2026-12-09 在 `feat/e8-6-docs` 上 `cargo xtask test --layer all` = 428 passed / 0 failed；control-center（无库/真 PG）与 k3d e2e 未在本次重跑，仍引用 PR #20 记录。
-6. **CI L3 已跑，但真机重启未验收**：`e10.yml` 的 L3 是 nightly/手动档，E8-5 合入后 main 的 dispatch/push 档均 success（§2.5，run 48106659294），CI 已覆盖样本上报；仍未验收的是宿主重启导致的 boot epoch 提升（设计 §11）。
+6. **CI L3 已跑，但真机重启未验收**：`chain.yml` 的 L3 是 nightly/手动档，E8-5 合入后 main 的 dispatch/push 档均 success（§2.5，run 48106659294），CI 已覆盖样本上报；仍未验收的是宿主重启导致的 boot epoch 提升（设计 §11）。
 7. **极端容量场景未压测**：单窗超 `MAX_WINDOW_WIRE_BYTES`（3_500_000）、超大批次拆分等路径由集成测试覆盖（`agent/tests/batching.rs`、`agent/tests/retry.rs`），未在真机做容量压测。
 
 ## 5. SKIP 项
 
-- **`truncated=SKIP`**（`control-center/scripts/e10-check.sh:439`、`:449`）：step6 需要“Pod 可用 + 起短命第二实例”才能制造 truncated 窗口；第二实例起不来或轮询超时，step6 记 `SKIP`，PASS 行照打但 `truncated` 字段不是 `PASS`。语义是**既不是通过也不是失败**——表示 E8-5 的 truncated 端到端未被验证，引用该输出时不得当作 PASS。
-- **整段 SKIP**（`control-center/scripts/k3d-agent-check.sh:140`）：`probe-agent` Pod 未运行时整段 `e10-check` 记 SKIP 而非失败；同理不得作为 E8-5 证据。
+- **`truncated=SKIP`**（`control-center/scripts/chain-check.sh:439`、`:449`）：step6 需要“Pod 可用 + 起短命第二实例”才能制造 truncated 窗口；第二实例起不来或轮询超时，step6 记 `SKIP`，PASS 行照打但 `truncated` 字段不是 `PASS`。语义是**既不是通过也不是失败**——表示 E8-5 的 truncated 端到端未被验证，引用该输出时不得当作 PASS。
+- **整段 SKIP**（`control-center/scripts/k3d-agent-check.sh:140`）：`probe-agent` Pod 未运行时整段 `chain-check` 记 SKIP 而非失败；同理不得作为 E8-5 证据。
 - 处理：在 Pod Ready 的环境（本地 k3d，或 CI L3 的 nightly/dispatch）重跑，看到 `truncated=PASS` 才算覆盖。
 
 ## 6. 证据索引
@@ -143,9 +145,9 @@ PASS report_window=8 report=433 report_sample=33 truncated=PASS
 | Rust 单元测试 | `agent/src/report.rs`、`agent/src/spool.rs`、`agent/src/epoch.rs`、`agent/src/client/classify.rs`、`agent/src/reconcile.rs` |
 | Rust 集成测试 | `agent/tests/{boot_epoch,offline,disk_full,restart,reconcile,retry,shutdown,batching,cli,happy}.rs` |
 | 控制面接收测试 | `control-center/app/src/test/java/dev/train0/cc/control/ReportSamplesTest.java:68,96,116,137,159` |
-| 端到端验收脚本 | `control-center/scripts/e10-check.sh:468`（PASS 行）、`:430-447`（step6）；`control-center/scripts/k3d-agent-check.sh:136`（调 e10-check）、`:140`（Pod 不在时 SKIP） |
+| 端到端验收脚本 | `control-center/scripts/chain-check.sh:468`（PASS 行）、`:430-447`（step6）；`control-center/scripts/k3d-agent-check.sh:136`（调 chain-check）、`:140`（Pod 不在时 SKIP） |
 | ADR 索引 | [`../docs/adr/README.md`](../docs/adr/README.md)（0016、0017） |
-| 运行产物 | `out/ci/e10/<ts>/`（由 [`../.gitignore`](../.gitignore) 的 `out/` 忽略，不入库） |
+| 运行产物 | `out/ci/chain/<ts>/`（由 [`../.gitignore`](../.gitignore) 的 `out/` 忽略，不入库） |
 
 ## 附录：现场复现命令
 
@@ -168,5 +170,5 @@ mvn -f control-center/app/pom.xml \
 # 4) 本地 k3d 端到端（需 cc-agents 命名空间/TLS secret/netpol 就绪）
 bash control-center/scripts/k3d-agent-check.sh
 # 期望：PASS report_window=8 report=433 report_sample=33 truncated=PASS
-# 失败时非 0 退出，现场在 out/ci/e10/<ts>/
+# 失败时非 0 退出，现场在 out/ci/chain/<ts>/
 ```

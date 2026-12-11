@@ -179,7 +179,7 @@ prepare_agent_image() {
 
 # verify_agent_image -- compare the image k3d imported with the image the Pod runs.
 # `k3d image import` cannot update a Pod that keeps running, so without this check a
-# stale agent image silently survives until e10-check.sh fails much later.
+# stale agent image silently survives until chain-check.sh fails much later.
 verify_agent_image() {
     local want got
     want="$(docker image inspect --format '{{.Id}}' "$PROBE_AGENT_IMAGE" 2>/dev/null || true)"
@@ -388,7 +388,7 @@ ensure_agent_pod() {
         log "applying $AGENT_POD_MANIFEST"
         kubectl apply -f "$AGENT_POD_MANIFEST"
         kubectl -n "$AGENT_NS" wait --for=condition=Ready "pod/$AGENT_POD" --timeout=180s \
-            || fail "pod/$AGENT_POD did not become Ready; inspect: bash scripts/e10-faildump.sh"
+            || fail "pod/$AGENT_POD did not become Ready; inspect: bash scripts/chain-faildump.sh"
         ok "pod/$AGENT_POD is Ready"
     fi
 
@@ -434,7 +434,7 @@ profile_train0() {
   TLS dir        $TLS_DIR
   agent          $agent_status
   next           bash scripts/env-check.sh --profile train0
-                 bash scripts/e10-check.sh
+                 bash scripts/chain-check.sh
 EOF
 }
 

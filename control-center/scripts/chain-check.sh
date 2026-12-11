@@ -3,7 +3,7 @@
 #
 # Six steps; steps 1-5 are fatal on failure while step 6 degrades to a printed
 # SKIP when its short-lived second instance cannot run (no binary, no TLS
-# material, no loopback XDP, no permission). A failure runs e10-faildump.sh
+# material, no loopback XDP, no permission). A failure runs chain-faildump.sh
 # first so the run always leaves evidence:
 #
 #   1. wait until cc-agents/probe-agent is Ready (timeout, then a clear hint)
@@ -47,7 +47,7 @@
 #   control.report         :143-157 (FK -> report_window)
 #   control.report_sample  :158-165 (PK includes ts_offset_ns, no FK)
 #
-# Usage: e10-check.sh [--timeout SEC] [--ready-timeout SEC] [--count N]
+# Usage: chain-check.sh [--timeout SEC] [--ready-timeout SEC] [--count N]
 #                      [--frames DIR] [--help]
 # Only bash, kubectl and psql in the cluster are used; no jq, no yq, no host psql.
 set -euo pipefail
@@ -72,19 +72,19 @@ MACHINE_ID="${CC_AGENT_MACHINE_ID:-probe-agent}"
 # Step 6: the short-lived second instance. It shares the Pod netns (and therefore
 # CLOCK_MONOTONIC) with the main agent, so it reports overlapping window ids; the
 # machine id has to differ or the control plane rejects the registration.
-TRUNC_MACHINE_ID="${CC_AGENT_TRUNC_MACHINE_ID:-e10-trunc-probe}"
+TRUNC_MACHINE_ID="${CC_AGENT_TRUNC_MACHINE_ID:-chain-trunc-probe}"
 TRUNC_IFACE="${CC_AGENT_TRUNC_IFACE:-lo}"
-TRUNC_STATE_DIR=/tmp/e10-trunc-state
+TRUNC_STATE_DIR=/tmp/chain-trunc-state
 AGENT_BIN=/usr/local/bin/probe-agent
 
 TIMEOUT=30
 READY_TIMEOUT=180
 COUNT=100
-FRAMES_DIR="${E10_FRAMES_DIR:-}"
+FRAMES_DIR="${CHAIN_FRAMES_DIR:-}"
 
 usage() {
     cat <<'EOF'
-Usage: e10-check.sh [options]
+Usage: chain-check.sh [options]
 
 Prove that the privileged probe-agent Pod registers, reports aggregated windows
 and samples, and stays idempotent over two traffic batches.
@@ -98,7 +98,7 @@ and samples, and stays idempotent over two traffic batches.
 On success prints, as its last line:
   PASS report_window=N report=M report_sample=K truncated=PASS|SKIP
 `truncated=SKIP` means step 6 could not run here; the reason is printed above it.
-On failure it dumps evidence with e10-faildump.sh and exits non-zero.
+On failure it dumps evidence with chain-faildump.sh and exits non-zero.
 EOF
 }
 
@@ -137,7 +137,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         *)
-            printf 'e10-check: unknown argument: %s\n' "$1" >&2
+            printf 'chain-check: unknown argument: %s\n' "$1" >&2
             usage >&2
             exit 2
             ;;
@@ -162,15 +162,15 @@ psql_scalar() {
     printf '%s\n' "$out"
 }
 
-# evidence_dump -- run e10-faildump.sh and echo where it wrote, best effort.
+# evidence_dump -- run chain-faildump.sh and echo where it wrote, best effort.
 evidence_dump() {
     local dir=""
     warn "collecting failure evidence"
-    dir="$(bash "$SCRIPT_DIR/e10-faildump.sh" 2>/dev/null | tail -n 1 || true)"
+    dir="$(bash "$SCRIPT_DIR/chain-faildump.sh" 2>/dev/null | tail -n 1 || true)"
     if [ -n "$dir" ]; then
         printf 'evidence: %s\n' "$dir" >&2
     else
-        printf 'evidence: e10-faildump.sh produced no directory\n' >&2
+        printf 'evidence: chain-faildump.sh produced no directory\n' >&2
     fi
 }
 
@@ -645,7 +645,7 @@ fi
 # Step 6 poisons the environment for the NEXT run: the second instance reported in
 # its own epoch and pushed control.agent.reported_cursor there, so the warm
 # probe-agent (older epoch) would have every window rejected as window_too_old.
-# Recreate the Pod so the next e10-check starts from a fresh state directory, which
+# Recreate the Pod so the next chain-check starts from a fresh state directory, which
 # resolves to epoch_of(cursor)+1. This is a bare Pod with no controller, so deleting
 # it is not enough -- the manifest has to be re-applied. Best effort on purpose: a
 # cleanup problem must never turn a PASS into a failure.

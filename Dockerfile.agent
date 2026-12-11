@@ -15,7 +15,7 @@
 # XDP attach, veth creation and the bpffs mount are all privileged work.
 #
 # A second CLI ships in the same image (design D3): /usr/local/bin/xtask, which
-# `e10-check.sh` runs from the Pod's `load` container as
+# `chain-check.sh` runs from the Pod's `load` container as
 # `xtask send --iface veth1b --count 100 --only accept`.
 #
 # The test frames are copied as well, at the *compile-time* path

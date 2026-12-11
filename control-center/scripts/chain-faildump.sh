@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Dump the evidence needed to debug a failed E10 acceptance run.
 #
-# Called by e10-check.sh before it exits non-zero, and usable by hand after any
+# Called by chain-check.sh before it exits non-zero, and usable by hand after any
 # failure. Unlike the other scripts this one is best effort on purpose: a probe
 # that fails must never change the exit status of the caller, and it must not
 # require jq/yq/py, so every collection step is a plain kubectl or psql command
 # whose output is redirected to a file.
 #
 # Layout (relative to the repository root, git-ignored by out/):
-#   out/ci/e10/<UTC timestamp>/
+#   out/ci/chain/<UTC timestamp>/
 #     summary.txt            context, versions, what was collected
 #     describe-pod.txt       kubectl describe pod probe-agent
 #     pod.yaml               the Pod as stored in the API server
@@ -33,11 +33,11 @@
 #     errors.txt             filtered error lines from the logs above
 #
 # The last line on stdout is the evidence directory, so the caller can do
-#   dir=$(bash scripts/e10-faildump.sh 2>/dev/null | tail -n 1)
+#   dir=$(bash scripts/chain-faildump.sh 2>/dev/null | tail -n 1)
 # Progress and diagnostics go to stderr.
 #
-# Usage: e10-faildump.sh [--out DIR] [--help]
-#   --out DIR   write into DIR instead of out/ci/e10/<timestamp>
+# Usage: chain-faildump.sh [--out DIR] [--help]
+#   --out DIR   write into DIR instead of out/ci/chain/<timestamp>
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,17 +58,17 @@ PG_DB="${CC_PG_DB:-control}"
 # certificate CN (agent-m1), so the two must never be conflated in a query.
 MACHINE_ID="${CC_AGENT_MACHINE_ID:-probe-agent}"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
-EVIDENCE_BASE="${E10_EVIDENCE_ROOT:-$REPO_ROOT/out/ci/e10}"
+EVIDENCE_BASE="${CHAIN_EVIDENCE_ROOT:-$REPO_ROOT/out/ci/chain}"
 
 usage() {
     cat <<'EOF'
-Usage: e10-faildump.sh [--out DIR] [--help]
+Usage: chain-faildump.sh [--out DIR] [--help]
 
-Collect E10 failure evidence into out/ci/e10/<UTC timestamp>/ (or DIR).
+Collect E10 failure evidence into out/ci/chain/<UTC timestamp>/ (or DIR).
 Best effort: it never fails the caller, needs only kubectl + psql in the cluster,
 and never touches the running stack. Prints the evidence directory on stdout.
 
-  --out DIR   write into DIR instead of out/ci/e10/<timestamp>
+  --out DIR   write into DIR instead of out/ci/chain/<timestamp>
   -h, --help  show this help
 EOF
 }
@@ -81,12 +81,12 @@ while [ $# -gt 0 ]; do
             exit 0
             ;;
         --out)
-            [ $# -ge 2 ] || { printf 'e10-faildump: --out needs a directory\n' >&2; exit 2; }
+            [ $# -ge 2 ] || { printf 'chain-faildump: --out needs a directory\n' >&2; exit 2; }
             OUT_ARG=$2
             shift 2
             ;;
         *)
-            printf 'e10-faildump: unknown argument: %s\n' "$1" >&2
+            printf 'chain-faildump: unknown argument: %s\n' "$1" >&2
             usage >&2
             exit 2
             ;;
@@ -103,7 +103,7 @@ esac
 note() { printf '  %s\n' "$*" >&2; }
 
 if ! mkdir -p "$OUT_DIR"; then
-    printf 'e10-faildump: cannot create %s\n' "$OUT_DIR" >&2
+    printf 'chain-faildump: cannot create %s\n' "$OUT_DIR" >&2
     exit 0
 fi
 note "writing evidence to $OUT_DIR"
@@ -132,7 +132,7 @@ psql_query() {
 # summary.txt: what was collected, and against which cluster/context.
 # ------------------------------------------------------------------------------
 {
-    printf 'e10-faildump %s\n\n' "$TS"
+    printf 'chain-faildump %s\n\n' "$TS"
     printf 'kubectl context: %s\n' "$(kubectl config current-context 2>&1)"
     # The kubeconfig server is the first thing to check when kubectl fails: a stale
     # host.docker.internal entry survives host network changes and is written only
@@ -176,7 +176,7 @@ write_to web-previous.log kubectl -n "$CONTROL_NS" logs "deploy/cc-web" --previo
 write_to mgmt.log kubectl -n "$CONTROL_NS" logs "deploy/cc-mgmt" --tail=200 --timestamps
 
 note "collecting database state"
-# Resolve agent_id the same way e10-check.sh does: agent_id is the client
+# Resolve agent_id the same way chain-check.sh does: agent_id is the client
 # certificate CN, machine_id is the fixed "probe-agent" (decision D6). Validate
 # the value before splicing it into SQL -- a psql error string must not become
 # a query literal.

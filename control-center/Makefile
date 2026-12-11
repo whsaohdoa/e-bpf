@@ -4,7 +4,7 @@
 SHELL := /bin/bash
 
 .PHONY: help up down wipe smoke p95 audit-check migrate psql k3d-up k3d-down k3d-status \
-	env-up env-down env-check e10-check test clean
+	env-up env-down env-check chain-check test clean
 
 help:
 	@echo "make up            build and start the compose stack (pg + mgmt + control + web)"
@@ -23,7 +23,7 @@ help:
 	@echo "make env-down PROFILE=dev|train0 [WIPE=1] [NEW_CERTS=1]"
 	@echo "                   tear the environment down and assert no residue"
 	@echo "make env-check PROFILE=dev|train0   read-only health check of that environment"
-	@echo "make e10-check [TIMEOUT=30] [COUNT=100]   E10 acceptance against the train0 agent"
+	@echo "make chain-check [TIMEOUT=30] [COUNT=100]   full-chain acceptance (original E10) against the train0 agent"
 	@echo "make test          mvn test for the service (needs network on first run)"
 
 up:
@@ -70,8 +70,8 @@ env-down:
 env-check:
 	bash scripts/env-check.sh --profile $(or $(PROFILE),dev)
 
-e10-check:
-	bash scripts/e10-check.sh $(if $(TIMEOUT),--timeout $(TIMEOUT)) $(if $(COUNT),--count $(COUNT)) $(if $(FRAMES),--frames $(FRAMES))
+chain-check:
+	bash scripts/chain-check.sh $(if $(TIMEOUT),--timeout $(TIMEOUT)) $(if $(COUNT),--count $(COUNT)) $(if $(FRAMES),--frames $(FRAMES))
 
 test:
 	docker run --rm --network host -v "$(CURDIR)/app:/app" -w /app \
