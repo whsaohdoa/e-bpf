@@ -106,6 +106,26 @@ git rev-parse 'HEAD^{tree}'
 - 重复推同名分支：exit 1，远端 ref sha 前后均为 `2524e39…`（未覆盖）。
 - 测试结束已 `DELETE /git/refs/heads/test/...` 并删除 worktree，`git ls-remote` 已无该分支。
 
+### 租约更新记录（2026-12-11，rebase 后重建既有分支）
+
+- 场景：`chore/agent-env-hardening` 因远端 main 前进（`6e7a355` → `48fd3166`，PR #29）需要 rebase；
+  旧远端 head `96fd15c0c3aee9d04c81deb8856aafafa775a54b`。
+- 命令：
+  ```bash
+  tools/gh-push-branch.sh chore/agent-env-hardening --base origin/main \
+    --expect-head 96fd15c0c3aee9d04c81deb8856aafafa775a54b
+  ```
+- 第一次跑因容器网络抖动失败：`Post ".../git/blobs": EOF` 被吞成 422 BadObjectState（旧实现的
+  命令替换吞掉了 `die`）；修复为上传失败立即中止后重跑一次成功（见 `0dd2af8`）。
+- 结果：8 个提交的远端 tree sha 全部等于本地（8/8）；该次租约更新后的远端 head
+  `54ad835de906984a9b73fc87f85fb37c15040797`，其 tree `7a92a7c3af9a67ae5e1bd274a6737b7a39ea3f3a`
+  == 本地 `HEAD^{tree}`；首提交 parent = `48fd3166…`（main），远端链上每个 commit 的 parent 指向映射里的
+  前一个远端 sha；旧 head 未被他人改动，lease 校验通过。
+- 未删除任何 ref：旧链对象仍在远端，如需回退可用 `--expect-head 54ad835d…` 再指回。
+- 注意：写完本条记录本身又是一次提交 + 租约推送（head 会再前进一次），所以上面的 sha 只是当次重建的
+  证据点，不等于当前 head；当前 head 用
+  `gh api repos/whsaohdoa/e-bpf/git/ref/heads/<branch> --jq .object.sha` 查。
+
 ## 回滚
 
 1. 本脚本只新建分支，回滚就是删掉它（确认分支名是本次新建的，不要删长期分支）：
