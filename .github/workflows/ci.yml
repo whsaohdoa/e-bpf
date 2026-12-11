@@ -1,7 +1,10 @@
 name: CI
 
-# Three jobs produce the status, one job (`gate`) decides it:
+# Four jobs produce the status, one job (`gate`) decides it:
 #   changes — which half of the repo this push/PR actually touched (paths-filter)
+#   actionlint — lints the workflow YAML itself. It has no `if:`, so a change that
+#             only touches `.github/workflows/` still gets a status instead of
+#             waiting for the `rust`/`bpf` path filters to decide.
 #   fast    — formatting, clippy and the three host test layers (L0 unit, L1 CLI
 #             contract, L2 in-process pipeline). No privileges, no kernel, under
 #             two minutes after the cache is warm.
@@ -89,6 +92,22 @@ jobs:
               - 'xtask/**'
               - 'scripts/ci/**'
               - '.github/workflows/ci.yml'
+
+  # Lints the workflow files themselves. No `if:` on purpose: a PR that only edits
+  # a workflow does not match the `rust`/`bpf` filters, and without this job it
+  # would get no lint status at all. `gate` folds the result in below. The image
+  # tag is pinned to the version the aya-dev image ships (`CONTRIBUTING.md` §1),
+  # so a local `actionlint` run and this step agree.
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint workflows
+        # No path argument: actionlint defaults to `.github/workflows/*.yml`.
+        run: docker run --rm -v "$PWD":/repo -w /repo rhysd/actionlint:1.7.12 -color
 
   fast:
     name: fast (fmt, clippy, L0-L2)
@@ -218,24 +237,26 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [changes, fast, bpf]
+    needs: [changes, actionlint, fast, bpf]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Summarise job results
         env:
           CHANGES: ${{ needs.changes.result }}
+          ACTIONLINT: ${{ needs.actionlint.result }}
           FAST: ${{ needs.fast.result }}
           BPF: ${{ needs.bpf.result }}
         run: |
-          echo "changes=$CHANGES fast=$FAST bpf=$BPF"
+          echo "changes=$CHANGES actionlint=$ACTIONLINT fast=$FAST bpf=$BPF"
           status=0
           if [ "$CHANGES" != "success" ]; then
             echo "::error::the changes job did not succeed ($CHANGES); the path filter is unreliable"
             status=1
           fi
-          for job in fast bpf; do
+          for job in actionlint fast bpf; do
             case "$job" in
+              actionlint) result="$ACTIONLINT" ;;
               fast) result="$FAST" ;;
               bpf) result="$BPF" ;;
             esac

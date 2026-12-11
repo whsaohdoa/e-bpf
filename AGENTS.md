@@ -33,6 +33,21 @@ git remote -v                  # origin = https://github.com/whsaohdoa/e-bpf.git
 - 宿主**有** `java`(17) / `mvn` / `node` / `npm` / `kubectl` / `k3d`，**没有** `make`。
 - 路径映射：宿主工作区 ↔ 容器 `/workspace`，仓库在容器里是 `/workspace/probe`。
 
+### 2.1 功能分支 worktree：只在容器里创建
+
+- 一律在容器里建 worktree，宿主只当文件系统用：
+  `docker_exec(container="aya-dev", command="cd /workspace/probe && git worktree add /workspace/.tmp/wt-<name> -b <type>/<name> origin/main")`。
+- 宿主看到的是 `D:\repos\rust\eBPF\.tmp\wt-<name>`；**git 命令仍走容器**，因为该 worktree 的 `.git` 写的是容器内绝对路径。
+- 不要在宿主 `git worktree add`：gitdir 会写成 `D:/...`，容器内 git 全部失效（反之亦然，实测见手册 §6）。
+- 收尾：`git worktree remove /workspace/.tmp/wt-<name>` 后 `git worktree prune`。
+- 完整手册见 [`docs/runbooks/agent-worktree.md`](docs/runbooks/agent-worktree.md)。
+
+### 2.2 验证环：一次并行跑完的门禁
+
+改完脚本/YAML/镜像定义后，按 [`docs/runbooks/agent-verify-loop.md`](docs/runbooks/agent-verify-loop.md) 跑：
+`bash -n`（容器内）→ shellcheck（`docker_cli` 直接传 argv，不经 shell）→ YAML（优先 `actionlint`，不可得时用
+pyyaml 断言）→ `kubectl exec` 实时对账（SQL 与 API 数字并列）。只看 exitCode 与命中行。
+
 ## 3. 命令速查（细节见 `CONTRIBUTING.md`）
 
 ```bash

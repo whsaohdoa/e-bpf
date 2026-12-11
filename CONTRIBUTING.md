@@ -21,6 +21,50 @@ docker compose exec aya-dev bash -lc 'cd /workspace/probe && <cmd>'
 不存在，需要用 `AYA_DEV_WORKSPACE_HOST` 指到外层；脚本与产物都在仓库 `probe/verification/` 内，
 外层 `verification/` 已于 2026-11-18 删除，不再需要。
 
+### aya-dev 镜像与 actionlint
+
+镜像内置 `actionlint`（1.7.12）：`Dockerfile` 用
+`COPY --from=rhysd/actionlint:latest /usr/local/bin/actionlint /usr/local/bin/actionlint`
+从官方镜像复制静态二进制，而不是在构建时下载 GitHub release（本机到 GitHub 的下载会超时，该镜像已在本机、离线可用）。
+**前置**：构建机上已有该镜像。本机已具备，**不要重复拉取**（直连 Docker Hub 可能超时）；换机器时用
+`docker pull`，拉不通就从有镜像的机器导出再导入：
+
+```bash
+docker pull rhysd/actionlint:latest
+# 离线搬运：有镜像的机器上 docker save rhysd/actionlint:latest -o actionlint.tar，目标机 docker load -i actionlint.tar
+```
+
+改了 `Dockerfile` 后重建，并让运行中的容器切到新镜像（仓库根目录执行）：
+
+```bash
+docker compose build aya-dev
+docker compose up -d          # 重建不会自动切换运行中的容器，旧容器仍跑旧镜像
+```
+
+镜像名/标签由 `.env` 的 `AYA_DEV_IMAGE` / `AYA_DEV_IMAGE_TAG` 决定，构建用的 Dockerfile 由 `AYA_DEV_DOCKERFILE` 决定。
+agent 侧等价于 `docker build -t aya-dev:ubuntu24.04-llvm23 -f Dockerfile .`，构建参数取 `.env` 的镜像值
+（即 `docker-compose.yml` 里 `build.args` 那一组）；dsh 环境用 `docker_*` 工具执行，不要走宿主 shell（宿主没有 docker CLI）。
+
+验证：
+
+```bash
+docker compose exec aya-dev bash -lc 'actionlint --version'
+# 预期：1.7.12
+
+docker compose exec aya-dev bash -lc 'cd /workspace/probe && actionlint -no-color .github/workflows/*.yml'
+# 预期：无输出、退出码 0。当前 5 个 workflow（agent-image / ci / control-center / e10 / image）全部通过
+```
+
+不想动运行中的容器时，也可起一次性容器验证：`docker run --rm aya-dev:ubuntu24.04-llvm23 actionlint --version`。
+
+回滚（镜像里不再带 actionlint）：把旧版 Dockerfile 另存为例如 `Dockerfile.legacy`，在 `.env` 写
+`AYA_DEV_DOCKERFILE=Dockerfile.legacy`，再 `docker compose build aya-dev`；删掉该行即切回。
+
+CI 注意：`.github/workflows/image.yml` 与 `agent-image.yml` 构建的是 `Dockerfile.ci` / `Dockerfile.agent`，
+**不构建**根 `Dockerfile`，所以 CI 不需要 `rhysd/actionlint` 镜像；但这两个 workflow 的 `paths` 含 `Dockerfile`，
+改根 Dockerfile 会触发它们各跑一遍。若将来在 CI 里构建 aya-dev，构建机必须先有 `rhysd/actionlint:latest`
+（能访问 Docker Hub 或预加载），arm64 构建机还需要对应平台的该镜像。
+
 ## 2. 构建与运行
 
 ```bash
