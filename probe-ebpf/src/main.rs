@@ -9,9 +9,10 @@ use aya_ebpf::{
     programs::XdpContext,
 };
 use probe_common::{
-    ACTION_PASS, AggKey, AggValue, CONFIG_VERSION, DEFAULT_WINDOW_NS, DIRECTION_INGRESS,
-    FAMILY_IPV4, ProbeConfig, STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_PACKETS_TOTAL,
-    STATS_SAMPLE_FAILED, SampleEvent, mask_src_prefix,
+    ACTION_BLOCK, ACTION_PASS, AggKey, AggValue, CONFIG_VERSION, DEFAULT_WINDOW_NS,
+    DIRECTION_INGRESS, Decision, FAMILY_IPV4, MatchFields, ProbeConfig, REASON_NONE, RULE_CAP,
+    RuleTable, STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED,
+    SampleEvent, evaluate, mask_src_prefix_into,
     parse::{Pkt, parse_ip},
 };
 
@@ -24,6 +25,16 @@ static SAMPLES: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 /// Data-path config, written once by userspace before attach.
 #[map]
 static CONFIG: Array<ProbeConfig> = Array::with_max_entries(1, 0);
+
+/// Double-buffered E6 rule tables, one slot per `config_generation & 1`.
+///
+/// Userspace writes the inactive slot, reads it back, then publishes the
+/// matching `ProbeConfig.config_generation`.  The data path takes the slot from
+/// the published generation and additionally checks `RuleTable::generation`,
+/// so a half-written table can never be used: it only downgrades to
+/// `default_action` and increments `STATS_CONFIG_MISSING`.
+#[map]
+static RULES: Array<RuleTable> = Array::with_max_entries(2, 0);
 
 /// Capacity of the per-CPU aggregation map.
 ///
@@ -115,6 +126,76 @@ fn stat_inc(index: u32) {
     }
 }
 
+/// Identity stub for the E6-c fragment-resolution stage.
+///
+/// The stub must stay `#[inline(always)]` and side-effect free; PR2 proves with
+/// `bpftool` instruction counts that it adds zero instructions.  E6-c will look
+/// up the first-fragment cache here and may rewrite `dst_port`; the aggregation
+/// key and the sample both take their destination port from `fields`, so a
+/// resolved port reaches both.
+///
+/// Takes `&mut MatchFields` instead of an owned round trip: the XDP program
+/// already sits on the 512-byte BPF stack limit (the PR1 build uses 472 of
+/// 512 bytes), and a by-value return adds a second 38-byte copy to the frame.
+#[inline(always)]
+fn frag_resolve(_fields: &mut MatchFields) {}
+
+/// Resolves the E6-a rule decision for one packet.
+///
+/// `config_generation == 0` is the bootstrap fast path and **must not touch the
+/// `RULES` map**: with generation 0 the data path behaves exactly like the
+/// pre-E6 build (zero extra lookups, always the default action).  A stale table
+/// (generation mismatch, e.g. a half-written update) only downgrades to
+/// `default_action` and increments `STATS_CONFIG_MISSING`; it never drops a
+/// packet and never skips aggregation.
+///
+/// Takes the two config fields by value instead of `&ProbeConfig`: the XDP
+/// program is at the 512-byte BPF stack limit, and materialising the whole
+/// `ProbeConfig` in memory for an address just to read two scalars costs a
+/// 32-byte frame slot.
+#[inline(always)]
+fn resolve_decision(generation: u32, default_action: u8, fields: &MatchFields) -> Decision {
+    let default = Decision {
+        action: default_action,
+        rule_id: 0,
+        reason: REASON_NONE,
+    };
+
+    if generation == 0 {
+        return default;
+    }
+
+    let slot = generation & 1;
+    let Some(table) = RULES.get(slot) else {
+        stat_inc(STATS_CONFIG_MISSING);
+        return default;
+    };
+    if table.generation != generation {
+        stat_inc(STATS_CONFIG_MISSING);
+        return default;
+    }
+
+    let n = (table.count as usize).min(RULE_CAP);
+    // SAFETY: `table.rules` is a `[RuleEntry; RULE_CAP]` embedded in a map value
+    // that stays alive for the duration of this call, and the slice length is
+    // the compile-time `RULE_CAP`, so every `rules[i]` is bounds-provable
+    // against a constant.
+    let rules = unsafe { core::slice::from_raw_parts(table.rules.as_ptr(), RULE_CAP) };
+    evaluate(rules, n, fields, default_action)
+}
+
+/// Identity stub for the E6-c stateful-policy stage.
+///
+/// Always called, including on the `config_generation == 0` path: later state
+/// policies must not depend on a rule table being installed.  Keeping the stub
+/// `#[inline(always)]` and identity makes it cost zero instructions today
+/// (verified with `bpftool` instruction counts in PR2); E6-c may override
+/// `decision.action`/`rule_id`/`reason` here.
+#[inline(always)]
+fn apply_policy_stage(decision: Decision, _fields: &MatchFields) -> Decision {
+    decision
+}
+
 /// Updates the per-CPU aggregate for one packet and returns `true` when this is
 /// the first packet for `(key, this CPU, this window)`, i.e. when a sample must
 /// be attempted.  A full `AGG` map increments `STATS_AGG_OVERFLOW` and skips
@@ -200,49 +281,74 @@ fn try_probe(ctx: XdpContext) -> u32 {
             FAMILY_IPV4 => config.ipv4_prefix_len,
             _ => config.ipv6_prefix_len,
         };
+        // Only the source port is not part of `MatchFields`; copying it out
+        // here lets the parsed packet struct die once `fields` is built, which
+        // keeps two 38-byte structs out of the 512-byte XDP stack frame.
+        let src_port = pkt.src_port;
 
-        // E6 hook: rule matching uses `default_action`, `rule_id` and `reason`
-        // here.  Train 0 only observes: action is always pass and ids are 0.
-        let action = ACTION_PASS;
-        let rule_id = 0u32;
-        let reason = 0u8;
-
-        let key = AggKey {
-            window_id,
-            rule_id,
-            direction: DIRECTION_INGRESS,
-            family: pkt.family,
-            src_prefix: mask_src_prefix(&pkt.src, prefix_len),
-            dst_addr: pkt.dst,
+        // The fragment stage runs outside the generation check: the aggregation
+        // key's port depends on it as well (E6-c will fill non-first-fragment
+        // ports from the first-fragment cache).
+        let mut fields = MatchFields {
+            src: pkt.src,
+            dst: pkt.dst,
             dst_port: pkt.dst_port,
+            family: pkt.family,
             protocol: pkt.protocol,
-            action,
-            reason,
+            flags: 0,
+            pad: 0,
+        };
+        frag_resolve(&mut fields);
+
+        let decision = resolve_decision(config.config_generation, config.default_action, &fields);
+        // E6-a is an identity; the stateful policy stage attaches here and runs
+        // on the generation==0 path too.
+        let decision = apply_policy_stage(decision, &fields);
+
+        let mut key = AggKey {
+            window_id,
+            rule_id: decision.rule_id,
+            direction: DIRECTION_INGRESS,
+            family: fields.family,
+            src_prefix: [0u8; 16],
+            dst_addr: fields.dst,
+            dst_port: fields.dst_port,
+            protocol: fields.protocol,
+            action: decision.action,
+            reason: decision.reason as u8,
             pad: [0; 5],
         };
+        // Written in place: the by-value `mask_src_prefix` result would keep a
+        // second 16-byte temporary in a frame that has no bytes to spare.
+        mask_src_prefix_into(&fields.src, prefix_len, &mut key.src_prefix);
 
         if aggregate(&key, ts_ns) {
             emit_sample(
                 SampleEvent {
                     ts_ns,
                     window_id,
-                    src_addr: pkt.src,
-                    dst_addr: pkt.dst,
-                    src_port: pkt.src_port,
-                    dst_port: pkt.dst_port,
-                    protocol: pkt.protocol,
-                    family: pkt.family,
-                    action,
-                    reason,
-                    rule_id,
+                    src_addr: fields.src,
+                    dst_addr: fields.dst,
+                    src_port,
+                    dst_port: fields.dst_port,
+                    protocol: fields.protocol,
+                    family: fields.family,
+                    action: decision.action,
+                    reason: decision.reason as u8,
+                    rule_id: decision.rule_id,
                     reserved: 0,
                 },
                 &key,
             );
         }
+
+        // Blocked packets are still aggregated and sampled above, so the drop
+        // remains observable in the counters and CSVs.
+        if decision.action == ACTION_BLOCK {
+            return xdp_action::XDP_DROP;
+        }
     }
 
-    // This observer must never alter forwarding behaviour.
     xdp_action::XDP_PASS
 }
 
