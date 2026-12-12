@@ -46,6 +46,7 @@ fn ms(value: u64) -> u64 {
 fn config(window_ms: u64, grace_ms: u64) -> ProbeConfig {
     ProbeConfig {
         version: CONFIG_VERSION,
+        config_generation: 0,
         window_ns: ms(window_ms),
         grace_ns: ms(grace_ms),
         ipv4_prefix_len: 24,

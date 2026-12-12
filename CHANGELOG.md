@@ -19,6 +19,7 @@
 - `.github/PULL_REQUEST_TEMPLATE.md`：自检清单 7 项、拆分理由、风险与回滚（本 PR）。
 - `.github/ISSUE_TEMPLATE/task.md` 与 `bug.md`：任务必填验收门（命令 + 期望输出），缺陷必填复现与环境（本 PR）。
 - agent 环境加固：容器内 worktree / 验证环（`bash -n` → shellcheck → actionlint → `kubectl exec` 对账）/ API 推分支三篇 runbook 与 `tools/gh-push-branch.sh`；CI 增 actionlint 与 git 依赖、`Dockerfile` 补工具链；`AGENTS.md` 写明「远程仓库操作先加载 `gh` skill，push 失败转容器 / `gh api`」（#30）。
+- `probe-common` 冻结 E6 规则执行 ABI（PR1）：`RuleEntry` 72 B、`RuleTable` 2312 B、`ProbeConfig.config_generation@4`、`CONFIG_VERSION` 1→2、`RULE_CAP`/`MAX_RULE_PORTS`/`REASON_*` 常量与纯函数 `evaluate()`；新增 U-ABI-07/08、U-RULE-01..11 布局与语义单测；内核未接线，`generation=0` 行为与之前逐字节一致（本 PR）。
 
 ### Changed
 

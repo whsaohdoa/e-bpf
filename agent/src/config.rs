@@ -312,6 +312,8 @@ fn to_probe_config(document: &pb::ConfigDocument) -> ProbeConfig {
         // The ABI version of `ProbeConfig`, not the config's own version: these
         // two numbers share a name and never carry the same value.
         version: CONFIG_VERSION,
+        // E6-a PR1: no per-generation tables are loaded yet.
+        config_generation: 0,
         window_ns: u64::from(document.window_ms) * 1_000_000,
         grace_ns: u64::from(document.grace_ms) * 1_000_000,
         // Ranges were checked above, so the narrowing cannot lose data.

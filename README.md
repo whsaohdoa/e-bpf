@@ -174,13 +174,53 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | | 24 `sample_dropped` | `u8` | 该键的样本预留失败过 |
 | | 25 `degraded` | `u8` | 预留（Train 0 恒 0） |
 | | 26 `pad` | `[u8;6]` | 恒 0 |
-| `ProbeConfig` | 0 `version` | `u32` | 配置布局校验值 `CONFIG_VERSION = 1`（**不是样本事件的版本号**） |
+| `ProbeConfig` | 0 `version` | `u32` | 配置布局校验值 `CONFIG_VERSION = 2`（**不是样本事件的版本号**）；版本 1 会被数据面拒绝 |
+| | 4 `config_generation` | `u32` | 按代生效配置的代号；0 = 无（规则表不装载），非 0 时须与 `RuleTable.generation` 精确相等，槽位 `& 1` |
 | | 8 `window_ns` | `u64` | 窗口宽度；0 触发内核回退 `DEFAULT_WINDOW_NS` |
 | | 16 `grace_ns` | `u64` | 窗口结束后的宽限期（用户态扫描使用） |
 | | 24 `ipv4_prefix_len` | `u8` | 0..=32 |
 | | 25 `ipv6_prefix_len` | `u8` | 0..=128 |
 | | 26 `default_action` | `u8` | 未匹配规则的默认动作（Train 0 恒 pass） |
 | | 27 `pad` | `[u8;5]` | 恒 0 |
+
+### `RuleEntry`（72 B）与 `RuleTable`（2312 B，E6-a PR1 冻结）
+
+E6-a 在 `probe-common` 冻结数据面规则 ABI 与纯函数 `evaluate()`。PR1 内核尚未读取规则表：
+`ProbeConfig.config_generation = 0`（bootstrap 恒为 0）时行为与之前逐字节一致，接线属 PR2。
+
+`RuleEntry` 逐字段：
+
+| offset | 字段 | 类型 | 说明 |
+|---:|---|---|---|
+| 0 | `rule_index` | `u32` | 1-based 规则身份，落 `AggKey.rule_id`；0 = 空槽 |
+| 4 | `priority` | `u32` | 1..=1000，仅诊断；匹配顺序是数组顺序（表按 priority 升序装载） |
+| 8 | `dst_port_count` | `u8` | `dst_ports` 有效个数 0..=8 |
+| 9 | `src_prefix_len` | `u8` | 0..=32/128；仅 `has_src_prefix=1` 时有效 |
+| 10 | `src_family` | `u8` | 前缀地址族 4/6，与 `family` 无关 |
+| 11 | `dst_family` | `u8` | 目的地址族 4/6；仅 `has_dst=1` 时有效 |
+| 12 | `action` | `u8` | `ACTION_PASS=0` / `ACTION_BLOCK=1` |
+| 13 | `has_src_prefix` | `u8` | 0 = 不限源，1 = 匹配 `src_prefix` |
+| 14 | `has_dst` | `u8` | 0 = 不限目的地址，1 = 匹配 `dst_addr` |
+| 15 | `state_mask` | `u8` | E6-a 恒 0 且不参与匹配；状态检测预留 |
+| 16 | `src_prefix` | `[u8;16]` | 已掩码网络序字节；IPv4 左对齐补 0 |
+| 32 | `dst_addr` | `[u8;16]` | 网络序原始字节；IPv4 左对齐补 0 |
+| 48 | `dst_ports` | `[u16;8]` | 网络序；`[dst_port_count..]` 恒 0 |
+| 64 | `family` | `u8` | 包地址族谓词：0 = 任意，4/6 精确匹配 |
+| 65 | `protocol` | `u8` | IANA 协议号谓词：0 = 任意，否则精确匹配 |
+| 66 | `pad` | `[u8;6]` | 恒 0 |
+
+`size_of == 72`、`align_of == 4`。
+
+`RuleTable` 是 `RULES[2]` 双缓冲的 map value：
+
+| offset | 字段 | 类型 | 说明 |
+|---:|---|---|---|
+| 0 | `generation` | `u32` | 须与 `ProbeConfig.config_generation` 精确相等才可用 |
+| 4 | `count` | `u32` | 有效规则数 0..=20；数据面夹取到 `RULE_CAP = 32` |
+| 8 | `rules` | `[RuleEntry; 32]` | 按 priority 升序；空槽全 0（`rule_index = 0`） |
+
+`size_of == 2312`、`align_of == 4`。L0 用例 `U-ABI-07/08`、`U-RULE-01..11` 钉死上述偏移与
+`evaluate()` 语义；`CONFIG_VERSION = 2` 表示 `ProbeConfig` 的 4..8 从填充变为 `config_generation`。
 
 ### 兼容政策（本阶段硬性约定）
 
@@ -608,8 +648,10 @@ ack，并把 `rules` 放进 `degraded_features`，让控制面和 Web 能看见�
 
 ## 已知限制
 
-- **无规则匹配（E6 未实现）**：`action` 恒为 `pass`、`rule_id = 0`、`reason = 0`，
-  不读 `default_action`，不做丢弃。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
+- **规则执行未接线（E6-a ABI 已冻结）**：数据面仍不执行规则——`action` 恒为 `pass`、`rule_id = 0`、
+  `reason = 0`，不读 `default_action`，不做丢弃；`RuleEntry`/`RuleTable`/`evaluate()` 与
+  `ProbeConfig.config_generation@4`（`CONFIG_VERSION = 2`）已在 PR1 冻结并有 L0 单测，内核读取与
+  apply 协议属 PR2（届时仅 `config_generation != 0` 才启用）。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
   聚合与样本上报（见上节），`control-center/` 的 `AgentControl` 六个方法已就绪（`Watch` 未实现）；
   E10 的特权 agent Pod 已在本地 k3d 实跑，E8-5 验收输出 `report_sample=33`；CI 的 L3 档在
   main 上亦已实跑 PASS（2026-12-09 核对，证据：`verification/REPORT-e8.md` §2.5）。`probe` 二进制本身仍然只写本地 CSV、不上报。
