@@ -323,18 +323,26 @@ pub fn evaluate(
     };
 
     // `limit <= rules.len()`, so indexing below never panics even when a caller
-    // passes an oversized `n`; the iterator keeps the loop bound at `limit`.
+    // passes an oversized `n`.
+    //
+    // The loop is written as an explicit index loop instead of
+    // `rules.iter().take(limit)`: with `take` the optimizer speculates the first
+    // field load of the element one past the end of a constant-length slice, and
+    // the BPF verifier then rejects the program with
+    // "invalid access to map value, value_size=2312 off=2312 size=4" (observed
+    // with `n == RULE_CAP`).  An index loop keeps the load behind the bound
+    // check, which is also what keeps the loop verifier-friendly.
     let limit = if n < rules.len() { n } else { rules.len() };
-    for rule in rules.iter().take(limit) {
-        if rule.rule_index == 0 {
-            continue;
-        }
-        if rule_matches(rule, fields) {
+    let mut i = 0;
+    while i < limit {
+        let rule = &rules[i];
+        if rule.rule_index != 0 && rule_matches(rule, fields) {
             decision.action = rule.action;
             decision.rule_id = rule.rule_index;
             decision.reason = REASON_RULE_MATCH;
             break;
         }
+        i += 1;
     }
 
     decision
@@ -394,19 +402,30 @@ fn rule_matches(rule: &RuleEntry, fields: &MatchFields) -> bool {
 /// instead of panicking; the data path must never fault.
 #[inline(always)]
 pub fn mask_src_prefix(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    mask_src_prefix_into(addr, prefix_len, &mut out);
+    out
+}
+
+/// In-place form of [`mask_src_prefix`], byte-for-byte equivalent.
+///
+/// The eBPF data path is at the 512-byte BPF stack frame limit, and assigning
+/// the returned `[u8; 16]` into a struct field keeps a second 16-byte temporary
+/// alive; callers that already own the destination write straight into it.
+#[inline(always)]
+pub fn mask_src_prefix_into(addr: &[u8; 16], prefix_len: u8, out: &mut [u8; 16]) {
     let bits = if prefix_len > 128 {
         128
     } else {
         prefix_len as usize
     };
-    let mut out = [0u8; 16];
     let mut i = 0;
     while i < 16 {
         let base = i * 8;
         if base >= bits {
-            break;
-        }
-        if base + 8 <= bits {
+            // `out` is caller-owned and may be dirty; the tail must be zero.
+            out[i] = 0;
+        } else if base + 8 <= bits {
             out[i] = addr[i];
         } else {
             let keep = bits - base; // 1..=7
@@ -415,7 +434,6 @@ pub fn mask_src_prefix(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
         }
         i += 1;
     }
-    out
 }
 
 impl AggKey {
@@ -458,6 +476,11 @@ unsafe impl aya::Pod for AggKey {}
 unsafe impl aya::Pod for AggValue {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for ProbeConfig {}
+// The rule table is a map value in the linked ABI from PR2 on (userspace opens
+// it as `Array::<_, RuleTable>`), so it carries the same promise: `#[repr(C)]`,
+// `Copy`, pointer-free, integer/byte-array fields only.
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for RuleTable {}
 
 #[cfg(test)]
 mod tests {
