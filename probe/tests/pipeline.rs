@@ -1461,13 +1461,8 @@ fn p17_blocked_rows_carry_action_and_rule_id() -> Result<()> {
     let path = std::env::temp_dir().join(format!("probe-p17-{}.csv", std::process::id()));
     let _ = std::fs::remove_file(&path);
     {
-        let mut sink = probe::sink::AggCsvSink::create(
-            &path,
-            "test0",
-            false,
-            harness.config,
-            finished.clock,
-        )?;
+        let mut sink =
+            probe::sink::AggCsvSink::create(&path, "test0", false, harness.config, finished.clock)?;
         sink.write_rows(&finished.aggs)?;
         sink.flush()?;
     }
