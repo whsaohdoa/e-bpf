@@ -29,8 +29,8 @@ use probe::{
     sink::{AggSink, Event, ReportSample, SampleSink, Sink},
 };
 use probe_common::{
-    ACTION_PASS, AggKey, AggValue, CONFIG_VERSION, DIRECTION_INGRESS, FAMILY_IPV4, FAMILY_IPV6,
-    ProbeConfig, SampleEvent,
+    ACTION_BLOCK, ACTION_PASS, AggKey, AggValue, CONFIG_VERSION, DIRECTION_INGRESS, FAMILY_IPV4,
+    FAMILY_IPV6, ProbeConfig, SampleEvent,
 };
 
 /// Wall clock paired with monotonic 0 in [`Harness::new`]; the absolute value is
@@ -1405,5 +1405,189 @@ fn e8_1_disabled_sample_port_receives_nothing() -> Result<()> {
 
     assert!(written.lock().unwrap().is_empty());
     assert_eq!(csv.events().len(), 1, "the CSV sample is still written");
+    Ok(())
+}
+
+/// E6-a L2 (P-17): a rule hit is not a rendering special case — the blocked
+/// row keeps the fixed 16-column aggregate CSV line, shows `action=block` plus
+/// the `rule_id` the data plane reported, and the very same five-tuple that
+/// passed stays a second `action=pass, rule_id=0` row.
+#[test]
+fn p17_blocked_rows_carry_action_and_rule_id() -> Result<()> {
+    let mut harness = Harness::new(config(10, 1));
+    let window_ns = harness.config.window_ns;
+    let src = ipv4(10, 99, 0, 2);
+    let dst = ipv4(10, 99, 0, 1);
+
+    let mut blocked = sample(ms(1), window_ns, src, dst, 443, 6);
+    blocked.action = ACTION_BLOCK;
+    blocked.rule_id = 1;
+    harness.raw(record_of(&blocked));
+    harness.kernel.insert(
+        AggKey::from_sample(&blocked, &harness.config),
+        slot(3, ms(1), ms(2)),
+    );
+
+    let passed = sample(ms(1), window_ns, src, dst, 443, 6);
+    harness.raw(record_of(&passed));
+    harness.kernel.insert(
+        AggKey::from_sample(&passed, &harness.config),
+        slot(2, ms(1), ms(1)),
+    );
+
+    let finished = harness.finish()?;
+    assert_eq!(
+        finished.aggs.len(),
+        2,
+        "the action is part of the aggregation key: {finished:?}"
+    );
+    let blocked_row = finished
+        .aggs
+        .iter()
+        .find(|row| row.key.action == ACTION_BLOCK)
+        .expect("the blocked row");
+    let passed_row = finished
+        .aggs
+        .iter()
+        .find(|row| row.key.action == ACTION_PASS)
+        .expect("the passed row");
+    assert_eq!(blocked_row.key.rule_id, 1);
+    assert_eq!(blocked_row.count, 3);
+    assert_eq!(passed_row.key.rule_id, 0);
+    assert_eq!(passed_row.count, 2);
+
+    // One real CSV line through the shipped backend, so the assertion is about
+    // the rendered text and not only about the struct.
+    let path = std::env::temp_dir().join(format!("probe-p17-{}.csv", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut sink =
+            probe::sink::AggCsvSink::create(&path, "test0", false, harness.config, finished.clock)?;
+        sink.write_rows(&finished.aggs)?;
+        sink.flush()?;
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let _ = std::fs::remove_file(&path);
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some(probe::sink::AggCsvSink::HEADER));
+    let rows: Vec<&str> = lines.collect();
+    assert_eq!(rows.len(), 2, "one line per key: {rows:?}");
+    for line in &rows {
+        assert_eq!(
+            line.split(',').count(),
+            16,
+            "the 16-column schema is fixed: {line}"
+        );
+    }
+    assert!(
+        rows.iter().any(|line| line.contains(",block,1,")),
+        "blocked line: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|line| line.contains(",pass,0,")),
+        "passed line: {rows:?}"
+    );
+    Ok(())
+}
+
+/// E6-a L2 (P-18): `Probe::apply_config` writes the rule table, then flushes the
+/// open windows, and only then swaps `CONFIG` (and with it the generation).
+/// This test pins the observable half of that order at the session boundary:
+/// the window that was open before the swap is written with the width it was
+/// bucketed under, and the swap afterwards neither rewrites nor loses it.
+#[test]
+fn p18_apply_flushes_before_generation_swap() -> Result<()> {
+    const OLD_WINDOW: u64 = 10;
+    const NEW_WINDOW: u64 = 4;
+    let mut harness = Harness::new(config(OLD_WINDOW, 1));
+
+    let first = sample(
+        ms(1),
+        harness.config.window_ns,
+        ipv4(10, 99, 0, 2),
+        ipv4(10, 99, 0, 1),
+        443,
+        6,
+    );
+    harness.raw(record_of(&first));
+    harness.kernel.insert(
+        AggKey::from_sample(&first, &harness.config),
+        slot(1, ms(1), ms(1)),
+    );
+
+    let mut next_config = config(NEW_WINDOW, 1);
+    next_config.config_generation = 1;
+    let late = sample(
+        ms(6),
+        next_config.window_ns,
+        ipv4(10, 99, 0, 2),
+        ipv4(10, 99, 0, 1),
+        8443,
+        6,
+    );
+    let source = harness.source.clone();
+
+    {
+        let mut session = harness.session();
+        session.drain_ring();
+        // Step 5 of `apply_config`: the open window is flushed while the old
+        // configuration still applies.
+        session.flush_pending()?;
+        assert_eq!(harness.aggs().len(), 1, "the old window is written now");
+
+        // Steps 6-8: `CONFIG` is written and read back; the session then sees
+        // the new configuration, so the traffic after the swap is bucketed with
+        // the new window width.
+        session.set_config(next_config);
+        harness.kernel.insert(
+            AggKey::from_sample(&late, &next_config),
+            slot(1, ms(6), ms(6)),
+        );
+        source.push(record_of(&late));
+        session.drain_ring();
+        session.flush_pending()?;
+    }
+
+    let finished = harness.finish()?;
+    let rows = finished.aggs;
+    assert_eq!(rows.len(), 2, "one row per flow: {rows:?}");
+    let base_ms = (CLOCK_UNIX_NS / 1_000_000) as u64;
+
+    let old_row = rows
+        .iter()
+        .find(|row| row.key.dst_port == 443u16.to_be())
+        .expect("the row of the old configuration");
+    assert_eq!(old_row.window_id, 0);
+    assert_eq!(old_row.count, 1);
+    assert_eq!(
+        old_row.key.protocol, 6,
+        "the blocked/passed key keeps its protocol"
+    );
+    let old_end = finished
+        .clock
+        .window_end_ms(old_row.window_id, ms(OLD_WINDOW));
+    let new_end = finished
+        .clock
+        .window_end_ms(old_row.window_id, ms(NEW_WINDOW));
+    assert_eq!(
+        old_end,
+        base_ms + OLD_WINDOW,
+        "the early flush keeps the old window width"
+    );
+    assert_ne!(
+        old_end, new_end,
+        "the new width would end the window earlier"
+    );
+
+    let new_row = rows
+        .iter()
+        .find(|row| row.key.dst_port == 8443u16.to_be())
+        .expect("the row of the new configuration");
+    assert_eq!(new_row.window_id, 1, "6ms is window 1 under 4ms windows");
+    assert_eq!(new_row.count, 1);
+    assert_eq!(
+        finished.summary.stats.agg_records, 0,
+        "the shutdown has nothing left to write: the early flush already did"
+    );
     Ok(())
 }

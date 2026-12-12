@@ -208,7 +208,7 @@ cargo xtask bpf                           # 只编译 eBPF 目标（1 min 快速
 表中 `U-WIN-01`、`U-WM-01`、`U-FMT-01/02`、`U-PORT-01`、`U-CLOCK-01` 仍是计划项，
 尚无同名测试（窗口与渲染语义目前由 L2 的 P-01..P-16 及守卫覆盖）；其余行已落地。
 
-### 5.2 L1 契约（计划 14 条；S3 已落地 3 条 `C-SCHEMA-01..03`，`csv_schema.rs` 已建，`cli.rs` 随 S4 的 driver）
+### 5.2 L1 契约（计划 14 条；S3 已落地 3 条 `C-SCHEMA-01..03`，E6-a PR2 新增 4 条 `C-RULE-01..04`，`csv_schema.rs` 已建，`cli.rs` 随 S4 的 driver）
 
 | id | 场景 | 断言 | 覆盖 |
 |---|---|---|---|
@@ -226,12 +226,19 @@ cargo xtask bpf                           # 只编译 eBPF 目标（1 min 快速
 | C-DOC-01 | README 的 CLI 参数表 ⊆ `Opt` 且默认值一致 | 表解析 + 逐项比对 | A11 |
 | C-DOC-02 | README 的 CSV 列名与 `sink.rs` 常量一致 | 字符串相等 | A11 |
 | C-EXIT-01 | 正常 SIGINT 退出码 0；写盘失败退出码非 0 | exit code | A15 |
+| C-RULE-01 | agent 规则契约：`dst_ports` 9 个（超 `MAX_RULE_PORTS`） | 配置被拒：ack `REJECTED` + `config.invalid_document`，不 apply | A10 |
+| C-RULE-02 | 20 条规则正常下发（`agent/tests/rules.rs`） | ack `APPLIED`、`degraded_features` 为空、capability `rules_execution=true` | A10 |
+| C-RULE-03 | `enabled=false` 留洞 + priority 顺序 | 禁用规则占下标但不执行，其余按 priority 升序生效（`rule_index` 与下标一致） | A10 |
+| C-RULE-04 | 连续多次 apply | `config_generation` 每次单调递增，数据面按 generation 选表 | A10 |
 
 `C-SCHEMA-01..03` 直接驱动 `CsvSink`/`AggCsvSink`（真实写盘）而不启动 `probe` 进程：
 启动进程需要 eBPF 与 root，违反"新测试在无 root、无内核 host 上可跑"。CLI 进程级契约
 （`C-CLI-*`、`C-STATS-*`、`C-DOC-*`、`C-EXIT-01`）等 S4 的无 BPF driver 落地后再补。
 
-### 5.3 L2 进程内管线（19 条，**本方案的收益核心**）
+`C-RULE-01..04` 位于 `agent/tests/rules.rs`，走 agent 契约层（`ConfigDocument` → apply → ack），
+同样无 root、无内核，随 `cargo xtask test --layer all` 执行。
+
+### 5.3 L2 进程内管线（21 条，**本方案的收益核心**）
 
 驱动方式：
 
@@ -261,11 +268,13 @@ let (samples, aggs, stats) = h.finish();   // 归一化后可做 insta 快照
 | P-14 | 时钟：负偏移（启动晚于窗口起点） | `window_start_ms` 可早于启动时间，跨度恒等 | A6 |
 | P-15 | 极端时长：`window_ms=1`、`grace_ms=0` | 无除零、无同窗口重复上报 | A6 |
 | P-16 | `Σcount == 注入包数` 的不变式（脚本化序列；S2 用确定性序列，未引 proptest） | 守恒 | A4 A5 |
+| P-17 | `p17_blocked_rows_carry_action_and_rule_id`：同五元组一条 pass、一条 block（E6-a PR2） | 聚合 CSV 两行；命中行文本 `action=block,rule_id=1`、未命中 `action=pass,rule_id=0`；16 列表头/列数不变 | A10 |
+| P-18 | `p18_apply_flushes_before_generation_swap`：注入时钟 + 假 `AggStore`（E6-a PR2） | 旧窗口按**旧** `window_ns` 先 flush 落盘，随后 `set_config` 才切到新宽度（design §5.2 步骤 5→6；真内核侧顺序由 E-08 覆盖） | A10 |
 
-L2 实际共 19 条：P-01..P-16 之外还有 3 条守卫（窗口时间戳渲染、IPv6 family、
+L2 实际共 21 条：P-01..P-18 之外还有 3 条守卫（窗口时间戳渲染、IPv6 family、
 BLOCK 键的 16 列 schema），全部毫秒级、不加载 eBPF。
 
-### 5.4 L3 真机 e2e（7 条，全 Rust；S4 已落地）
+### 5.4 L3 真机 e2e（8 条，全 Rust；S4 已落地，E6-a PR2 新增 E-08）
 
 | id | 场景 | 断言 | 覆盖 |
 |---|---|---|---|
@@ -273,9 +282,10 @@ BLOCK 键的 16 列 schema），全部毫秒级、不加载 eBPF。
 | E-02 | IPv4 定帧 100 包（AF_PACKET，单窗口 200 ms） | `Σcount=100`、`packets_total=100`、无 late/malformed | A2 A4 |
 | E-03 | 帧矩阵端到端（`index.tsv` 全量） | 每帧对应 CSV 行的 family/地址/端口/proto 与 fixture 期望一致 | A12 新增 |
 | E-04 | SIGTERM 未关闭窗口 | partial 行 + stats 完整 + flush 成功 | A7 |
-| E-05 | `CONFIG` 版本被改成不可识别值后发包 | `STATS_CONFIG_MISSING` 累加、**仍 XDP_PASS、count 正常** | A13 新增 |
+| E-05 | `CONFIG` 版本被改成不可识别值后发包 | `STATS_CONFIG_MISSING` 累加、**仍 XDP_PASS、count 正常**；E6-a 起另断言 `CONFIG.version != 2` 时所有聚合行仍 `action=pass`、`rule_id=0` | A13 新增 |
 | E-06 | `small-maps` 特性构建（AGG=1024）+ 1100 个不同 key | `agg_overflow>0`、已接受 key 的 count 守恒、无丢包 | A13 新增 |
 | E-07 | 双端并发 `--append`（veth 两端各一 probe） | 一份 CSV 两种 iface、行数守恒、无交错损坏 | A8 |
+| E-08 | 规则拦截（E6-a PR2）：bootstrap `generation=0` attach 后 `apply_config(gen=1, 1 条 priority=1/ACTION_BLOCK/dst_ports=[8080])`；`case_e08_rule_block`（`probe/tests/e2e.rs`），`cargo xtask e2e --case e08` | (a) 发往 8080 的帧在接收端 0 包；(b) 聚合 CSV 出现 `action=block, rule_id=1, count=N` 行；(c) 未命中流量仍 `action=pass, rule_id=0`；(d) `STATS[CONFIG_MISSING]` 不增长 | A10 |
 
 ### 5.5 L4 长稳 / 性能 / 抖动（5 条，nightly）
 

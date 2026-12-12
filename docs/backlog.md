@@ -20,7 +20,7 @@
 
 | ID | 来源文件:行 | 一句话内容 | 状态 | 证据 | 备注 |
 |---|---|---|---|---|---|
-| E6 | `docs/Train0-Plan-6x1.md:57`；`probe/README.md:541` | eBPF 规则数组匹配、优先级、默认策略 | 未开始 | `action` 恒 `pass`、`rule_id=0` | 规则形状已冻结，只差执行；P0-B，issue #31，计划拆 3 个 PR |
+| E6 | `docs/Train0-Plan-6x1.md:57`；`probe/README.md` 已知限制 E6 行 | eBPF 规则数组匹配、优先级、默认策略 | 进行中（E6-a 已完成，PR2） | E6-a PR2：内核按 `config_generation` 选 `RULES[2]` 双缓冲表执行规则，命中 `BLOCK` 即 `XDP_DROP` 但仍聚合/采样（聚合 CSV 落 `action=block, rule_id=1-based`），`generation=0` 与旧行为逐字节一致；agent 真实下发并 ack `rules_execution=true`；证据 L1 `agent/tests/rules.rs`（C-RULE-01..04）、L2 规则行、L3 `E-08`（`probe/tests/e2e.rs` `case_e08_rule_block`）、`verification/TEST-PLAN.md` §5.2–5.4 | P0-B，issue #31，拆 3 个 PR：PR1 ABI 冻结 #38 已合并、PR2 执行（本 PR，E6-a）、余 E6-b（`default_action`）/E6-c（端口规则对非首分片/ICMP）/E-09（热更新） |
 | S1-3 | `docs/Train0-Plan-6x1.md:429` | 登录/会话/JWT、RBAC3、SoD | 未开始 | `control-center/README.md:120` | W2 计划项，已滑到 W3；report 查询出口不在这里，见 S2-6/S2-7 行 |
 | E1/E3/E5 | `control-center/README.md:133`；`docs/Train0-Plan-6x1.md:36` | 6 个负向用例自动化 | 未开始 | 仅有 `/api/machines` 一条形状断言 | 依赖 S1-3 |
 | T4.2 复跑 | `control-center/docs/plan-control-plane-impl.md:340` | 对已归档的 T4.1–T4.2 做实机复跑并记录 P95 | 待核实 | `control-center/scripts/smoke.sh:96-106`；`control-center/app/src/test/java/dev/train0/cc/control/PollingLatencyTest.java:96-99` | 原 T4.1–T4.2 行已归档；需要 compose 环境，数值回填 `docs/STATUS.md` §3/§6 |

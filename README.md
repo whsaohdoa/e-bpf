@@ -79,7 +79,9 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
    `DEFAULT_WINDOW_NS = 10 s`，前缀长度越界则 clamp，并累加
    `STATS[STATS_CONFIG_MISSING]`；**绝不因为配置问题丢包**。
 5. **聚合**：构造 `AggKey`（源前缀按 CONFIG 里对应 family 的长度掩码，`direction`
-   恒为 `DIRECTION_INGRESS = 1`，`action = pass`，`rule_id = 0`，`reason = 0`），
+   恒为 `DIRECTION_INGRESS = 1`；`action`/`rule_id`/`reason` 来自规则判决——命中 BLOCK 规则为
+   `block`/1-based `rule_id`/`1`，命中 PASS 规则为 `pass`/1-based `rule_id`/`1`，
+   未命中或 `config_generation = 0` 时为 `pass`/`0`/`0`），
    在 per-CPU `AGG` 哈希表里 `count += 1` 并更新 `first_seen`/`last_seen`。
    `count` 从 0 变成 1 的那个包就是“本 CPU、本窗口、该键的首包”。
 6. **样本**：仅首包尝试 `SAMPLES.reserve::<SampleEvent>()` 写一条恰好 64 B 的记录；
@@ -135,9 +137,9 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | 50 | `dst_port` | `u16` | 网络序；同上 |
 | 52 | `protocol` | `u8` | IPv4 protocol / IPv6 base header 的 Next Header |
 | 53 | `family` | `u8` | 4 = IPv4，6 = IPv6 |
-| 54 | `action` | `u8` | 本阶段恒 `ACTION_PASS = 0`（E6 预留） |
-| 55 | `reason` | `u8` | 本阶段恒 0（E6 预留） |
-| 56 | `rule_id` | `u32` | 本阶段恒 0（E6 预留） |
+| 54 | `action` | `u8` | 规则判决动作：`ACTION_PASS = 0` / `ACTION_BLOCK = 1`；`config_generation = 0` 时恒 0 |
+| 55 | `reason` | `u8` | `REASON_NONE = 0` / `REASON_RULE_MATCH = 1`；`config_generation = 0` 时恒 0 |
+| 56 | `rule_id` | `u32` | 命中规则的 1-based 下标；未命中或 `config_generation = 0` 时 0 |
 | 60 | `reserved` | `u32` | 恒 0 |
 
 `size_of == 64`、`align_of == 8`。**结构中不存在版本字段**，也没有对应的版本常量。
@@ -147,15 +149,15 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | offset | 字段 | 类型 | 说明 |
 |---:|---|---|---|
 | 0 | `window_id` | `u64` | 窗口索引 |
-| 8 | `rule_id` | `u32` | 本阶段恒 0 |
+| 8 | `rule_id` | `u32` | 命中规则的 1-based 下标；未命中或 `config_generation = 0` 时 0 |
 | 12 | `direction` | `u8` | `DIRECTION_INGRESS = 1` |
 | 13 | `family` | `u8` | 4 / 6 |
 | 14 | `src_prefix` | `[u8;16]` | 已按前缀长度掩码；IPv4 左对齐 |
 | 30 | `dst_addr` | `[u8;16]` | 目的地址原始字节 |
 | 46 | `dst_port` | `u16` | 网络序；0 表示 ICMP/无端口 |
 | 48 | `protocol` | `u8` | IPv4 protocol / IPv6 Next Header |
-| 49 | `action` | `u8` | 本阶段恒 0 = pass |
-| 50 | `reason` | `u8` | 本阶段恒 0 |
+| 49 | `action` | `u8` | `0` = pass，`1` = block（规则判决） |
+| 50 | `reason` | `u8` | `0` = 无原因，`1` = 规则命中 |
 | 51 | `pad` | `[u8;5]` | 显式补齐，恒 0 |
 
 `size_of == 56`、`align_of == 8`。**字段顺序是有意调整过的**：把 `rule_id` 放在
@@ -185,8 +187,10 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 
 ### `RuleEntry`（72 B）与 `RuleTable`（2312 B，E6-a PR1 冻结）
 
-E6-a 在 `probe-common` 冻结数据面规则 ABI 与纯函数 `evaluate()`。PR1 内核尚未读取规则表：
-`ProbeConfig.config_generation = 0`（bootstrap 恒为 0）时行为与之前逐字节一致，接线属 PR2。
+E6-a 在 `probe-common` 冻结数据面规则 ABI 与纯函数 `evaluate()`。PR1 冻结 ABI、PR2 完成内核
+接线：数据面按 `ProbeConfig.config_generation` 选 `RULES[2]` 双缓冲表，只有表的 `generation`
+与之精确相等且非 0 时才执行规则；`config_generation = 0`（bootstrap/无规则）时行为与之前
+逐字节一致——0 次额外 lookup、恒 `XDP_PASS`。
 
 `RuleEntry` 逐字段：
 
@@ -355,8 +359,8 @@ window_start_ms,window_end_ms,iface,direction,src_prefix,dst_addr,dst_port,proto
 - `src_prefix`：CIDR 文本，例如 `10.99.0.0/24`、`fd00:99::/64`；前缀长度来自回读的
   `ProbeConfig`。
 - `dst_addr`：目的地址（IPv4 点分十进制 / IPv6 压缩格式）。
-- `action`：文本 `pass` / `block`；本阶段恒为 `pass`。
-- `rule_id`：本阶段恒 `0`（E6 预留）。
+- `action`：文本 `pass` / `block`；命中 BLOCK 规则的行为 `block`（包被 `XDP_DROP`，但仍聚合/采样），其余为 `pass`。
+- `rule_id`：命中规则的 1-based 下标（`0` = 未命中或 `config_generation = 0`）。
 - `count`：该窗口内该键的包数，跨 CPU 求和。
 - `first_seen_ms` / `last_seen_ms`：窗口内最早/最晚包的时间，跨 CPU 取 min/max。
 - `sample_dropped`：该键是否发生过样本预留失败（0/1，跨 CPU 取或）。
@@ -485,11 +489,11 @@ sudo cargo run -p agent --bin probe-agent -- --iface lo \
 第二条命令启动约一秒后打印出 ack 行：
 
 ```
-INFO  agent::agent_loop] applied config version 1 (1 rules, 1 degraded)
+INFO  agent::agent_loop] applied config version 1 (1 rules, generation 1)
 INFO  agent::agent_loop] acked config version 1 as Applied (recorded: true)
 ```
 
-`1 degraded` 就是 L2：`rules` 收下但不执行。要发新版本，用 admin 端口（下面这条把
+`generation 1` 表示规则已写入内核双缓冲规则表并被执行（agent 声明 `rules_execution=true`，不再降级）。要发新版本，用 admin 端口（下面这条把
 `grace_ms` 从 2000 改成 2001，所以字节和 sha256 都变了，agent 必须真的下载并应用）：
 
 ```bash
@@ -625,21 +629,22 @@ spool**（不进 deadletter），UNKNOWN 3 次才 deadletter。`truncated` 覆�
 
 | # | 限制 | 影响 |
 | --- | --- | --- |
-| L1 | 数据面恒放行，没有 XDP drop 路径 | 实际行为是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 |
-| L2 | `rules` 不在 agent 执行 | 带规则的配置只能降级应用，ack 里必须出现 `degraded_features:["rules"]` |
+| L1 | 默认放行（fail-open），没有 fail-closed 路径；XDP drop 只来自命中 BLOCK 规则（E6-a） | 默认行为仍是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 |
+| L2 | 规则已执行（E6-a）；`default_action` 只接受 `PASS`（E6-b），端口规则对非首分片/ICMP 不生效（E6-c） | 带 `rules` 的配置由数据面真实拦截；只有 `rules_execution=false` 的旧 agent 才降级 |
 | L3 | `window_id` 高 24 位是 boot epoch、低位是单调窗口号（E8-4） | 宿主重启回零已由 boot epoch 解决；跨 boot 的窗口不合并、已上报历史不回改；`epoch.json` 丢失且离线时 fail-closed 不启动 |
 | L4 | 真控制面的 `Watch` 返回 `UNIMPLEMENTED` | 配置生效延迟退化为心跳间隔（落后 1s / 追平 5s）；推送路径只在 stub 上被测过 |
 | L5 | 单一 CA、无吊销列表 | 吊销只靠 `control.agent.status`，不校验 CRL/OCSP；证书轮换不做 |
 | L6 | 无发布 API 的端到端链路 | G1 只能以 stub 为基准测「推送/心跳 → 拉取 → 校验 → ack」，不是计划 :30 的「发布 API 200 → ack」 |
 
-`rules` 的形状在 proto 里已经冻结（契约 §4），但 Train 0 不执行它：agent 把文档存下来、照样
-ack，并把 `rules` 放进 `degraded_features`，让控制面和 Web 能看见「已应用、规则未生效」——
-显式降级，而不是假装拦住了。
+`rules` 的形状在 proto 里已经冻结（契约 §4），E6-a PR2 起 agent 真实下发规则并在 ack 里声明
+`rules_execution=true`：文档里的 `rules` 写进内核双缓冲规则表并执行，命中 BLOCK 的包走
+`XDP_DROP`，仍照常聚合/采样（聚合 CSV 落 `action=block`）；`generation=0`（bootstrap/无规则）
+与旧行为逐字节一致。
 
 ### 与数据面老功能的关系
 
-- 判决仍然是 `XDP_PASS`：`probe-agent` 与 `probe` 都不丢包，控制面下发的 `rules` 也不改变
-  这一点（L1）。
+- 默认判决仍是 `XDP_PASS`：`probe-agent` 与 `probe` 在无规则/`generation=0` 时不丢包；E6-a 起
+  命中 `BLOCK` 规则的包被 `XDP_DROP`（L1/L2）。
 - `--out` / `--agg-out` 那两份 CSV 仍然只有 `probe` 二进制写。`probe-agent` 默认不写 CSV，
   给了 `--csv-dir DIR` 才写 `DIR/packets.csv` 与 `DIR/aggregates.csv`（同样的 7/16 列、
   追加模式）；**CSV 与上报可同时启用**（E8-1 起 `TeeAggSink` 把同一窗口同时喂给 CSV 与上报）。
@@ -648,10 +653,12 @@ ack，并把 `rules` 放进 `degraded_features`，让控制面和 Web 能看见�
 
 ## 已知限制
 
-- **规则执行未接线（E6-a ABI 已冻结）**：数据面仍不执行规则——`action` 恒为 `pass`、`rule_id = 0`、
-  `reason = 0`，不读 `default_action`，不做丢弃；`RuleEntry`/`RuleTable`/`evaluate()` 与
-  `ProbeConfig.config_generation@4`（`CONFIG_VERSION = 2`）已在 PR1 冻结并有 L0 单测，内核读取与
-  apply 协议属 PR2（届时仅 `config_generation != 0` 才启用）。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
+- **规则已执行（E6-a）**：数据面按 `ProbeConfig.config_generation` 选 `RULES[2]` 双缓冲表执行规则——
+  命中 `BLOCK` 规则时包被 `XDP_DROP`，但仍聚合/采样，聚合 CSV 出现 `action=block, rule_id=1-based`；
+  未命中或 `config_generation = 0`（bootstrap/无规则）时 `action=pass, rule_id=0`，行为与 PR1 前逐字节
+  一致（0 次额外 lookup、恒 `XDP_PASS`）。agent 真实下发规则并在 ack 里声明 `rules_execution=true`。
+  已知限制：`default_action` 仍只接受 `PASS`（E6-b）；端口规则对非首分片/ICMP 不生效（E6-c）；
+  规则热更新属后续 PR（E-09）。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
   聚合与样本上报（见上节），`control-center/` 的 `AgentControl` 六个方法已就绪（`Watch` 未实现）；
   E10 的特权 agent Pod 已在本地 k3d 实跑，E8-5 验收输出 `report_sample=33`；CI 的 L3 档在
   main 上亦已实跑 PASS（2026-12-09 核对，证据：`verification/REPORT-e8.md` §2.5）。`probe` 二进制本身仍然只写本地 CSV、不上报。

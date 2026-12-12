@@ -180,15 +180,26 @@ impl AttachedProbe {
 }
 
 impl ConfigApply for AttachedProbe {
-    fn apply(&mut self, cfg: &ProbeConfig) -> Result<ProbeConfig, ApplyFailure> {
+    fn apply(
+        &mut self,
+        cfg: &ProbeConfig,
+        rules: &[probe_common::RuleEntry],
+    ) -> Result<ProbeConfig, ApplyFailure> {
         // The probe writes CONFIG, reads it back, flushes the rows that were
         // bucketed with the old width and only then swaps the configuration.
         // A failure means the data path keeps the previous configuration: there
         // is no fallback to defaults (contract §5.3).
         let applied = self
             .probe
-            .apply_config(*cfg)
+            .apply_config(*cfg, rules)
             .map_err(|error| ApplyFailure::write_config_failed(format!("{error:#}")))?;
+        if !rules.is_empty() {
+            log::info!(
+                "installed {} rule(s) with config generation {}",
+                rules.len(),
+                applied.config_generation
+            );
+        }
         self.window = OpenWindowTracker::new(&applied, self.probe.kernel_counters().packets_total);
         self.state = pb::ConfigState::Applied;
         Ok(applied)

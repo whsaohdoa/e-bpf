@@ -1,4 +1,4 @@
-//! Harness shared by the privileged e2e cases (E-01..E-07, TEST-PLAN §5.4).
+//! Harness shared by the privileged e2e cases (E-01..E-08, TEST-PLAN §5.4).
 //!
 //! Every case gets its own veth pair and its own artifact directory under
 //! `target/e2e/<case>/`, so the cases are independent and `cargo xtask e2e -j 4`
@@ -166,6 +166,24 @@ pub fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 /// Waits until the aggregate CSV holds rows that `ready` accepts.
 pub fn wait_aggs(path: &Path, ready: impl Fn(&[AggRow]) -> bool) -> Vec<AggRow> {
     wait_for(&format!("aggregate rows in {}", path.display()), || {
+        let rows = try_aggs(path)?;
+        ready(&rows).then_some(rows)
+    })
+}
+
+/// [`wait_aggs`] for a probe the caller owns in-process (E-08).
+///
+/// The subprocess cases let the probe's own event loop scan `AGG`; an
+/// in-process case has to call `drain`/`tick` itself, so this variant runs
+/// `pump` before each re-read of the CSV.  The waiting logic is the same, which
+/// keeps both kinds of case free of fixed sleeps.
+pub fn wait_aggs_pumping(
+    path: &Path,
+    mut pump: impl FnMut(),
+    ready: impl Fn(&[AggRow]) -> bool,
+) -> Vec<AggRow> {
+    wait_for(&format!("aggregate rows in {}", path.display()), || {
+        pump();
         let rows = try_aggs(path)?;
         ready(&rows).then_some(rows)
     })

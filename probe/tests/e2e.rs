@@ -1,11 +1,11 @@
-//! Privileged end-to-end cases E-01..E-07 (TEST-PLAN §5.4).
+//! Privileged end-to-end cases E-01..E-08 (TEST-PLAN §5.4).
 //!
 //! These cases need root, an XDP-capable kernel and the ability to create veth
 //! pairs, so they are `#[ignore]`d: a plain `cargo test` never picks them up and
 //! the unprivileged L0–L2 gates stay unchanged.  Run them with
 //!
 //! ```text
-//! cargo xtask e2e              # all seven cases, two build passes, -j 4
+//! cargo xtask e2e              # all eight cases, two build passes, -j 4
 //! cargo xtask e2e --case e03   # one case
 //! ```
 //!
@@ -15,13 +15,19 @@
 
 mod e2e_support;
 
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::{collections::BTreeSet, fs, io, net::UdpSocket, path::Path};
 
 use e2e_support::{
-    Env, STEP_TIMEOUT, count_for, log_text, total_count, wait_aggs, wait_for, wait_samples,
-    wait_window_start,
+    Env, STEP_TIMEOUT, count_for, log_text, total_count, wait_aggs, wait_aggs_pumping, wait_for,
+    wait_samples, wait_window_start,
 };
-use probe_common::STATS_CONFIG_MISSING;
+use probe::{
+    driver::{Probe, ProbeOptions, wall_clock},
+    sink::{NullSampleSink, SampleSink, SinkKind},
+};
+use probe_common::{
+    ACTION_BLOCK, ACTION_PASS, CONFIG_VERSION, ProbeConfig, RuleEntry, STATS_CONFIG_MISSING,
+};
 use probe_testkit::{frames::FrameSpec, net};
 
 /// Aggregation window used by the cases that compare CSV rows: short enough to
@@ -360,13 +366,13 @@ fn case_e05_unusable_config_falls_back() {
     // hash-like maps) and the probe never pins its maps, so the reachable failure
     // is an *unusable* `CONFIG`: the version no longer matches `CONFIG_VERSION`,
     // which is the same fallback the data path takes for a missing map.
-    // Layout (probe-common/src/lib.rs, `ProbeConfig`): version u32 @0, pad @4,
-    // window_ns u64 @8, grace_ns u64 @16, ipv4 u8 @24, ipv6 u8 @25, action @26,
-    // pad [u8; 5] @27 — 32 bytes in total.
+    // Layout (probe-common/src/lib.rs, `ProbeConfig`): version u32 @0,
+    // config_generation u32 @4, window_ns u64 @8, grace_ns u64 @16, ipv4 u8 @24,
+    // ipv6 u8 @25, action @26, pad [u8; 5] @27 — 32 bytes in total.
     let window_ns = WINDOW_MS * NANOS_PER_MS;
     let mut config = Vec::with_capacity(32);
     config.extend_from_slice(&0u32.to_le_bytes()); // version 0 != CONFIG_VERSION
-    config.extend_from_slice(&0u32.to_le_bytes()); // padding
+    config.extend_from_slice(&0u32.to_le_bytes()); // config_generation 0: no rules
     config.extend_from_slice(&window_ns.to_le_bytes());
     config.extend_from_slice(&window_ns.to_le_bytes()); // grace_ns
     config.extend_from_slice(&[24, 64, 0]); // prefix lengths, default action pass
@@ -401,7 +407,16 @@ fn case_e05_unusable_config_falls_back() {
         "every frame must count as CONFIG_MISSING, saw {missing}"
     );
     // The fallback is transparent: the packets still aggregate normally.
-    assert_eq!(total_count(&env.aggs()), 10);
+    // Design §9 also fixes the verdict: an unusable `CONFIG` keeps the data path
+    // on `XDP_PASS`, so every row is a `pass` row of the default action and no
+    // rule id is ever attributed.
+    let rows = env.aggs();
+    assert_eq!(total_count(&rows), 10);
+    assert!(
+        rows.iter()
+            .all(|row| row.action == "pass" && row.rule_id == 0),
+        "an unusable CONFIG must fall back to XDP_PASS: {rows:#?}"
+    );
 }
 
 #[test]
@@ -534,6 +549,191 @@ fn case_e07_two_probes_share_one_csv() {
     assert_csv_shape(&aggregates, 16);
 }
 
+/// E-08: one blocked rule, driven from inside the test process.
+///
+/// Unlike E-01..E-07 this case never spawns `probe`: the CLI deliberately does
+/// not expose rules (design §6), so a rule can only be published through
+/// [`probe::driver::Probe::apply_config`].  The test therefore owns the probe,
+/// drives the pipeline's `tick` itself and keeps a real receiver on the probe
+/// side, which turns "the rule blocked the flow" into an observable fact
+/// instead of a CSV claim.
+#[test]
+#[ignore = "privileged: run with `cargo xtask e2e`"]
+fn case_e08_rule_block() {
+    let env = Env::new("e08");
+    let iface = env.pair.probe_iface().to_owned();
+    let window_ns = WINDOW_MS * NANOS_PER_MS;
+
+    // The fixtures are addressed to 10.0.0.2, so the probe side must own that
+    // address before a *passed* frame can reach a receiver socket.  Without it
+    // the stack would discard every frame after XDP and "the receiver saw
+    // nothing" would no longer be evidence that the rule blocked anything.
+    net::ip(&["addr", "add", "10.0.0.2/24", "dev", &iface]).unwrap();
+
+    // Receivers on the probe side: 8080 is the flow the rule blocks, 53 is the
+    // control flow it must leave alone (the port the fixture already carries).
+    let blocked_rx = UdpSocket::bind(("0.0.0.0", BLOCKED_PORT)).unwrap();
+    let pass_rx = UdpSocket::bind(("0.0.0.0", PASS_PORT)).unwrap();
+    blocked_rx.set_nonblocking(true).unwrap();
+    pass_rx.set_nonblocking(true).unwrap();
+
+    // `Probe::attach` wants a tokio runtime for the optional aya-log pump; the
+    // test has no event loop of its own, so it enters a current-thread runtime
+    // for that context and drives `tick` by hand.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("e08: build tokio runtime");
+    let _guard = runtime.enter();
+
+    let clock = wall_clock().unwrap();
+    let options = ProbeOptions {
+        iface: iface.clone(),
+        sink: SinkKind::Csv,
+        out: env.samples_csv(),
+        agg_out: env.aggregates_csv(),
+        append: false,
+        flush_ms: 10,
+        scan_ms: 10,
+        clock: Some(clock),
+    };
+    // Bootstrap: generation 0 is the reserved "no rule table yet" handshake the
+    // probe binary performs at startup (`app.rs::validate`).
+    let bootstrap = probe_config(0, window_ns);
+    let sink = options.create_sink().unwrap();
+    let agg_sink = options.create_agg_sink(bootstrap, clock).unwrap();
+    let sample_sink: Box<dyn SampleSink + Send> = Box::new(NullSampleSink);
+
+    let mut probe = Probe::attach(&options, bootstrap, sink, agg_sink, sample_sink)
+        .unwrap_or_else(|err| panic!("e08: attach: {err:#}"));
+    assert_eq!(
+        probe.config().config_generation,
+        0,
+        "the bootstrap configuration never installs rules"
+    );
+    assert!(
+        net::xdp_prog_id(&iface).unwrap().is_some(),
+        "the case probe must be attached"
+    );
+
+    // Publish generation 1: block every frame whose UDP destination port is 8080.
+    let rule = RuleEntry {
+        rule_index: 1,
+        priority: 1,
+        dst_port_count: 1,
+        dst_ports: [BLOCKED_PORT.to_be(), 0, 0, 0, 0, 0, 0, 0],
+        action: ACTION_BLOCK,
+        ..RuleEntry::default()
+    };
+    let readback = probe
+        .apply_config(probe_config(1, window_ns), std::slice::from_ref(&rule))
+        .unwrap_or_else(|err| panic!("e08: apply_config: {err:#}"));
+    assert_eq!(
+        readback.config_generation, 1,
+        "the kernel must publish generation 1"
+    );
+    assert_eq!(readback.window_ns, window_ns);
+    assert_eq!(probe.config().config_generation, 1);
+
+    let sender = env.sender();
+    // The fixtures carry an all-zero IPv4 header checksum: the XDP data path
+    // never looks at it, but the kernel's IPv4 receive path rejects such a
+    // header (`InCsumErrors`) before it can reach a socket.  E-08 is the one case
+    // that hands frames to the real stack, so it repairs the header first.
+    let pass_frame = with_valid_ipv4_checksum(&addressed_to_probe(&env.frame("ipv4_udp.bin")));
+    let blocked_frame = with_valid_ipv4_checksum(&addressed_to_probe(&with_udp_dst_port(
+        &env.frame("ipv4_udp.bin"),
+        BLOCKED_PORT,
+    )));
+
+    // Control burst first: an unmatched frame must still be delivered, which is
+    // what makes the blocked burst's zero the rule's doing and not the
+    // receiver's or the fixture's.
+    assert_eq!(sender.send_repeat(&pass_frame, BURST).unwrap(), BURST);
+    let mut delivered = 0usize;
+    let delivered = wait_for("the control burst on the probe-side receiver", || {
+        delivered += drain_udp(&pass_rx);
+        (delivered >= BURST).then_some(delivered)
+    });
+    assert_eq!(delivered, BURST, "the control burst must be delivered once");
+
+    assert_eq!(sender.send_repeat(&blocked_frame, BURST).unwrap(), BURST);
+    // `packets_total` counts every parsed packet, dropped ones included
+    // (design §5.3), so it proves the data path ran the rule on the whole burst.
+    let parsed = wait_for("the kernel to parse the blocked burst", || {
+        let counters = probe.kernel_counters();
+        (counters.packets_total >= (BURST * 2) as u64).then_some(counters.packets_total)
+    });
+    assert_eq!(parsed, (BURST * 2) as u64);
+    assert_eq!(
+        probe.kernel_counters().config_missing,
+        0,
+        "a valid generation 1 CONFIG must never count as missing"
+    );
+
+    // Drive the pipeline until both windows are closed and on disk.
+    let rows = wait_aggs_pumping(
+        &env.aggregates_csv(),
+        || {
+            probe
+                .tick(net::monotonic_ns())
+                .unwrap_or_else(|err| panic!("e08: tick: {err:#}"));
+        },
+        |rows| total_count(rows) >= (BURST * 2) as u64,
+    );
+
+    // The receiver side: the blocked flow produced no packets at all, and the
+    // control burst was not duplicated.
+    assert_eq!(
+        drain_udp(&blocked_rx),
+        0,
+        "the receiver saw frames the rule blocked"
+    );
+    assert_eq!(
+        drain_udp(&pass_rx),
+        0,
+        "the control burst must arrive exactly once"
+    );
+
+    let blocked_count: u64 = rows
+        .iter()
+        .filter(|row| row.action == "block")
+        .map(|row| row.count)
+        .sum();
+    assert_eq!(blocked_count, BURST as u64, "blocked rows: {rows:#?}");
+    assert!(
+        rows.iter()
+            .filter(|row| row.action == "block")
+            .all(|row| row.rule_id == 1 && row.dst_port == BLOCKED_PORT && row.window_complete),
+        "every blocked row is rule 1 on port 8080 and complete: {rows:#?}"
+    );
+
+    let pass_count: u64 = rows
+        .iter()
+        .filter(|row| row.action == "pass")
+        .map(|row| row.count)
+        .sum();
+    assert_eq!(pass_count, BURST as u64, "passed rows: {rows:#?}");
+    assert!(
+        rows.iter()
+            .filter(|row| row.action == "pass")
+            .all(|row| row.rule_id == 0 && row.dst_port == PASS_PORT),
+        "unmatched traffic stays on the default pass action: {rows:#?}"
+    );
+
+    let summary = probe
+        .shutdown()
+        .unwrap_or_else(|err| panic!("e08: shutdown: {err:#}"));
+    assert_eq!(summary.kernel.packets_total, (BURST * 2) as u64);
+    assert_eq!(summary.kernel.config_missing, 0);
+
+    probe.detach();
+    assert!(
+        net::xdp_prog_id(&iface).unwrap().is_none(),
+        "detach must remove the program"
+    );
+}
+
 /// Rewrites the UDP destination port of an IPv4 frame.
 ///
 /// The data path never validates checksums (`probe-common/src/parse.rs` treats
@@ -574,4 +774,79 @@ fn assert_csv_shape(path: &Path, columns: usize) {
             index + 1
         );
     }
+}
+
+/// UDP destination port the E-08 rule blocks.
+const BLOCKED_PORT: u16 = 8080;
+
+/// UDP destination port the E-08 rule must leave alone: the fixture's own port.
+const PASS_PORT: u16 = 53;
+
+/// Frames per burst in E-08; small enough that a receive buffer can never be the
+/// reason a frame is missing.
+const BURST: usize = 10;
+
+/// The configuration `app.rs::validate` builds at startup, with the generation
+/// as the only variable: 0 is the bootstrap handshake, above 0 a published rule
+/// set.
+///
+/// `grace_ns` equals `window_ns` like every other case, so a window closes one
+/// window width after it ends.
+fn probe_config(config_generation: u32, window_ns: u64) -> ProbeConfig {
+    ProbeConfig {
+        version: CONFIG_VERSION,
+        config_generation,
+        window_ns,
+        grace_ns: window_ns,
+        ipv4_prefix_len: 24,
+        ipv6_prefix_len: 64,
+        default_action: ACTION_PASS,
+        pad: [0; 5],
+    }
+}
+
+/// Reads every datagram a non-blocking receiver has queued and returns the
+/// count.  Draining inside the `wait_for` predicate is what keeps E-08
+/// event-driven: the frame's arrival, not a sleep, ends the wait.
+fn drain_udp(socket: &UdpSocket) -> usize {
+    let mut buf = [0u8; 2048];
+    let mut read = 0;
+    while socket.recv(&mut buf).is_ok() {
+        read += 1;
+    }
+    read
+}
+
+/// Returns the frame with its Ethernet addresses pointing at the probe port.
+///
+/// The fixtures are crafted for the egress direction (probe interface as
+/// source), which is what the counters care about; E-08 is the only case that
+/// lets a passed frame continue into the real stack, and the kernel's L2 layer
+/// drops a frame whose destination is not the receiving port's MAC.
+fn addressed_to_probe(frame: &[u8]) -> Vec<u8> {
+    let mut frame = frame.to_vec();
+    frame[..6].copy_from_slice(&net::PROBE_SIDE_MAC);
+    frame[6..12].copy_from_slice(&net::SENDER_SIDE_MAC);
+    frame
+}
+
+/// Returns the frame with a correct IPv4 header checksum.
+///
+/// The fixtures leave the checksum at zero because the data path never validates
+/// it; the kernel's own IPv4 receive path does (`InCsumErrors`), so a frame has
+/// to be repaired before it is expected to reach a UDP receiver.
+fn with_valid_ipv4_checksum(frame: &[u8]) -> Vec<u8> {
+    let mut frame = frame.to_vec();
+    let ihl = usize::from(frame[ETH_HEADER_LEN] & 0x0f) * 4;
+    let checksum = ETH_HEADER_LEN + 10;
+    frame[checksum..checksum + 2].copy_from_slice(&[0, 0]);
+    let mut sum = 0u32;
+    for word in (ETH_HEADER_LEN..ETH_HEADER_LEN + ihl).step_by(2) {
+        sum += u32::from(u16::from_be_bytes([frame[word], frame[word + 1]]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    frame[checksum..checksum + 2].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    frame
 }

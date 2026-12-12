@@ -6,18 +6,25 @@
 //! sides must name the same error code. Every check therefore returns
 //! immediately, and a document that violates two rules reports the earlier one.
 //!
-//! Train 0 can apply window and prefix configuration but not rules; §6.3 calls
-//! that a *degraded accept*: the config is installed, `["rules"]` is reported
-//! back, and the data path keeps running its current behaviour (fail-open, see
-//! contract §10 L1).
+//! E6-a executes rules: every `enabled` rule is mirrored into the frozen ABI
+//! ([`RuleEntry`]) and installed together with the config, so a document that
+//! carries rules is applied and acknowledged as `APPLIED` with no degraded
+//! feature (E6-a plan §3.2-§3.4).
 
 use std::{collections::HashSet, error::Error, fmt};
 
-use probe_common::{CONFIG_VERSION, ProbeConfig};
+use probe_common::{
+    ACTION_BLOCK, ACTION_PASS, CONFIG_VERSION, FAMILY_IPV4, FAMILY_IPV6, MAX_RULE_PORTS,
+    ProbeConfig, RuleEntry,
+};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
-use crate::{cidr::parse_cidr, error::AckErrorCode, pb};
+use crate::{
+    cidr::{Cidr, parse_cidr},
+    error::AckErrorCode,
+    pb,
+};
 
 /// `AckConfigRequest.error_detail` is limited to 512 characters.
 const DETAIL_MAX_CHARS: usize = 512;
@@ -63,13 +70,17 @@ impl Error for Rejection {}
 #[derive(Debug, Clone)]
 pub struct ValidatedConfig {
     /// What the data path will install. `version` is the ABI version, not the
-    /// envelope's config version.
+    /// envelope's config version, and `config_generation` is 0 here: the apply
+    /// orchestration stamps the monotonic generation right before the write
+    /// (E6-a plan §3.3).
     pub probe_config: ProbeConfig,
+    /// The enabled rules in ascending priority order, already mapped to the
+    /// frozen ABI. `rule_index` keeps the document's 1-based position, so a
+    /// disabled rule leaves a hole instead of shifting its neighbours.
+    pub rules: Vec<RuleEntry>,
     /// The decoded document, kept for callers that need the original text
     /// fields (prefix lengths are already in `probe_config`).
     pub document: pb::ConfigDocument,
-    /// Features accepted but not applicable in Train 0; `["rules"]` or empty.
-    pub degraded: Vec<&'static str>,
     /// Number of rules in the document, for the ack's diagnostics.
     pub rule_count: usize,
 }
@@ -151,16 +162,14 @@ pub fn validate(
     }
 
     let rule_count = document.rules.len();
-    let degraded = if rule_count == 0 {
-        Vec::new()
-    } else {
-        vec!["rules"]
-    };
+    // The generation is assigned by the apply orchestration, not here: this is
+    // the mapping every caller sees, with 0 meaning "not installed yet".
+    let (probe_config, rules) = to_data_plane(&document, 0);
 
     Ok(ValidatedConfig {
-        probe_config: to_probe_config(&document),
+        probe_config,
+        rules,
         document,
-        degraded,
         rule_count,
     })
 }
@@ -234,6 +243,14 @@ fn check_document(document: &pb::ConfigDocument, envelope_schema: u32) -> Result
             )));
         }
         check_match(index, rule)?;
+        // `action` is `PASS` or `BLOCK` (contract §6.2). The ABI mapping is
+        // explicit, so an unknown value must never reach it.
+        if pb::Action::try_from(rule.action).is_err() {
+            return Err(invalid(format!(
+                "rules[{index}] action {} is not a known Action value",
+                rule.action
+            )));
+        }
     }
 
     Ok(())
@@ -295,6 +312,13 @@ fn check_match(index: usize, rule: &pb::Rule) -> Result<(), Rejection> {
             ))
         })?;
     }
+    if rule_match.dst_ports.len() > MAX_RULE_PORTS {
+        return Err(invalid(format!(
+            "rules[{index}] match.dst_ports has {} ports, exceeding the limit of \
+             {MAX_RULE_PORTS}",
+            rule_match.dst_ports.len()
+        )));
+    }
     for port in &rule_match.dst_ports {
         if !(1..=65_535).contains(port) {
             return Err(invalid(format!(
@@ -306,14 +330,31 @@ fn check_match(index: usize, rule: &pb::Rule) -> Result<(), Rejection> {
     Ok(())
 }
 
+/// Converts a validated document into the two things the data path installs:
+/// the config and the rule table that belongs to it (E6-a plan §3.3).
+///
+/// `config_generation` is owned by the apply orchestration
+/// ([`crate::agent_loop::AgentLoop`]): it starts at 1 for the first apply, is
+/// never 0 (0 marks the bootstrap configuration) and moves forward on every
+/// apply, independent of how many rules the document carries. The rule table
+/// and `ProbeConfig::config_generation` are therefore always written as a pair.
+pub fn to_data_plane(
+    document: &pb::ConfigDocument,
+    config_generation: u32,
+) -> (ProbeConfig, Vec<RuleEntry>) {
+    (
+        to_probe_config(document, config_generation),
+        to_rule_entries(document),
+    )
+}
+
 /// Converts a validated document into the data path's config.
-fn to_probe_config(document: &pb::ConfigDocument) -> ProbeConfig {
+fn to_probe_config(document: &pb::ConfigDocument, config_generation: u32) -> ProbeConfig {
     ProbeConfig {
         // The ABI version of `ProbeConfig`, not the config's own version: these
         // two numbers share a name and never carry the same value.
         version: CONFIG_VERSION,
-        // E6-a PR1: no per-generation tables are loaded yet.
-        config_generation: 0,
+        config_generation,
         window_ns: u64::from(document.window_ms) * 1_000_000,
         grace_ns: u64::from(document.grace_ms) * 1_000_000,
         // Ranges were checked above, so the narrowing cannot lose data.
@@ -321,6 +362,135 @@ fn to_probe_config(document: &pb::ConfigDocument) -> ProbeConfig {
         ipv6_prefix_len: document.src_prefix_v6 as u8,
         default_action: pb::DefaultAction::Pass as u8,
         pad: [0; 5],
+    }
+}
+
+/// Maps every `enabled` rule to its ABI entry, in ascending priority order.
+///
+/// Disabled rules are skipped but keep their document position: `rule_index`
+/// is the document's 1-based field, so the surviving entries may have holes
+/// (contract §6.2: a disabled rule still occupies its index). The sort is
+/// stable, so equal priorities (rejected by validation) would still keep
+/// document order instead of becoming input-order dependent.
+fn to_rule_entries(document: &pb::ConfigDocument) -> Vec<RuleEntry> {
+    let mut entries: Vec<RuleEntry> = document
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .map(rule_entry)
+        .collect();
+    entries.sort_by_key(|entry| entry.priority);
+    entries
+}
+
+/// One rule, mirrored into the frozen E6 ABI (`probe-common`, 72 bytes).
+fn rule_entry(rule: &pb::Rule) -> RuleEntry {
+    let mut entry = RuleEntry {
+        rule_index: rule.rule_index,
+        priority: rule.priority,
+        action: action_of(rule.action),
+        // `state_mask` is reserved for later stateful policies and `pad` is
+        // always 0; `RuleEntry::default()` is exactly that all-zero layout.
+        ..RuleEntry::default()
+    };
+
+    let Some(rule_match) = rule.r#match.as_ref() else {
+        // An absent `match` means "any" (contract §6.2): family/protocol 0 and
+        // the address flags 0 is the ABI form of that.
+        return entry;
+    };
+    entry.family = family_of(rule_match.family);
+    entry.protocol = protocol_of(rule_match.protocol);
+
+    if let Some(text) = rule_match.src_prefix.as_deref() {
+        // Validation parsed this text already (§6.2), so the parse result is the
+        // single source of the bytes, family and length.
+        if let Ok(cidr) = parse_cidr(text) {
+            entry.has_src_prefix = 1;
+            entry.src_family = cidr.family;
+            entry.src_prefix_len = cidr.prefix_len;
+            entry.src_prefix = mask_prefix(&cidr);
+        }
+    }
+    if let Some(cidr) = rule_match
+        .dst_addr
+        .as_deref()
+        .and_then(|text| parse_cidr(text).ok())
+    {
+        // §6.2: a single address, matched exactly; the ABI stores the
+        // address only, so its /32 or /128 length is implicit.
+        entry.has_dst = 1;
+        entry.dst_family = cidr.family;
+        entry.dst_addr = cidr.addr;
+    }
+
+    // The count was bounded by `MAX_RULE_PORTS` in `check_match`, so the
+    // narrowing and the `take` both cover every port.
+    let count = rule_match.dst_ports.len().min(MAX_RULE_PORTS);
+    entry.dst_port_count = count as u8;
+    for (slot, port) in entry
+        .dst_ports
+        .iter_mut()
+        .zip(rule_match.dst_ports.iter().take(count))
+    {
+        // The ABI stores destination ports in network byte order.
+        *slot = (*port as u16).to_be();
+    }
+
+    entry
+}
+
+/// Masks the host bits off a parsed prefix.
+///
+/// `evaluate` compares with `src_prefix_len` anyway, but storing the canonical
+/// (masked) form keeps the table readable and matches what the document claims.
+fn mask_prefix(cidr: &Cidr) -> [u8; 16] {
+    let mut addr = cidr.addr;
+    let mut bits = cidr.prefix_len;
+    for byte in &mut addr {
+        if bits >= 8 {
+            bits -= 8;
+        } else if bits == 0 {
+            *byte = 0;
+        } else {
+            *byte &= 0xff << (8 - bits);
+            bits = 0;
+        }
+    }
+    addr
+}
+
+/// `pb::Family` → the ABI's `FAMILY_*` values, written out explicitly.
+///
+/// The proto mirrors the ABI today, but the mapping is spelled out so a proto
+/// renumbering can never silently change what the data path matches.
+fn family_of(value: i32) -> u8 {
+    match pb::Family::try_from(value) {
+        Ok(pb::Family::Ipv4) => FAMILY_IPV4,
+        Ok(pb::Family::Ipv6) => FAMILY_IPV6,
+        // `ANY`, plus unknown values that validation already rejected.
+        _ => 0,
+    }
+}
+
+/// `pb::L4Protocol` → the IANA protocol number used by the ABI (contract §4.3).
+fn protocol_of(value: i32) -> u8 {
+    match pb::L4Protocol::try_from(value) {
+        Ok(pb::L4Protocol::Icmp) => 1,
+        Ok(pb::L4Protocol::Tcp) => 6,
+        Ok(pb::L4Protocol::Udp) => 17,
+        Ok(pb::L4Protocol::Icmpv6) => 58,
+        // `ANY`, plus unknown values that validation already rejected.
+        _ => 0,
+    }
+}
+
+/// `pb::Action` → `ACTION_PASS` / `ACTION_BLOCK`.
+fn action_of(value: i32) -> u8 {
+    match pb::Action::try_from(value) {
+        Ok(pb::Action::Block) => ACTION_BLOCK,
+        // PASS is the fail-safe default; unknown values never reach here.
+        _ => ACTION_PASS,
     }
 }
 
@@ -341,7 +511,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use probe_common::FAMILY_IPV6;
+    use probe_common::{ACTION_BLOCK, FAMILY_IPV4, FAMILY_IPV6, MAX_RULE_PORTS};
 
     use super::*;
     use crate::test_util::{bytes_to_hex, hex_to_bytes};
@@ -426,7 +596,7 @@ mod tests {
 
         let validated = validate(&envelope(1, 1, bytes), 0, SUPPORTED).expect("doc A is valid");
         assert_eq!(validated.rule_count, 0);
-        assert!(validated.degraded.is_empty());
+        assert!(validated.rules.is_empty());
         assert_eq!(validated.probe_config.version, CONFIG_VERSION);
         assert_eq!(
             validated.probe_config.window_ns,
@@ -457,16 +627,39 @@ mod tests {
     }
 
     #[test]
-    fn doc_b_matches_contract_hash_and_is_degraded() {
+    fn doc_b_matches_contract_hash_and_maps_its_rule() {
         let bytes = hex_to_bytes(DOC_B);
         assert_eq!(bytes.len(), 63, "doc B is a 63-byte document");
         assert_eq!(bytes_to_hex(&Sha256::digest(&bytes)), DOC_B_SHA);
 
         let validated = validate(&envelope(1, 1, bytes), 0, SUPPORTED).expect("doc B is valid");
         assert_eq!(validated.rule_count, 1);
-        assert_eq!(validated.degraded, vec!["rules"]);
         assert_eq!(validated.document.rules[0].rule_id, "r-8080");
         assert_eq!(validated.document.rules[0].priority, 10);
+
+        // The vector's only rule is IPv4/TCP, 10.0.1.0/24 → 10.0.2.5:8080,
+        // BLOCK, priority 10, index 1; the ABI entry must carry exactly that.
+        let entry = validated.rules[0];
+        assert_eq!(entry.rule_index, 1);
+        assert_eq!(entry.priority, 10);
+        assert_eq!(entry.family, FAMILY_IPV4);
+        assert_eq!(entry.protocol, 6, "TCP is IANA 6");
+        assert_eq!(entry.action, ACTION_BLOCK);
+        assert_eq!(entry.has_src_prefix, 1);
+        assert_eq!(entry.src_family, FAMILY_IPV4);
+        assert_eq!(entry.src_prefix_len, 24);
+        assert_eq!(&entry.src_prefix[..4], &[10, 0, 1, 0]);
+        assert!(entry.src_prefix[4..].iter().all(|byte| *byte == 0));
+        assert_eq!(entry.has_dst, 1);
+        assert_eq!(entry.dst_family, FAMILY_IPV4);
+        assert_eq!(&entry.dst_addr[..4], &[10, 0, 2, 5]);
+        assert_eq!(entry.dst_port_count, 1);
+        assert_eq!(entry.dst_ports[0], 8080u16.to_be());
+        assert!(entry.dst_ports[1..].iter().all(|port| *port == 0));
+        // Reserved for later slices.
+        assert_eq!(entry.state_mask, 0);
+        assert_eq!(entry.pad, [0; 6]);
+
         assert_eq!(validated.probe_config.version, CONFIG_VERSION);
         assert_eq!(validated.probe_config.window_ns, 10_000_000_000);
         assert_eq!(validated.probe_config.default_action, 0);
@@ -625,7 +818,7 @@ mod tests {
         document.rules = (1..=MAX_RULES as u32).map(rule).collect();
         let validated = assert_accepted(&document);
         assert_eq!(validated.rule_count, MAX_RULES);
-        assert_eq!(validated.degraded, vec!["rules"]);
+        assert_eq!(validated.rules.len(), MAX_RULES);
 
         let mut document = base_document();
         document.rules = (1..=MAX_RULES as u32 + 1).map(rule).collect();
@@ -769,7 +962,14 @@ mod tests {
         let mut document = base_document();
         document.rules = vec![rule(1)];
         document.rules[0].r#match = None;
-        assert_eq!(assert_accepted(&document).rule_count, 1);
+        let validated = assert_accepted(&document);
+        assert_eq!(validated.rule_count, 1);
+        // "Any" is the all-zero predicate; nothing was inferred from the text.
+        let entry = validated.rules[0];
+        assert_eq!(entry.family, 0);
+        assert_eq!(entry.protocol, 0);
+        assert_eq!(entry.has_src_prefix, 0);
+        assert_eq!(entry.has_dst, 0);
     }
 
     #[test]
@@ -784,19 +984,161 @@ mod tests {
     }
 
     #[test]
-    fn rules_are_degraded_but_accepted() {
+    fn rules_are_accepted_and_mapped_to_the_abi() {
         let mut document = base_document();
         document.rules = vec![rule(1)];
         let validated = assert_accepted(&document);
-        assert_eq!(validated.degraded, vec!["rules"]);
         assert_eq!(validated.rule_count, 1);
+        assert_eq!(validated.rules.len(), 1, "the rule reaches the data path");
+        assert_eq!(validated.rules[0].rule_index, 1);
         assert_eq!(validated.probe_config.version, CONFIG_VERSION);
-        // The document is returned intact: degradation is a reporting decision,
-        // not a rewrite of what the control plane published.
+        // The document is returned intact: mapping is not a rewrite of what the
+        // control plane published.
         assert_eq!(validated.document.rules.len(), 1);
 
         document.rules.clear();
-        assert!(assert_accepted(&document).degraded.is_empty());
+        assert!(assert_accepted(&document).rules.is_empty());
+    }
+
+    #[test]
+    fn rule_entries_are_sorted_by_priority_and_keep_document_indexes() {
+        let mut document = base_document();
+        // Priorities 30/10/20/40 in document order, with index 2 disabled, so
+        // the ABI order is 3, 1, 4 — index 2 is a hole, not a shift.
+        let mut first = rule(1);
+        first.priority = 30;
+        let mut second = rule(2);
+        second.priority = 10;
+        second.enabled = false;
+        let mut third = rule(3);
+        third.priority = 20;
+        let mut fourth = rule(4);
+        fourth.priority = 40;
+        document.rules = vec![first, second, third, fourth];
+
+        let validated = assert_accepted(&document);
+        assert_eq!(validated.rule_count, 4, "disabled rules still count");
+        let indexes: Vec<u32> = validated
+            .rules
+            .iter()
+            .map(|entry| entry.rule_index)
+            .collect();
+        assert_eq!(indexes, vec![3, 1, 4], "priority order, document indexes");
+        let priorities: Vec<u32> = validated.rules.iter().map(|entry| entry.priority).collect();
+        assert_eq!(priorities, vec![20, 30, 40]);
+    }
+
+    #[test]
+    fn family_protocol_and_action_are_mapped_explicitly() {
+        // Expected values come from the ABI constants, not from the proto
+        // numbering, so a proto renumbering cannot slip through unnoticed.
+        for (family, expected) in [
+            (pb::Family::Any, 0u8),
+            (pb::Family::Ipv4, FAMILY_IPV4),
+            (pb::Family::Ipv6, FAMILY_IPV6),
+        ] {
+            let mut document = base_document();
+            document.rules = vec![rule(1)];
+            document.rules[0].r#match.as_mut().expect("match").family = family as i32;
+            assert_eq!(assert_accepted(&document).rules[0].family, expected);
+        }
+        for (protocol, expected) in [
+            (pb::L4Protocol::Any, 0u8),
+            (pb::L4Protocol::Icmp, 1),
+            (pb::L4Protocol::Tcp, 6),
+            (pb::L4Protocol::Udp, 17),
+            (pb::L4Protocol::Icmpv6, 58),
+        ] {
+            let mut document = base_document();
+            document.rules = vec![rule(1)];
+            document.rules[0].r#match.as_mut().expect("match").protocol = protocol as i32;
+            assert_eq!(assert_accepted(&document).rules[0].protocol, expected);
+        }
+        for (action, expected) in [
+            (pb::Action::Pass, ACTION_PASS),
+            (pb::Action::Block, ACTION_BLOCK),
+        ] {
+            let mut document = base_document();
+            document.rules = vec![rule(1)];
+            document.rules[0].action = action as i32;
+            assert_eq!(assert_accepted(&document).rules[0].action, expected);
+        }
+
+        // An unknown action value is rejected, never mapped to something else.
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        document.rules[0].action = 7;
+        let rejection = assert_invalid(&document);
+        assert!(rejection.detail.contains("rules[0]"), "{rejection}");
+    }
+
+    #[test]
+    fn dst_ports_are_mapped_network_order_and_limited_to_eight() {
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        document.rules[0].r#match.as_mut().expect("match").dst_ports =
+            (1..=MAX_RULE_PORTS as u32).collect();
+        let entry = assert_accepted(&document).rules[0];
+        assert_eq!(entry.dst_port_count, MAX_RULE_PORTS as u8);
+        assert_eq!(entry.dst_ports[0], 1u16.to_be());
+        assert_eq!(entry.dst_ports[7], 8u16.to_be());
+
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        document.rules[0].r#match.as_mut().expect("match").dst_ports =
+            (1..=MAX_RULE_PORTS as u32 + 1).collect();
+        let rejection = assert_invalid(&document);
+        assert!(
+            rejection.detail.contains("rules[0]") && rejection.detail.contains("dst_ports"),
+            "{rejection}"
+        );
+    }
+
+    #[test]
+    fn host_bits_are_masked_in_the_source_prefix() {
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        document.rules[0]
+            .r#match
+            .as_mut()
+            .expect("match")
+            .src_prefix = Some("10.0.1.7/24".to_owned());
+        let entry = assert_accepted(&document).rules[0];
+        assert_eq!(entry.src_prefix_len, 24);
+        assert_eq!(&entry.src_prefix[..4], &[10, 0, 1, 0]);
+
+        // IPv6 /64: only the first eight bytes survive the mask.
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        document.rules[0]
+            .r#match
+            .as_mut()
+            .expect("match")
+            .src_prefix = Some("fd00:99::beef/64".to_owned());
+        let entry = assert_accepted(&document).rules[0];
+        assert_eq!(entry.src_family, FAMILY_IPV6);
+        assert_eq!(entry.src_prefix_len, 64);
+        assert_eq!(
+            &entry.src_prefix[..8],
+            &[0xfd, 0x00, 0x00, 0x99, 0, 0, 0, 0]
+        );
+        assert!(entry.src_prefix[8..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn to_data_plane_stamps_the_generation_it_is_given() {
+        let document = base_document();
+        for generation in [1u32, 2, 7, 1_000] {
+            let (config, rules) = to_data_plane(&document, generation);
+            assert_eq!(config.config_generation, generation);
+            assert_eq!(
+                config.version, CONFIG_VERSION,
+                "the ABI version never follows the generation"
+            );
+            assert!(rules.is_empty());
+        }
+        // 0 is the bootstrap value; an apply never assigns it.
+        assert_eq!(to_data_plane(&document, 0).0.config_generation, 0);
     }
 
     #[test]
