@@ -1,8 +1,9 @@
-# E6-a 数据面规则执行实现计划书（v0.3）
+# E6-a 数据面规则执行实现计划书（v0.4）
 
-- 状态：v0.3（2026-12-12，草案待评审）；D1–D4 已由 PO 于 2026-12-12 认可（§10），本文件只覆盖 **E6-a**；E6-b 的边界见 §11，E6-c（分片缓存 + L4 级重组）的 forward-compat 设计与已拍板 D5–D8 见 §12 第 6 条
+- 状态：v0.4（2026-12-12，草案待评审）；D1–D4 已由 PO 于 2026-12-12 认可（§10），本文件只覆盖 **E6-a**；E6-b 的边界见 §11，E6-c（分片缓存 + L4 级重组）的 forward-compat 设计与已拍板 D5–D8 见 §12 第 6 条
 - v0.2 变更（2026-12-12）：按“状态检测 forward-compat”评审回写三处零成本占位——`config_generation` 覆盖多表、`RuleEntry.state_mask` 预留、决策分级骨架 + §12 第 5 条；D1–D4 与所有结构大小不变。同轮 review 修订：标题版本号、`0` 语义措辞、`apply_policy_stage` 移出 generation 判定并约束零 insn 增量、补 `state_mask` 布局/语义测试与规范化条目
 - v0.3 变更（2026-12-12）：按 PO 确认口径写入“分片缓存 + L4 级重组”（§12 第 6 条，D5–D8）；`MatchFields.flags` 预留（§4.2）、`frag_resolve` 阶段位（§5.1）、`pad[5]` 字段用途（§3.4）、§9/§11 归口；E6-a 结构与大小零变化。同日补充（状态检测评审）：§12 第 5 条增“挂点无关性 / 不引入 TC”约束，§3.2 `state_mask` 补 UNKNOWN 与淘汰语义（E6-a 仍恒 0，结构零变化）
+- v0.4 变更（2026-12-12）：修正 v0.3 §3.2 与 §4.1 的硬冲突——`RuleEntry` 补齐 `family`/`protocol`（offset 64/65 + `pad[6]`），大小 64→72 B，`RuleTable` 2056→2312 B（双槽 ≈4.6 KB）；`align_of` 断言按实际值改为 4。匹配语义、D1–D8 与 `U-RULE-01..11` 不变
 - 依据：`docs/backlog.md:23`、`docs/Train0-Plan-6x1.md:57`、`README.md:138-140,182`、`agent/proto/control.proto:193-214`、`docs/Control-Agent-API-v2.md:469,764-768,845-857`
 - 代码基线（已核对）：`probe-common/src/lib.rs:109-173`、`probe-ebpf/src/main.rs:203-207`、`probe/src/driver.rs:188-303`、`agent/src/config.rs:25,154-163,310-323`、`agent/src/agent_loop.rs:336,1094-1104`
 - 关联 issue：P0-B #31（备注已声明“规则形状已冻结，只差执行；计划拆 3 个 PR”）
@@ -11,7 +12,7 @@
 
 1. **E6 拆两段**：E6-a = 只执行规则（`default_action` 仍只允许 PASS，不做分片/封装丢弃，CSV 列数不变）；E6-b = fail-closed 策略面（`default_action=DROP`、分片/封装丢弃、CSV 加 `reason` 列），**blocked on PO 的 fail-open 决策**（`README.md:518`、`docs/backlog.md:31`）。本计划书只交付 E6-a。
 2. **冻结结构零改动**：`SampleEvent`（64 B）与 `AggKey`（56 B）**布局一个字节都不动**，E6-a 只是把其中预留的 `action/reason/rule_id` 字段从恒 0 变成真实取值。这是本次设计最重要的约束——E6 是“纯执行”，不是布局改造。
-3. **新增 ABI 面只有三样**：`RuleEntry`（64 B）+ `RuleTable`（2056 B，双缓冲）+ `REASON_*` 常量；`ProbeConfig` 增加 `config_generation: u32`，正好填进原有 4 字节自然填充洞，**大小仍是 32 B**，`CONFIG_VERSION` 1→2。
+3. **新增 ABI 面只有三样**：`RuleEntry`（72 B）+ `RuleTable`（2312 B，双缓冲）+ `REASON_*` 常量；`ProbeConfig` 增加 `config_generation: u32`，正好填进原有 4 字节自然填充洞，**大小仍是 32 B**，`CONFIG_VERSION` 1→2。
 4. **规则进内核对每包只多一次 lookup**：`RULES: Array<RuleTable, 2>` 整表取指针后线性扫描，不逐条 `bpf_map_lookup_elem`；`config_generation == 0`（无按代生效配置）时连这次 lookup 都不做，Train 0 的行为与性能完全不变。
 5. **匹配语义是 `probe-common` 的纯函数**（`evaluate()` + `MatchFields`），内核把 map 里的规则数组按常量长度转成切片后调用——与现有 `parse`/`Pkt` 的分层范式一致，全部语义由 L0 单测覆盖，避免“内核与用户态语义分叉”。
 6. **能力开关**：`rules_execution` 翻 `true`，ack 不再带 `degraded_features:["rules"]`；`default_action` 仍硬拒绝非 PASS（契约 §6.3 不变）。
@@ -60,7 +61,7 @@
 - `AggValue` 32 B、`STATS_LEN=8`、`AGG_MAX_ENTRIES=131072` 不变。
 - 不新增 `EVENT_ABI_VERSION`：本仓库 eBPF 对象经 `include_bytes_aligned!` 嵌进二进制，对象与 loader 永远同构建（`README.md:187-192`）。
 
-### 3.2 `RuleEntry`（64 B）
+### 3.2 `RuleEntry`（72 B）
 
 `#[repr(C)]`、`Copy`、无指针；所有字段显式初始化（含 `state_mask`）。
 
@@ -79,12 +80,15 @@
 | 16 | `src_prefix` | `[u8;16]` | 已按 `src_prefix_len` 掩码的网络序字节，IPv4 左对齐补 0 |
 | 32 | `dst_addr` | `[u8;16]` | 网络序原始字节，IPv4 左对齐补 0 |
 | 48 | `dst_ports` | `[u16;8]` | 网络序；`[dst_port_count..]` 恒 0 |
+| 64 | `family` | `u8` | 0 = 任意，4 / 6 = 包地址族精确匹配（§4.1 `family` 谓词）；`src_family`/`dst_family` 只约束前缀/目的地址所属族，与它互不推导 |
+| 65 | `protocol` | `u8` | 0 = 任意，否则为 IANA 协议号（§4.1 `protocol` 谓词） |
+| 66 | `pad` | `[u8;6]` | 恒 0；E6-c 若需每规则位再分配（同样遵守 `CONFIG_VERSION` 版本纪律） |
 
-`size_of == 64`、`align_of == 8`。
+`size_of == 72`、`align_of == 4`（`#[repr(C)]` 下最大字段对齐为 4；Array map value 由内核按 8 字节对齐，结构自身不强制 8）。
 
 **为什么 `src_family`/`dst_family` 必须单独存**：`RuleMatch.family` 允许 `FAMILY_ANY=0`，而 `src_prefix`/`dst_addr` 是具体地址族。若只按 16 字节比较，`FAMILY_ANY + 10.0.0.0/8` 会误命中首字节同样为 `0x0a` 的 IPv6 地址；IPv4 目的地址左对齐补 0 后也可能与低 12 字节为 0 的 IPv6 地址逐字节相等。用地址族字段做闸门，语义才是确定的。
 
-### 3.3 `RuleTable`（2056 B）
+### 3.3 `RuleTable`（2312 B）
 
 | offset | 字段 | 类型 | 说明 |
 |---:|---|---|---|
@@ -123,7 +127,7 @@ E6-a 的 `reason` 是 `rule_id != 0` 的纯函数，因此**聚合 CSV 16 列不
 
 改 ABI 的同一提交内必须完成（`AGENTS.md` §4、`docs/README.md:33`）：
 
-1. `probe-common/src/lib.rs` 布局单测：`ProbeConfig` 32 B + `config_generation@4`，`RuleEntry` 64 B 逐字段 `offset_of!`，`RuleTable` 2056 B。
+1. `probe-common/src/lib.rs` 布局单测：`ProbeConfig` 32 B + `config_generation@4`，`RuleEntry` 72 B 逐字段 `offset_of!`（含 `family@64`/`protocol@65`），`RuleTable` 2312 B。
 2. `README.md` ABI 表新增 `RuleEntry`/`RuleTable`/新字段，并在已知限制 E6 行改写（`README.md:611-613`）。
 3. 契约同步：`reason` 语义（`Control-Agent-API-v2.md:469`）、`dst_ports` 条数上限（§6.2）、`rules_execution=true` 后的能力表（§6.3）；`key_hash` 向量（§7.2）**不改**，作为执行的回归断言。
 
@@ -227,7 +231,7 @@ apply_config(cfg, rules):
 | 匹配循环 | ≤32 次 entry 比较，首命中提前退出 | — |
 | 程序指令数 | 目标 < 当前 2 倍；若 LLVM 全展开超 ~1 万 insn，把单条比较拆成 `#[inline(never)]` | `bpftool prog show` 的 `xlated` insn 数，PR2 记录前后值 |
 | 预留阶段 | `apply_policy_stage()` stub 零 insn 增量（`#[inline(always)]` 恒等） | PR2 记录合入前后 `bpftool` insn 数 |
-| memlock | `RULES` 双槽 2×2056 B ≈ 4.1 KB（对比 AGG 96 MB 可忽略） | 运行中 `bpftool map show` |
+| memlock | `RULES` 双槽 2×2312 B ≈ 4.6 KB（对比 AGG 96 MB 可忽略） | 运行中 `bpftool map show` |
 | 吞吐 | 不得让现有 e2e 变慢；记录 `verification/run_perf.sh` 前后值 | PR2/PR3 附数字 |
 
 ## 6. 文件级改动清单
@@ -257,7 +261,7 @@ apply_config(cfg, rules):
 
 | 层 | 用例 | 断言 |
 |---|---|---|
-| L0 | `U-ABI-07` | `ProbeConfig` 32 B 且 `config_generation@4`；`RuleEntry` 64 B 逐字段偏移（含 `state_mask@15`）；`RuleTable` 2056 B |
+| L0 | `U-ABI-07` | `ProbeConfig` 32 B 且 `config_generation@4`；`RuleEntry` 72 B 逐字段偏移（含 `state_mask@15`、`family@64`、`protocol@65`）；`RuleTable` 2312 B |
 | L0 | `U-RULE-01` | 空表（n=0）→ `default_action`、`rule_id=0`、`reason=0` |
 | L0 | `U-RULE-02` | `family` ANY/4/6：v6 包不被 v4 规则命中，反之亦然 |
 | L0 | `U-RULE-03` | `protocol` ANY/精确；ICMP/ICMPv6（`dst_port=0`）不被任何端口规则命中 |

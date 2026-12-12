@@ -42,6 +42,7 @@
 - `docs/runbooks/` 新增 agent 侧四篇手顺（worktree、验证环、API 推分支、环境提案）并建 `00-README.md` 索引（#30）。
 - 台账同步：#29/#30 合并后的 `STATUS.md` / `backlog.md` 门禁证据、main 分支保护回填（`runbooks/repo-hardening.md` §9），并建 P0-B / P0-C issue 回链（#33）。
 - 新增 E6-a 数据面规则执行实现计划书（`probe/docs/design/E6-rule-execution-plan.md` v0.3）：ABI 冻结面（`ProbeConfig` 32 B / `RuleEntry` 64 B / `RuleTable` 2056 B）、`evaluate()` 纯函数执行语义、3 个 PR 拆分与状态检测 forward-compat 挂点（#36）。
+- 修正 E6-a 计划书 v0.3 的 `RuleEntry` 与 §4.1 谓词硬冲突（v0.4）：补 `family@64`/`protocol@65`/`pad[6]`，`RuleEntry` 64→72 B、`RuleTable` 2056→2312 B，`align_of` 断言按实际值改为 4；同步 §0/§3.2/§3.3/§3.5/§5.4/§7 与 `U-ABI-07`（#37）。
 
 ## [0.0.0] - 2026-10-31..2026-11-18
 
