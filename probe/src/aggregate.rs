@@ -471,6 +471,7 @@ mod tests {
     fn test_config() -> ProbeConfig {
         ProbeConfig {
             version: CONFIG_VERSION,
+            config_generation: 0,
             window_ns: WINDOW_NS,
             grace_ns: GRACE_NS,
             ipv4_prefix_len: 24,

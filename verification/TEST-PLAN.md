@@ -181,6 +181,19 @@ cargo xtask bpf                           # 只编译 eBPF 目标（1 min 快速
 | id | 场景 | 断言 | 覆盖 |
 |---|---|---|---|
 | U-ABI-01..06 | 现有布局单测 | `size_of`/`offset_of` 钉死 64/56/32 B | A1 A10 |
+| U-ABI-07 | E6-a 冻结布局 | `ProbeConfig` 32 B 且 `config_generation@4`；`RuleEntry` 72 B 逐字段偏移（含 `state_mask@15`、`family@64`、`protocol@65`）；`RuleTable` 2312 B；空槽全 0 等价 `rule_index=0` | A1 A10 |
+| U-ABI-08 | E6-a 常量契约 | `CONFIG_VERSION==2`、`RULE_CAP==32`、`MAX_RULE_PORTS==8`、`REASON_*` 字面值 | A1 A10 |
+| U-RULE-01 | 空表（n=0） | → `default_action`、`rule_id=0`、`reason=0` | A10 |
+| U-RULE-02 | `family` ANY/4/6 | v6 包不被 v4 规则命中，反之亦然 | A10 |
+| U-RULE-03 | `protocol` ANY/精确；ICMP/ICMPv6 无端口 | ICMP/ICMPv6（`dst_port=0`）不被任何端口规则命中 | A10 |
+| U-RULE-04 | `src_prefix` /0 /8 /24 /32 边界 | 兄弟前缀（10.0.1.5 vs 10.0.2.0/24）不命中 | A10 |
+| U-RULE-05 | `family=ANY` + IPv4 前缀 | 不命中首字节相同的 IPv6 地址（地址族闸门） | A10 |
+| U-RULE-06 | `dst_addr` 单地址 | IPv4 零填充地址不与低 12 字节为 0 的 IPv6 地址混淆 | A10 |
+| U-RULE-07 | `dst_ports` 命中/不命中/多端口 | `dst_port_count=0` 表示任意；非法 count 夹取不 panic | A10 |
+| U-RULE-08 | 全序语义 | 两条都匹配取数组顺序靠前者（= priority 更小）；首命中即返回 | A10 |
+| U-RULE-09 | `enabled=false` 规范化 | 不装载后其后规则仍按 priority 顺序生效（规范化函数单测） | A10 |
+| U-RULE-10 | 结果三元组 | 命中 BLOCK → `(1, idx, 1)`；命中 PASS → `(0, idx, 1)`；未命中 → `(default, 0, 0)` | A10 |
+| U-RULE-11 | `state_mask` 写非 0 | 匹配结果不变（E6-a 忽略该字节）；agent 规范化恒写 0 | A10 |
 | U-PARSE-01..11 | 解析器单测（S3 新增，随 E2 落地）：单/双层 VLAN、第三层 tag、首/非首分片、截断（eth/vlan/ipv4/ipv6/L4）、坏版本与 `ihl`、未知 ethertype、IPv6 扩展头、fixture 表回放 | family/src/dst/ports/proto 与 `ParseError` 变体 | A12 |
 | U-PREFIX-01 | `mask_src_prefix` 幂等（S3 用固定种子 LCG：512 地址 × 前缀 0..=128，未引 proptest） | `f(f(x)) == f(x)`，前缀内比特不变 | A12 |
 | U-PREFIX-02 | 边界：`/0` 全零、`/32` 原值、`/128` 原值、IPv4 只动前 4 B、`>128` 夹取 | 逐字节相等 | A12 |

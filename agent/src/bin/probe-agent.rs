@@ -474,6 +474,7 @@ impl Settings {
     fn bootstrap_config(&self) -> ProbeConfig {
         ProbeConfig {
             version: CONFIG_VERSION,
+            config_generation: 0,
             window_ns: self.window_ns,
             grace_ns: self.grace_ns,
             ipv4_prefix_len: BOOTSTRAP_IPV4_PREFIX_LEN,

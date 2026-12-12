@@ -742,6 +742,7 @@ mod tests {
         let path = temp_path("probe-aggregates");
         let config = ProbeConfig {
             version: CONFIG_VERSION,
+            config_generation: 0,
             window_ns: 10_000_000_000,
             grace_ns: 2_000_000_000,
             ipv4_prefix_len: 24,

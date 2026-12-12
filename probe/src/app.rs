@@ -258,6 +258,7 @@ fn validate(opt: &Opt) -> Result<ProbeConfig> {
 
     Ok(ProbeConfig {
         version: CONFIG_VERSION,
+        config_generation: 0,
         window_ns,
         grace_ns,
         ipv4_prefix_len: opt.src_prefix_v4,

@@ -176,6 +176,7 @@ fn sample_event(
 fn test_config() -> ProbeConfig {
     ProbeConfig {
         version: CONFIG_VERSION,
+        config_generation: 0,
         window_ns: WINDOW_NS,
         grace_ns: 0,
         ipv4_prefix_len: 24,

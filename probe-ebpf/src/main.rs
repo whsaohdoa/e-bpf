@@ -76,6 +76,7 @@ fn load_config() -> ProbeConfig {
         Some(config) => *config,
         None => ProbeConfig {
             version: 0,
+            config_generation: 0,
             window_ns: 0,
             grace_ns: 0,
             ipv4_prefix_len: 24,
