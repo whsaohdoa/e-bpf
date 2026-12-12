@@ -1466,7 +1466,7 @@ fn p17_blocked_rows_carry_action_and_rule_id() -> Result<()> {
             "test0",
             false,
             harness.config,
-            finished.clock.clone(),
+            finished.clock,
         )?;
         sink.write_rows(&finished.aggs)?;
         sink.flush()?;
