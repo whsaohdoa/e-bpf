@@ -466,7 +466,8 @@ message Aggregate {
   Family family = 8;
   // Mirrors AggKey.action (ACTION_PASS = 0, ACTION_BLOCK = 1).
   Action action = 9;
-  // AggKey.reason, 0..255; 0 = no reason. E6 owns the meaning.
+  // AggKey.reason, 0..255; 0 = no reason, 1 = a rule matched (E6-a).
+  // Other values are reserved for later E6 slices.
   uint32 reason = 10;
   // AggKey.rule_id mapped to the contract's 1-based rule index; 0 = no rule.
   // Relates to WindowReport.config_version, not to a mandatory lookup.
@@ -581,8 +582,8 @@ message ConfigNotification {
 | 6 | `degraded` | `bool` | 是 | 分类降级；与 `sample_dropped` 无关 |
 | 7 | `direction` | `Direction` | 是 | `1`=ingress；`2`=egress（预留，Train 0 不产生）；`0` 非法（§4.5） |
 | 8 | `family` | `Family` | 是 | `4`=IPv4；`6`=IPv6；`0`/其他非法 |
-| 9 | `action` | `Action` | 是 | `0`=PASS；`1`=BLOCK（E6 前恒 0） |
-| 10 | `reason` | `uint32` | 是 | 原因码 0..255；`0` = 无原因（字节布局里是 u8） |
+| 9 | `action` | `Action` | 是 | `0`=PASS；`1`=BLOCK（命中 BLOCK 规则；`config_generation=0` 时恒 `0`） |
+| 10 | `reason` | `uint32` | 是 | 原因码 0..255；`0` = 无原因，`1` = 命中规则（`REASON_RULE_MATCH`，E6-a 起），其余值保留（字节布局里是 u8） |
 | 11 | `rule_index` | `uint32` | 是 | `0` = 无规则；否则 1-based，对应 `config_version` 的 `rules` |
 | 12 | `src_prefix` | `bytes` | 是 | 16 B，网络序；IPv4 左对齐、后 12 B 为 0；**已按窗口 bits mask，控制面不得再 mask** |
 | 13 | `dst_addr` | `bytes` | 是 | 16 B，完整目的地址；IPv4 左对齐、后 12 B 为 0 |
@@ -737,7 +738,7 @@ enum Direction {
 | `src_prefix_v4` | 0–32 | `ipv4_prefix_len` |
 | `src_prefix_v6` | 0–128 | `ipv6_prefix_len` |
 | `default_action` | Train 0 只允许 `PASS` | `default_action` |
-| `rules` | ≤ 20；Train 0 允许非空但**不执行** | 无对应字段，仅日志与 ack 降级 |
+| `rules` | ≤ 20（内核 `RULE_CAP = 32`，数据面夹取） | E6-a 起写进 `RULES[2]` 双缓冲表并执行；`config_generation` 随每次 apply 递增 |
 
 规则字段：
 
@@ -749,7 +750,7 @@ enum Direction {
 | `enabled` | `false` 的规则**仍占下标**（保证 `key_hash` 里的序号稳定），执行时跳过 |
 | `match.family` / `match.protocol` | 见 §4.2 枚举 |
 | `match.src_prefix` / `match.dst_addr` | CIDR / 单地址文本；不设 = 不限 |
-| `match.dst_ports` | 1–65535；空 = 不限 |
+| `match.dst_ports` | 最多 8 个（`MAX_RULE_PORTS`），每个 1–65535；空 = 不限；超过 8 个拒绝：`config.invalid_document` |
 | `action` | `PASS` / `BLOCK` |
 
 两个必须写进单测的细节：
@@ -762,10 +763,10 @@ enum Direction {
 | 配置内容 | 允许值 | 越界时 |
 | --- | --- | --- |
 | `default_action` | Train 0 只有 `PASS` | **硬拒绝**：ack `REJECTED` + `config.unsupported_default_action` |
-| `rules` 非空 | `rules_execution=false` | **降级接受**：ack `APPLIED` + `degraded_features:["rules"]` |
+| `rules` 非空 | `rules_execution=true`（E6-a PR2 起 agent 默认能力） | **真实下发并执行**；只有 `rules_execution=false` 的旧 agent 才**降级接受**：ack `APPLIED` + `degraded_features:["rules"]` |
 | `schema_version` | `capabilities.config_schema` 列出的值 | 拒绝：`config.schema_unsupported` |
 
-为什么区别对待：`default_action` 决定「不匹配时是否放行」，静默忽略等于改了安全语义；`rules` 只是「额外拦截」，降级后流量行为与上一版一致，且 Web 能显示「已应用、规则未生效」。宁可在控制面显式降级，也不要假装拦住了。
+为什么区别对待：`default_action` 决定「不匹配时是否放行」，静默忽略等于改了安全语义，所以硬拒绝；`rules` 只是「额外拦截」——E6-a PR2 起 agent 声明 `rules_execution=true` 即真实执行（命中 `BLOCK` 的包 `XDP_DROP`，聚合 CSV 落 `action=block`），只有仍声明 `rules_execution=false` 的旧 agent 才降级，ack 里出现 `degraded_features:["rules"]`，让 Web 能显示「已应用、规则未生效」。
 
 ### 6.4 测试向量（字节 + 哈希）
 
@@ -885,13 +886,13 @@ v2 的配置应用时机（§5.5.2）：`sync_config` 必须等当前未关闭�
 
 ### 8.1 `fail-closed` 的现状（必须写进报告，不能含糊）
 
-计划 :190 要求「配置未加载时数据面 fail-closed 全丢」。**Rust 侧 Train 0 做不到**：`probe/README.md:540-543` 明确 `action` 恒 `pass`、`rule_id=0`、`reason=0`、不读 `default_action`，E6/E7 未实现，没有 XDP drop 路径。
+计划 :190 要求「配置未加载时数据面 fail-closed 全丢」。**Rust 侧 Train 0 做不到**：`default_action` 仍只接受 `PASS`（E6-b 解禁），未加载配置时也没有可用规则表；E6-a PR2 只新增「命中 `BLOCK` 规则即 `XDP_DROP`」这一条 drop 路径（`probe/README.md` 已知限制 E6 行）。
 
 本契约的临时规定：
 
 - 未拿到配置时 agent **不 attach** XDP（等价于放行），心跳报 `config_state=MISSING`。
 - 因此当前行为是 **fail-open**，与计划 :190 相反。这条必须写进 verification 报告与 `README.md` 的已知限制，**不得**在验收材料里写成「已 fail-closed」。
-- 真正的 fail-closed 依赖 E6 落地（`default_action=DROP` + 匹配到即 drop），届时只需把 `default_action` 解禁，契约其余部分不变。
+- 真正的 fail-closed 依赖 E6-b（`default_action=DROP`）落地；E6-a 已有规则 `drop` 路径，但默认动作仍是 `PASS`，届时只需把 `default_action` 解禁，契约其余部分不变。
 
 ---
 
@@ -915,7 +916,7 @@ v2 的配置应用时机（§5.5.2）：`sync_config` 必须等当前未关闭�
 | # | 限制 | 影响 | 详见 |
 | --- | --- | --- | --- |
 | L1 | 数据面恒放行，没有 XDP drop 路径 | 实际行为是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 | §8.1 |
-| L2 | `rules` 不在 agent 执行 | 带规则的配置只能降级应用，ack 里必须出现 `degraded_features:["rules"]` | §6.3 |
+| L2 | 规则已执行（E6-a）；`default_action` 只允许 `PASS`（E6-b），端口规则对非首分片/ICMP 不生效（E6-c） | 带 `rules` 的配置由数据面真实拦截（`XDP_DROP`）；只有 `rules_execution=false` 的旧 agent 降级，ack 里出现 `degraded_features:["rules"]` | §6.3、`probe/README.md` 已知限制 E6 行 |
 | L3 | `window_id` 低 40 位来自 `CLOCK_MONOTONIC` | 宿主重启后 mono 回零；E8-4 起高 24 位 `boot_epoch`（state 目录持久化递增）保证窗口号单调，不再覆盖旧行；spool 中无 epoch 的遗留窗口按 §5.5.1 处理 | §5.5.1 |
 | L4 | 真控制面的 `Watch` 返回 `UNIMPLEMENTED` | 配置生效延迟退化为心跳间隔（落后 1s / 追平 5s）；推送路径只在 stub 上被测过 | §3、§9 |
 | L5 | 单一 CA、无吊销列表 | 吊销只靠 `control.agent.status`，不校验 CRL/OCSP；证书轮换不做 | §1.2 |
@@ -936,7 +937,7 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 | 空闲 5s 心跳（:248） | 同右（合并口径） | 原文两处矛盾，取 5s 为追平态 |
 | register = 引导令牌 + CSR（:329） | 预置证书 mTLS，Register 仅登记/协商 | 用户决策；控制面 Train 0 不发证，省掉令牌生命周期 |
 | 「agent 拒绝 `version<=current`(409)、hash 不符(422)」（:183） | `up_to_date=true`（正常路径）；hash 不符由 agent 判 → ack `REJECTED` + `config.hash_mismatch` | agent 没有响应面；gRPC 里没有「409」，把正常路径做成错误会污染 metrics 与重试逻辑 |
-| 规则匹配 + block（:195-197） | 恒 `PASS`、`rule_index=0`、`rules` 降级接受 | E6 未实现（`probe/README.md:540-543`） |
+| 规则匹配 + block（:195-197） | 已实现（E6-a PR2）：命中 `BLOCK` 即 `XDP_DROP`，落 `action=block`/`rule_id=1-based`；`default_action=DROP` 仍属 E6-b | E6-a 已完成内核执行与 agent 下发；剩余见 `probe/README.md` 已知限制 E6 行 |
 | fail-closed 全丢（:190） | 未实现（fail-open）：不 attach + `config_state=MISSING` | 需 XDP drop；见 §8.1 |
 | 游标只存内存（:250） | 控制面为权威，重启先 `GetCursor` | 与 S1-7「重启恢复」(:466) 冲突，取 S1-7 |
 | 上报样例 `action:"block"`、`rule_id:"r-8080"`（:264-265） | 样例改为 pass / 未命中，但保留「含 1 条规则」的文档 B 作编码向量 | 让样例可被执行侧真实复算（附 `content_sha256` 与 `key_hash` 向量） |
@@ -1073,7 +1074,7 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 | # | 事项 | 结论 |
 | --- | --- | --- |
 | Q1 | 契约与 proto 是否进 `probe` 仓库版本化 | 已落地：proto 在 `probe/agent/proto/control.proto`，与 §4 逐字节相同；本 md 留外层 `docs/`；`probe/README.md` 的「控制面通信」一节给出指针 |
-| Q2 | `rules` 非空：降级接受 vs 拒绝整份配置 | 降级接受 + `degraded_features:["rules"]`（§6.3）；demo 的 10 次 ack 全是这条路，`degraded=rules` |
+| Q2 | `rules` 非空：降级接受 vs 拒绝整份配置 | 对 `rules_execution=false` 的旧 agent 仍降级接受 + `degraded_features:["rules"]`（§6.3）；E6-a PR2 起 agent 声明 `rules_execution=true`，正常路径真实执行、不再降级（demo 的 10 次 ack 是 PR2 之前的记录，`degraded=rules`） |
 | Q3 | `rule_index` 用 1-based（0 = 未命中） | 是（§7.2）；解码向量与 `key_hash` 向量都按 1-based 钉住 |
 | Q4 | 心跳 1s/5s 由响应下发，而非写死在 agent | 是（§5.2）；实测空闲态等 4955 ms 拉到新版，落后态 934–977 ms |
 | Q5 | 上报 `samples[].key_hash` | 带：agent 侧按 §7.2 算好再发（`agent/src/keyhash.rs`），控制面不再从文本重算 |

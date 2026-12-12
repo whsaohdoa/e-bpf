@@ -6,7 +6,7 @@
 ## 1. 口径仲裁
 | 争议 | 冲突双方 | 裁决 |
 |---|---|---|
-| E6/E8 是否完成 | `probe/README.md` 已知限制表（E6 行）：E6 未实现 ↔ `control-center/README.md` §8：E8 接线与验收脚本已落地 | E8 已完成：E8-1…E8-5 已合并，样本上报端到端已验证（设计 `docs/design/E8-sample-reporting-plan.md` §9、证据 `verification/REPORT-e8.md`；k3d 门禁 `control-center/scripts/k3d-agent-check.sh`）；E6 未实现（`probe/README.md` 已知限制 E6 行） |
+| E6/E8 是否完成 | `probe/README.md` 已知限制表（E6 行）曾写「E6 未实现」↔ `control-center/README.md` §8：E8 接线与验收脚本已落地（E6 行已随 E6-a PR2 同步） | E8 已完成：E8-1…E8-5 已合并，样本上报端到端已验证（设计 `docs/design/E8-sample-reporting-plan.md` §9、证据 `verification/REPORT-e8.md`；k3d 门禁 `control-center/scripts/k3d-agent-check.sh`）；E6-a 已实现（PR2：内核执行规则 + agent 下发并 ack `rules_execution=true`），E6-b/E6-c/E-09 为后续切片（`docs/backlog.md` E6 行） |
 | 计划文档能否当进度看 | Train0 全文 0 个复选框；`TEST-PLAN.md:382-392` 进度是带日期的散段，§10 仅 1/6 勾选 | Train0 保持计划性质不改写；TEST-PLAN §10 只作 DoD；进度只看本文件 |
 
 ## 2. 计划 vs 实际
@@ -15,7 +15,7 @@
 | S1-3 RBAC3 策略引擎 | 未开始 | `control-center/README.md:120`：登录/会话/JWT 还没有 |
 | S1-5 提案/发布 API | 未开始 | `control-center/README.md:121`：`/api/proposals` 未实现 |
 | S1-6 控制面版本/注册/通知 | 部分：gRPC 六方法与库表已合并，发布入口未定 | `control-center/README.md:126-131`；PR #10 / `97ea0d8` |
-| S1-8b E6 规则匹配 | ABI 已冻结（PR1），执行未接线 | `docs/design/E6-rule-execution-plan.md` v0.4；`probe-common` 的 `RuleEntry`/`RuleTable`/`evaluate()` 与 U-ABI-07/08、U-RULE-01..11 单测；`probe/README.md` 已知限制 E6 行 |
+| S1-8b E6 规则匹配 | **E6-a 已实现（PR2）**：内核执行规则、agent 真实下发并 ack `rules_execution=true`；余 E6-b/E6-c/E-09 | `docs/design/E6-rule-execution-plan.md` v0.4；`probe-common` 的 `RuleEntry`/`RuleTable`/`evaluate()` 与 U-ABI-07/08、U-RULE-01..11 单测；PR2 的 L1 `agent/tests/rules.rs`（C-RULE-01..04）、L2 规则行、L3 `E-08`（`probe/tests/e2e.rs` `case_e08_rule_block`）；`probe/README.md` 已知限制 E6 行 |
 | E10 环境与真机链路 | **已实现并合并 main** | PR #14（`158a267`，25 文件）+ #15（`00a46bf`，修 CI 基础镜像）；证据 `verification/REPORT-e10.md`、`docs/design/E10-review.md`、ADR 0012–0015 |
 | E8 样本上报 | **已完成**（E8-1 #13 `f7d151c`；E8-2/E8-3 #18 `dd746f9`；E8-4 #19 `19fc198`；E8-5 #20 `74394a4`；E8-6 文档收尾 #21，2026-12-08 已合并） | `docs/design/E8-sample-reporting-plan.md` §9、`verification/REPORT-e8.md`、`docs/backlog.md` §2 |
 | O2 控制面查询 API | **已落地并合并 main**（#24 `c1fb2c5`，2026-12-09） | `control-center/docs/query-api.md`；`control-center/app/src/main/java/dev/train0/cc/control/query/`；`TrafficQueryIT`（真 PG）；本分支 `chain-check.sh` step 7 + L3 接入 |
@@ -28,12 +28,12 @@
 
 ## 4. 阻塞
 - E10 环境：**已解除**（实现已合并，真机断言 PASS；剩余 S2/L3 观察见 §3、§6）。
-- E6 规则匹配：`rules` 只降级不执行（`probe/README.md` 已知限制 E6 行）。
+- E6 规则匹配：**已解除**（E6-a PR2 起 `rules` 真实执行、agent ack `rules_execution=true`）；后续 E6-b/E6-c/E-09 不构成阻塞（`docs/backlog.md` E6 行）。
 - fail-open：数据面恒 `XDP_PASS`，与计划相反，未决策（`probe/README.md:587`、`Train0-Plan-6x1.md:190`）。
 - 6 个负向用例只有 `/api/machines` 一条形状断言（`control-center/README.md:133`、`Train0-Plan-6x1.md:36`）。
 
 ## 5. 下周（W3）候选
-- 首选三条：E10 收尾（`env-up --profile dev` 实跑、真机重启 epoch 验收）、控制面管理面 API（S2-6/S2-7、S1-3）、E6 规则匹配；完整候选见 `docs/backlog.md` §2（已完成任务归档在 `docs/backlog-archive.md`）——**未经 Planning 不承诺**。
+- 首选三条：E10 收尾（`env-up --profile dev` 实跑、真机重启 epoch 验收）、控制面管理面 API（S2-6/S2-7、S1-3）、E6 收尾（E6-b/E6-c）；完整候选见 `docs/backlog.md` §2（已完成任务归档在 `docs/backlog-archive.md`）——**未经 Planning 不承诺**。
 
 ## 6. 最近门禁
 核对方式：`gh run list/view --repo whsaohdoa/e-bpf`（2026-12-11 22:35 +08 核对，main @ `346f631`）。

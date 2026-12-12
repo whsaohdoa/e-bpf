@@ -20,6 +20,8 @@
 - `.github/ISSUE_TEMPLATE/task.md` 与 `bug.md`：任务必填验收门（命令 + 期望输出），缺陷必填复现与环境（本 PR）。
 - agent 环境加固：容器内 worktree / 验证环（`bash -n` → shellcheck → actionlint → `kubectl exec` 对账）/ API 推分支三篇 runbook 与 `tools/gh-push-branch.sh`；CI 增 actionlint 与 git 依赖、`Dockerfile` 补工具链；`AGENTS.md` 写明「远程仓库操作先加载 `gh` skill，push 失败转容器 / `gh api`」（#30）。
 - `probe-common` 冻结 E6 规则执行 ABI（PR1）：`RuleEntry` 72 B、`RuleTable` 2312 B、`ProbeConfig.config_generation@4`、`CONFIG_VERSION` 1→2、`RULE_CAP`/`MAX_RULE_PORTS`/`REASON_*` 常量与纯函数 `evaluate()`；新增 U-ABI-07/08、U-RULE-01..11 布局与语义单测；内核未接线，`generation=0` 行为与之前逐字节一致（#38）。
+- 数据面规则执行（E6-a PR2）：内核按 `ProbeConfig.config_generation` 选 `RULES[2]` 双缓冲表执行规则——命中 `BLOCK` 规则即 `XDP_DROP` 但仍聚合/采样（聚合 CSV 落 `action=block, rule_id=1-based`），未命中或 `generation=0` 保持 `pass`/`0` 且与 PR1 逐字节等价；agent 真实下发规则并在 ack 声明 `rules_execution=true`（不再降级）；新增 L1 `agent/tests/rules.rs`（`C-RULE-01..04`）、L2 规则行与 L3 `E-08` 规则拦截 e2e（#39）。
+<!-- TODO(Lead)：本 PR 号尚未分配，暂写 #39；合并前改成实际 PR 号。 -->
 
 ### Changed
 
