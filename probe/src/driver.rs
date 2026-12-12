@@ -26,9 +26,17 @@ use aya::{
 #[rustfmt::skip]
 use log::{debug, info, warn};
 use probe_common::{
-    AggKey, AggValue, ProbeConfig, STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_PACKETS_TOTAL,
-    STATS_SAMPLE_FAILED,
+    AggKey, AggValue, CONFIG_VERSION, ProbeConfig, RULE_CAP, RuleEntry, RuleTable,
+    STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED,
 };
+
+/// Maximum number of rules one [`Probe::apply_config`] call accepts.
+///
+/// This mirrors the agent's document limit (`agent/src/config.rs`).  It is
+/// deliberately below the ABI's [`RULE_CAP`] of 32 so the unused tail of
+/// `RuleTable::rules` stays default-initialised and userspace validation is
+/// tighter than the data path's.
+pub const MAX_RULES: usize = 20;
 
 use crate::{
     aggregate::Clock,
@@ -185,16 +193,45 @@ impl Probe {
         self.session.config()
     }
 
-    /// Writes `CONFIG`, verifies the read-back value, flushes the rows of the old
-    /// configuration and installs the new one.
+    /// Publishes one rule set and the matching configuration generation.
     ///
-    /// Returns the read-back value: it, not `requested`, is the configuration the
-    /// data path actually uses.  Rows already merged into the table are written
-    /// *before* the new width is installed, so an old window settles at its old
-    /// boundary with `window_complete = 0`.
-    pub fn apply_config(&mut self, requested: ProbeConfig) -> Result<ProbeConfig> {
-        let readback = configure(&mut self.ebpf, &requested)?;
+    /// Order matters (design §5.2): the table is written to the *inactive*
+    /// double-buffer slot and verified first, then the rows already merged into
+    /// the aggregation table are flushed, and only then does `CONFIG` publish
+    /// the new `config_generation`.  Any failure before the `CONFIG` write
+    /// leaves the old generation — and therefore the old rules — in force.
+    ///
+    /// `requested.config_generation` must be non-zero and greater than the
+    /// generation currently installed: `0` is reserved for the bootstrap
+    /// configuration written by [`Probe::attach`], which never installs rules.
+    ///
+    /// Returns the read-back configuration: it, not `requested`, is the
+    /// configuration the data path actually uses.
+    pub fn apply_config(
+        &mut self,
+        requested: ProbeConfig,
+        rules: &[RuleEntry],
+    ) -> Result<ProbeConfig> {
+        ensure!(
+            requested.config_generation != 0,
+            "apply_config needs a non-zero config_generation; 0 is the bootstrap attach path"
+        );
+        ensure!(
+            rules.len() <= MAX_RULES,
+            "{} rules exceed the limit of {MAX_RULES}",
+            rules.len()
+        );
+
+        let mut table = RuleTable {
+            generation: requested.config_generation,
+            count: rules.len() as u32,
+            rules: [RuleEntry::default(); RULE_CAP],
+        };
+        table.rules[..rules.len()].copy_from_slice(rules);
+
+        configure_rules(&mut self.ebpf, &table)?;
         self.session.flush_pending()?;
+        let readback = configure(&mut self.ebpf, &requested)?;
         self.session.set_config(readback);
         Ok(readback)
     }
@@ -280,6 +317,11 @@ fn configure(ebpf: &mut Ebpf, requested: &ProbeConfig) -> Result<ProbeConfig> {
     let readback = config.get(&0, 0).context("read back CONFIG map")?;
 
     ensure!(
+        readback.version == CONFIG_VERSION,
+        "CONFIG read-back has version={} but the data path requires {CONFIG_VERSION}",
+        readback.version
+    );
+    ensure!(
         readback.window_ns > 0,
         "CONFIG read-back has window_ns=0: the data path would fall back to the kernel default"
     );
@@ -287,12 +329,14 @@ fn configure(ebpf: &mut Ebpf, requested: &ProbeConfig) -> Result<ProbeConfig> {
         readback.window_ns == requested.window_ns
             && readback.grace_ns == requested.grace_ns
             && readback.ipv4_prefix_len == requested.ipv4_prefix_len
-            && readback.ipv6_prefix_len == requested.ipv6_prefix_len,
+            && readback.ipv6_prefix_len == requested.ipv6_prefix_len
+            && readback.config_generation == requested.config_generation,
         "CONFIG read-back ({readback:?}) differs from the requested config ({requested:?})"
     );
 
     info!(
-        "CONFIG applied: window_ns={} grace_ns={} ipv4_prefix_len={} ipv6_prefix_len={} default_action={}",
+        "CONFIG applied: generation={} window_ns={} grace_ns={} ipv4_prefix_len={} ipv6_prefix_len={} default_action={}",
+        readback.config_generation,
         readback.window_ns,
         readback.grace_ns,
         readback.ipv4_prefix_len,
@@ -300,6 +344,39 @@ fn configure(ebpf: &mut Ebpf, requested: &ProbeConfig) -> Result<ProbeConfig> {
         readback.default_action
     );
     Ok(readback)
+}
+
+/// Writes one double-buffered rule table and reads it back field by field.
+///
+/// The slot is `generation & 1`, so a new table is written to the slot the
+/// currently published generation is *not* using.  The whole table is compared
+/// after the write: a half-visible table must never be published, because the
+/// data path would then silently fall back to `default_action` (that fallback
+/// exists for on-target failures, not for userspace bugs).
+fn configure_rules(ebpf: &mut Ebpf, table: &RuleTable) -> Result<()> {
+    let map = ebpf.map_mut("RULES").context("map 'RULES' not found")?;
+    let mut rules: Array<&mut MapData, RuleTable> =
+        Array::try_from(map).context("open array RULES")?;
+    let slot = table.generation & 1;
+    rules.set(slot, table, 0).context("write RULES map")?;
+    let readback = rules.get(&slot, 0).context("read back RULES map")?;
+
+    ensure!(
+        readback.generation == table.generation
+            && readback.count == table.count
+            && readback.rules == table.rules,
+        "RULES read-back (generation={}, count={}) differs from the written table (generation={}, count={})",
+        readback.generation,
+        readback.count,
+        table.generation,
+        table.count
+    );
+
+    info!(
+        "RULES applied: generation={} slot={slot} count={}",
+        readback.generation, readback.count
+    );
+    Ok(())
 }
 
 /// Bump the memlock rlimit. This is needed for older kernels that don't use the
