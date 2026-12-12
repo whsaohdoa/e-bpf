@@ -15,7 +15,7 @@
 | S1-3 RBAC3 策略引擎 | 未开始 | `control-center/README.md:120`：登录/会话/JWT 还没有 |
 | S1-5 提案/发布 API | 未开始 | `control-center/README.md:121`：`/api/proposals` 未实现 |
 | S1-6 控制面版本/注册/通知 | 部分：gRPC 六方法与库表已合并，发布入口未定 | `control-center/README.md:126-131`；PR #10 / `97ea0d8` |
-| S1-8b E6 规则匹配 | 未开始 | `probe/README.md` 已知限制 E6 行：action 恒 pass、rule_id=0 |
+| S1-8b E6 规则匹配 | 设计已定稿（`docs/design/E6-rule-execution-plan.md` v0.3），实现未开始 | `probe/README.md` 已知限制 E6 行：action 恒 pass、rule_id=0 |
 | E10 环境与真机链路 | **已实现并合并 main** | PR #14（`158a267`，25 文件）+ #15（`00a46bf`，修 CI 基础镜像）；证据 `verification/REPORT-e10.md`、`docs/design/E10-review.md`、ADR 0012–0015 |
 | E8 样本上报 | **已完成**（E8-1 #13 `f7d151c`；E8-2/E8-3 #18 `dd746f9`；E8-4 #19 `19fc198`；E8-5 #20 `74394a4`；E8-6 文档收尾 #21，2026-12-08 已合并） | `docs/design/E8-sample-reporting-plan.md` §9、`verification/REPORT-e8.md`、`docs/backlog.md` §2 |
 | O2 控制面查询 API | **已落地并合并 main**（#24 `c1fb2c5`，2026-12-09） | `control-center/docs/query-api.md`；`control-center/app/src/main/java/dev/train0/cc/control/query/`；`TrafficQueryIT`（真 PG）；本分支 `chain-check.sh` step 7 + L3 接入 |

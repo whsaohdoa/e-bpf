@@ -41,6 +41,7 @@
 - 明确 `CONTRIBUTING.md` 管构建与门禁命令、`docs/PROCESS.md` 管协同时序（本 PR）。
 - `docs/runbooks/` 新增 agent 侧四篇手顺（worktree、验证环、API 推分支、环境提案）并建 `00-README.md` 索引（#30）。
 - 台账同步：#29/#30 合并后的 `STATUS.md` / `backlog.md` 门禁证据、main 分支保护回填（`runbooks/repo-hardening.md` §9），并建 P0-B / P0-C issue 回链（#33）。
+- 新增 E6-a 数据面规则执行实现计划书（`probe/docs/design/E6-rule-execution-plan.md` v0.3）：ABI 冻结面（`ProbeConfig` 32 B / `RuleEntry` 64 B / `RuleTable` 2056 B）、`evaluate()` 纯函数执行语义、3 个 PR 拆分与状态检测 forward-compat 挂点（#36）。
 
 ## [0.0.0] - 2026-10-31..2026-11-18
 
