@@ -113,8 +113,12 @@ impl DeferredPlane {
 }
 
 impl ConfigApply for DeferredPlane {
-    fn apply(&mut self, cfg: &ProbeConfig) -> Result<ProbeConfig, ApplyFailure> {
-        let applied = self.inner.apply(cfg)?;
+    fn apply(
+        &mut self,
+        cfg: &ProbeConfig,
+        rules: &[probe_common::RuleEntry],
+    ) -> Result<ProbeConfig, ApplyFailure> {
+        let applied = self.inner.apply(cfg, rules)?;
         self.push_event(Event::Applied);
         Ok(applied)
     }

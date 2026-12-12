@@ -192,11 +192,15 @@ impl ReporterStats {
 /// Implemented by `probe`'s BPF owner in production (S-C) and by a recording
 /// double in tests.
 pub trait ConfigApply: Send {
-    /// Writes the configuration and reads it back (§5.3: "写 CONFIG → 回读 →
-    /// 只用回读值"), returning the value actually in effect.
+    /// Writes the configuration and its rule table and reads the config back
+    /// (§5.3: "写 CONFIG → 回读 → 只用回读值"), returning the value actually in
+    /// effect. `rules` are the enabled rules in ascending priority order; the
+    /// ABI ties them to `cfg.config_generation`, so they are always written as
+    /// a pair (E6-a plan §3.3).
     fn apply(
         &mut self,
         cfg: &probe_common::ProbeConfig,
+        rules: &[probe_common::RuleEntry],
     ) -> Result<probe_common::ProbeConfig, ApplyFailure>;
 
     /// Version currently in effect; seeds the first heartbeat.
@@ -323,8 +327,8 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// A Train 0 configuration: schema 1, default action PASS, no rule
-    /// execution, a random `boot_id`.
+    /// A Train 0 configuration: schema 1, default action PASS, rule execution
+    /// advertised, a random `boot_id`.
     pub fn new(machine_id: impl Into<String>, agent_version: impl Into<String>) -> Self {
         Self {
             machine_id: machine_id.into(),
@@ -333,7 +337,9 @@ impl AgentConfig {
             capabilities: pb::Capabilities {
                 config_schema: vec![SUPPORTED_SCHEMA],
                 default_action: vec![pb::DefaultAction::Pass as i32],
-                rules_execution: false,
+                // E6-a: rules in a document are executed, so the control plane
+                // must not degrade them (contract §6.3).
+                rules_execution: true,
             },
             supported_schemas: vec![SUPPORTED_SCHEMA],
             shutdown_report_deadline: SHUTDOWN_REPORT_DEADLINE,
@@ -415,6 +421,11 @@ pub struct AgentLoop<C: ControlClient + 'static, A: ConfigApply + DataPlane> {
     agent_id: String,
     applied_version: u64,
     applied_sha256: Vec<u8>,
+    /// `ProbeConfig::config_generation` of the last successful apply; 0 means
+    /// nothing was installed in this run (the bootstrap attach). It moves by one
+    /// on every apply, independent of how many rules the document carries, so
+    /// the data path can always tell two rule tables apart (E6-a plan §3.3).
+    config_generation: u32,
     desired_version: u64,
     desired_sha256: Vec<u8>,
     /// Last window the control plane confirmed (§5.6); windows at or below it
@@ -453,6 +464,7 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
             agent_id: String::new(),
             applied_version,
             applied_sha256: Vec::new(),
+            config_generation: 0,
             desired_version: applied_version,
             desired_sha256: Vec::new(),
             last_ack: Arc::new(AtomicU64::new(0)),
@@ -794,16 +806,8 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
             log::debug!(
                 "version {version} has the applied content hash; acknowledging without a download"
             );
-            self.ack(
-                version,
-                sha,
-                pb::AckResult::Applied,
-                0,
-                Vec::new(),
-                None,
-                shutdown,
-            )
-            .await?;
+            self.ack(version, sha, pb::AckResult::Applied, 0, None, shutdown)
+                .await?;
             self.applied_version = version;
             self.publish_window_meta(version);
             return Ok(());
@@ -867,7 +871,6 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                     sha,
                     pb::AckResult::Rejected,
                     0,
-                    Vec::new(),
                     Some(ApplyFailure::new(rejection.code, rejection.detail)),
                     shutdown,
                 )
@@ -893,11 +896,24 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         shutdown: &mut Pin<&mut S>,
     ) -> Result<(), AgentError> {
         let started = std::time::Instant::now();
-        match self.apply.apply(&validated.probe_config) {
+        // The data path needs a new generation for every apply, even when the
+        // rule table is unchanged: generation 0 is the bootstrap attach, and the
+        // control plane's window is the only anchor for "which table is live".
+        let generation = if self.config_generation == u32::MAX {
+            1
+        } else {
+            self.config_generation + 1
+        };
+        let probe_config = probe_common::ProbeConfig {
+            config_generation: generation,
+            ..validated.probe_config
+        };
+        match self.apply.apply(&probe_config, &validated.rules) {
             Ok(readback) => {
                 let apply_ms = elapsed_ms(started);
-                if readback.version != validated.probe_config.version
-                    || readback.window_ns != validated.probe_config.window_ns
+                self.config_generation = generation;
+                if readback.version != probe_config.version
+                    || readback.window_ns != probe_config.window_ns
                 {
                     log::warn!(
                         "readback of version {version} differs from what was written; \
@@ -911,20 +927,14 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                 self.applied_sha256 = sha.clone();
                 self.publish_window_meta(version);
                 log::info!(
-                    "applied config version {version} ({} rules, {} degraded)",
-                    validated.rule_count,
-                    validated.degraded.len()
+                    "applied config version {version} ({} rules, generation {generation})",
+                    validated.rule_count
                 );
                 self.ack(
                     version,
                     sha,
                     pb::AckResult::Applied,
                     apply_ms,
-                    validated
-                        .degraded
-                        .iter()
-                        .map(|feature| (*feature).to_string())
-                        .collect(),
                     None,
                     shutdown,
                 )
@@ -942,7 +952,6 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                     sha,
                     pb::AckResult::Failed,
                     apply_ms,
-                    Vec::new(),
                     Some(failure),
                     shutdown,
                 )
@@ -1059,7 +1068,6 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
                     pending.content_sha256,
                     pb::AckResult::Applied,
                     0,
-                    Vec::new(),
                     None,
                     shutdown,
                 )
@@ -1084,6 +1092,10 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
 
     /// Sends one ack. Bound to `AckConfig`'s five attempts (§2.6); a failure
     /// here is reported but never blocks the report queue for long.
+    ///
+    /// `degraded_features` is always empty now: the agent executes the rules it
+    /// receives (E6-a), so there is no feature left to degrade. The field stays
+    /// in the wire contract and is simply reported empty.
     #[allow(clippy::too_many_arguments)]
     async fn ack<S: Future<Output = ()>>(
         &mut self,
@@ -1091,7 +1103,6 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
         content_sha256: Vec<u8>,
         result: pb::AckResult,
         apply_ms: u32,
-        degraded_features: Vec<String>,
         failure: Option<ApplyFailure>,
         shutdown: &mut Pin<&mut S>,
     ) -> Result<(), AgentError> {
@@ -1101,7 +1112,7 @@ impl<C: ControlClient, A: ConfigApply + DataPlane> AgentLoop<C, A> {
             result: result as i32,
             applied_at: self.timestamp(),
             apply_ms,
-            degraded_features,
+            degraded_features: Vec::new(),
             error_code: failure
                 .as_ref()
                 .map(|failure| failure.code.to_string())

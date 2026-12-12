@@ -216,6 +216,9 @@ struct State {
     /// here (§9: the control plane's `received_at`, not the agent's clock).
     ack_received_at: Vec<u64>,
     heartbeats: Vec<pb::HeartbeatRequest>,
+    /// Every `RegisterRequest` the agent sent, in order, so tests can assert on
+    /// the capabilities it advertised.
+    registers: Vec<pb::RegisterRequest>,
     reports: Vec<pb::ReportWindowsRequest>,
     /// Receive time and window ids of every `ReportWindows`, in order. The ids
     /// are what makes "resumed at cursor + 1" checkable from the outside.
@@ -483,6 +486,11 @@ impl MockShared {
         self.lock().acks.clone()
     }
 
+    /// Every `RegisterRequest` the agent sent, in order.
+    pub fn register_requests(&self) -> Vec<pb::RegisterRequest> {
+        self.lock().registers.clone()
+    }
+
     /// Every ack with the control plane's receive time and whether a `Watch`
     /// push preceded it. This is the measurement the G1 script reads.
     pub fn ack_records(&self) -> Vec<AckRecord> {
@@ -737,6 +745,7 @@ impl pb::agent_control_server::AgentControl for MockService {
     ) -> Result<Response<pb::RegisterResponse>, Status> {
         self.pre_call(Rpc::Register, &request).await?;
         let request = request.into_inner();
+        self.shared.lock().registers.push(request.clone());
         let announcement = self.shared.lock().announcement(&self.shared.cfg);
         let cfg = &self.shared.cfg;
         Ok(Response::new(pb::RegisterResponse {
@@ -1136,6 +1145,9 @@ pub struct RecordingApply {
 #[derive(Default)]
 struct RecordingState {
     applied: Vec<probe_common::ProbeConfig>,
+    /// The rule table written next to each config, index-aligned with
+    /// `applied`; a successful apply records the two as one pair (E6-a §3.3).
+    applied_rules: Vec<Vec<probe_common::RuleEntry>>,
     calls: usize,
     state: Option<pb::ConfigState>,
     failure: Option<ApplyFailure>,
@@ -1163,6 +1175,11 @@ impl RecordingApply {
         self.lock().applied.clone()
     }
 
+    /// The rule tables that were applied, index-aligned with [`Self::applied`].
+    pub fn applied_rules(&self) -> Vec<Vec<probe_common::RuleEntry>> {
+        self.lock().applied_rules.clone()
+    }
+
     /// How many times `apply` was called, failures included.
     pub fn calls(&self) -> usize {
         self.lock().calls
@@ -1187,6 +1204,7 @@ impl ConfigApply for RecordingApply {
     fn apply(
         &mut self,
         cfg: &probe_common::ProbeConfig,
+        rules: &[probe_common::RuleEntry],
     ) -> Result<probe_common::ProbeConfig, ApplyFailure> {
         let mut state = self.lock();
         state.calls += 1;
@@ -1194,6 +1212,7 @@ impl ConfigApply for RecordingApply {
             return Err(failure);
         }
         state.applied.push(*cfg);
+        state.applied_rules.push(rules.to_vec());
         state.state = Some(pb::ConfigState::Applied);
         Ok(*cfg)
     }
