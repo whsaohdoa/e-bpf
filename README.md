@@ -656,7 +656,7 @@ spool**（不进 deadletter），UNKNOWN 3 次才 deadletter。`truncated` 覆�
 - **规则已执行（E6-a）**：数据面按 `ProbeConfig.config_generation` 选 `RULES[2]` 双缓冲表执行规则——
   命中 `BLOCK` 规则时包被 `XDP_DROP`，但仍聚合/采样，聚合 CSV 出现 `action=block, rule_id=1-based`；
   未命中时默认放行，`rule_id=0`。只有 bootstrap（`config_generation=0`）跳过规则表查找。
-  已发布的空规则表仍有代号。配置切换会刷新旧窗口。小端环境中上报的 `key_hash` 与契约向量 A/B 不符，见 [复算结果](verification/REPORT-e6.md)。
+  已发布的空规则表仍有代号。配置切换会刷新旧窗口。上报的 `key_hash` 直接使用目的端口的网络序字节，历史窗口重试应沿用原哈希，见 [复算结果](verification/REPORT-e6.md)。
   E6-b 的默认拒绝策略尚未启用，E6-c 的分片端口补齐尚未实现。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
   聚合与样本上报（见上节），`control-center/` 的 `AgentControl` 六个方法已就绪（`Watch` 未实现）；
   E10 的特权 agent Pod 已在本地 k3d 实跑，E8-5 验收输出 `report_sample=33`；CI 的 L3 档在

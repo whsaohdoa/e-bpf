@@ -47,7 +47,8 @@ pub fn key_hash_input(k: &AggKey) -> [u8; 56] {
     out[17..21].copy_from_slice(&k.rule_id.to_be_bytes());
     out[21..37].copy_from_slice(&k.src_prefix);
     out[37..53].copy_from_slice(&k.dst_addr);
-    out[53..55].copy_from_slice(&k.dst_port.to_be_bytes());
+    // AggKey already stores the port in network byte order.
+    out[53..55].copy_from_slice(&k.dst_port.to_ne_bytes());
     out[55] = k.protocol;
     out
 }
@@ -114,7 +115,7 @@ mod tests {
             family: FAMILY_IPV4,
             src_prefix: v4([10, 0, 1, 0]),
             dst_addr: v4([10, 0, 2, 5]),
-            dst_port: 8080,
+            dst_port: 8080u16.to_be(),
             protocol: 6,
             action: ACTION_PASS,
             reason: 0,
@@ -139,7 +140,7 @@ mod tests {
             family: FAMILY_IPV6,
             src_prefix: [0xfd, 0x00, 0x00, 0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             dst_addr: [0xfd, 0x00, 0x00, 0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            dst_port: 5353,
+            dst_port: 5353u16.to_be(),
             protocol: 17,
             action: ACTION_PASS,
             reason: 0,

@@ -20,7 +20,7 @@
 
 | ID | 来源文件:行 | 一句话内容 | 状态 | 证据 | 备注 |
 |---|---|---|---|---|---|
-| E6 | `docs/Train0-Plan-6x1.md:57` · [#31](https://github.com/whsaohdoa/e-bpf/issues/31) | 规则执行、优先级、默认策略 | E6-a 验收阻塞 | #38 ABI、#39 执行已合入，E-08/E-09 通过。[实测报告](../verification/REPORT-e6.md) 记录业务 A/B 哈希不符 | 单独修复端口字节序并复验，排查旧用例耗时增长。E6-b 默认策略与 fail-closed 待决策，E6-c 分片缓存与端口补齐另排 |
+| E6 | `docs/Train0-Plan-6x1.md:57` · [#31](https://github.com/whsaohdoa/e-bpf/issues/31) | 规则执行、优先级、默认策略 | E6-a 验收阻塞 | #38 ABI、#39 执行已合入，E-08/E-09 通过。[实测报告](../verification/REPORT-e6.md) 记录端口字节序修复后业务 A/B 复算通过 | 排查旧用例耗时增长。E6-b 默认策略与 fail-closed 待决策，E6-c 分片缓存与端口补齐另排 |
 | S1-3 | `docs/Train0-Plan-6x1.md:429` | 登录/会话/JWT、RBAC3、SoD | 未开始 | `control-center/README.md:120` | W2 计划项，已滑到 W3；report 查询出口不在这里，见 S2-6/S2-7 行 |
 | E1/E3/E5 | `control-center/README.md:133`；`docs/Train0-Plan-6x1.md:36` | 6 个负向用例自动化 | 未开始 | 仅有 `/api/machines` 一条形状断言 | 依赖 S1-3 |
 | T4.2 复跑 | `control-center/docs/plan-control-plane-impl.md:340` | 对已归档的 T4.1–T4.2 做实机复跑并记录 P95 | 待核实 | `control-center/scripts/smoke.sh:96-106`；`control-center/app/src/test/java/dev/train0/cc/control/PollingLatencyTest.java:96-99` | 原 T4.1–T4.2 行已归档；需要 compose 环境，数值回填 `docs/STATUS.md` §3/§6 |

@@ -1,12 +1,12 @@
 # E6-a 规则执行验收记录
 
-**结论为暂不关闭**。业务样本重建的 A/B 哈希违反契约，既有 L3 用例合计耗时也高于基线。保留失败断言，生产修复与耗时排查单独处理。[Issue #31](https://github.com/whsaohdoa/e-bpf/issues/31) 继续开放。
+**结论为暂不关闭**。目的端口字节序已修复，业务 A/B 复算通过（§3）。既有 L3 用例合计耗时仍待复核（§4）。[Issue #31](https://github.com/whsaohdoa/e-bpf/issues/31) 继续开放。
 
-2026-12-14（上海），依据 [v0.4 §5.4、§7–§9](../docs/design/E6-rule-execution-plan.md) 与 [契约 §7.3](../docs/Control-Agent-API-v2.md#73-测试向量)。基线 [#38](https://github.com/whsaohdoa/e-bpf/pull/38) `5e4b6a5`，规则接线 [#39](https://github.com/whsaohdoa/e-bpf/pull/39) `4fe989d`，主线 `01e4343`，本轮测试代码 `6280d4e`、`d98dabe`。无生产代码、ABI、CSV、proto 或冻结向量变更。排除 E6-b 默认拒绝、E6-c 分片缓存、E11 及控制面部署。
+2026-12-14（上海），依据 [v0.4 §5.4、§7–§9](../docs/design/E6-rule-execution-plan.md) 与 [契约 §7.3](../docs/Control-Agent-API-v2.md#73-测试向量)。基线 [#38](https://github.com/whsaohdoa/e-bpf/pull/38) `5e4b6a5`，规则接线 [#39](https://github.com/whsaohdoa/e-bpf/pull/39) `4fe989d`，主线 `01e4343`，修复前的测试代码 `6280d4e`、`d98dabe`。无生产代码、ABI、CSV、proto 或冻结向量变更。排除 E6-b 默认拒绝、E6-c 分片缓存、E11 及控制面部署。
 
 环境为特权 aya-dev，WSL2 6.6.87.2-microsoft-standard-WSL2，x86_64，20 CPU，Rust 1.99.1，nightly 1.101.0（41089d07a），bpftool 7.4.0。Docker 后端中断后已恢复，以下采用完成的重跑结果。未安装 nextest，xtask 回退到 cargo test。
 
-## 1. 验收矩阵
+## 1. 验收矩阵（修复前）
 
 | 设计要求 | 已有自动化与缺口 | 本轮处理和实测 |
 |---|---|---|
@@ -30,16 +30,20 @@ L0 合计 224/226（agent 149、probe 43/45、common 32）。`--layer all` 退�
 - E-09 使用独立 veth，同一 UDP/53 帧各发 10 次。generation 1 拦截 53，等待 STATS 后 drain，尚无聚合行。改为 generation 2 拦截 8080，apply 返回时已写旧窗 block/1/10、complete=0 和 1 条样本。按单调时钟进入新窗，tick 后得到 pass/0/10、complete=1。旧窗结束和新窗开始均为 1797187588581 ms。退出后旧行未改，2 行聚合、2 行样本、20 包，缺配置、溢出、采样失败、畸形和迟到均为 0，已 detach。
 - 单跑 E-08/E-09 分别为 0.86/1.03 s。全套默认对象 8/8（2.43 s），small-maps 1/1（0.41 s）。E-09 验证驱动回读代号，信封版本由 agent 测试覆盖。未验证切换瞬间持续并发到包。
 
-## 3. 阻塞项与影响
+## 3. 目的端口字节序与复验
 
-`cargo xtask test --layer l0` 复现 `sample_path_contract_a/b`。用 IPv4 TCP fixture 设置 10.0.1.7 → 10.0.2.5:8080，经 parse_ip、evaluate、SampleEvent、AggKey::from_sample 重建 /24 键。判决分别为 (0,0,0) 和 (1,1,1)。56 B 输入仅偏移 53–54 不符，实际尾部 `901f06`，规范为 `1f9006`。
+修复前，`cargo xtask test --layer l0` 复现 `sample_path_contract_a/b`。用 IPv4 TCP fixture 设置 10.0.1.7 → 10.0.2.5:8080，经 parse_ip、evaluate、SampleEvent、AggKey::from_sample 重建 /24 键。判决分别为 (0,0,0) 和 (1,1,1)。56 B 输入仅偏移 53–54 不符，实际尾部 `901f06`，规范为 `1f9006`。
 
 | 向量 | 冻结 SHA-256 | 业务路径实测 |
 |---|---|---|
 | A | `2bd3476570235caf978971eac565dc1e63931786ae3c817bd31ea795c3e23c4a` | `b0e8f45ac47168c72056fc7db0dcdcbe99ee646150e3b193b54478cdfc33eebc` |
 | B | `2da4fcf437006d16db67fb98e71cc0d6e5248715e11ef6d4811786a7b6f8f115` | `7c797ebb54338ccdb0f167c5612cf76cd59f814ce1363060ef95a50c7b7c896a` |
 
-[解析器](../probe-common/src/parse.rs) 按原始网络序保存端口，from_sample 原样复制，key_hash_input 再调用 to_be_bytes()，导致小端机器上两个不同的端口字节颠倒。固定测试直接给主机序数值 8080，未覆盖此差异。[样本](../probe/src/pipeline.rs) 和 [聚合上报](../agent/src/report.rs) 共用同一函数，内部关联仍可成功，但外部按显式维度复算会不一致。修复前需评估历史幂等键和重放去重。C 仅验证固定键，未跑 IPv6 业务路径。
+[解析器](../probe-common/src/parse.rs) 按原始网络序保存端口，from_sample 原样复制，key_hash_input 再调用 to_be_bytes()，导致小端机器上两个不同的端口字节颠倒。固定测试直接给主机序数值 8080，未覆盖此差异。[样本](../probe/src/pipeline.rs) 和 [聚合上报](../agent/src/report.rs) 共用同一函数，内部关联仍可成功，但外部按显式维度复算会不一致。C 仅验证固定键，未跑 IPv6 业务路径。
+
+**修复后**，`key_hash_input` 用 `to_ne_bytes()` 直接取出端口的网络序字节。固定键也按网络序构造，契约向量和业务断言均保留。`cargo xtask test --layer l0` 通过 226/226，含固定 A/B/C 与业务 A/B。
+
+**历史窗口**按 `(agent_id, window_id, key_hash)` 去重（[契约 §2.5](../docs/Control-Agent-API-v2.md#25-幂等)）。样本和聚合行入队前已写入哈希，原样重试保留原键。小端平台上，若端口的两个字节不同，用新版重新生成旧窗口会改变哈希，可能重复入库。此次未改写历史数据。
 
 ## 4. 性能与资源
 
@@ -80,4 +84,4 @@ cargo build --release -p probe
 MODE=new PROBE_NEW="$PWD/target/release/probe" PPS=100000 DUR=5 PAYLOAD=64 RUN_TAG="$(date +%s)" cargo xtask e2e --legacy --script run_perf.sh
 ```
 
-运行期间另开终端用 `bpftool net show dev perf0` 获取程序 ID，`bpftool prog show id <id>` 与 `bpftool map show id <map_id>` 核对资源。现场数据在 `target/e2e/` 和指定的 `PERF_DIR` 中，不入库。回退本 PR 只移除测试与说明，不改变线上行为，也不会解决哈希偏差。
+运行期间另开终端用 `bpftool net show dev perf0` 获取程序 ID，`bpftool prog show id <id>` 与 `bpftool map show id <map_id>` 核对资源。现场数据在 `target/e2e/` 和指定的 `PERF_DIR` 中，不入库。回退字节序修复会恢复旧哈希，使小端平台上的业务 A/B 复算再次失败。
