@@ -1,0 +1,6 @@
+seed = 42
+rate_pps = 100
+[[profile]]
+name = "invalid"
+l3 = { family = 4, src = "127.0.0.1", dst = "127.0.0.2" }
+l4 = { proto = "udp", sport = 40000, dport = 65536 }
