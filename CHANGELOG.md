@@ -15,6 +15,7 @@
 ### Added
 
 - 新增开发工具 traffic 与离线帧字节验证，见 traffic/src/frame.rs 的 GT-05（#54）。
+- 正式采纳 ADR-0018 开发期造流与离线对账决策（待补 PR 编号）。
 
 - 流程规范 `docs/PROCESS.md`：范围与原则、分支命名、提交、PR 与评审降配、合并发布、Issue、ADR、DoD、反例、责任矩阵、文档关系（本 PR）。
 - 状态与索引文档：`docs/STATUS.md`（唯一状态看板）、`docs/backlog.md`（未排期池）、`docs/README.md`（文档索引）、`docs/adr/`（架构决策记录）、`docs/runbooks/`（操作手顺）（本 PR）。

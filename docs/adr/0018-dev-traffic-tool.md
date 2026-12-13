@@ -1,8 +1,8 @@
 # ADR-0018 开发期造流与离线对账
 
-- 状态：提议（待 Train0 维护者确认 D1、D9 与 Q8、Q9 的边界，阻塞正式采纳）
+- 状态：已接受
 - 日期：2026-12-14
-- 决策者：待定
+- 决策者：Train0 维护者（用户于 2026-12-14 确认采纳）
 - 影响面：开发工具、测试分层、场景与离线验收
 
 ## 背景
@@ -46,6 +46,7 @@
 
 - `Cargo.toml:1-35`、`xtask/src/main.rs:155-170`、`.github/workflows/ci.yml:68-81`
 - `testkit/src/csv.rs:14-84`、`probe/src/sink.rs:522-571`、`probe/tests/fixtures/frames/index.tsv:1-17`
+- 用户于 2026-12-14 确认正式采纳 ADR-0018（会话确认，仓库内不可复核）
 
 ## 关联
 
