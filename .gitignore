@@ -16,3 +16,7 @@ target/
 # `out/ci/chain/` is uploaded as an artifact by `.github/workflows/chain.yml`; nothing
 # under `out/` is ever committed. Do not add a second output directory.
 out/
+
+# Local agent-runtime overrides (dsh loads AGENTS.local.md automatically).
+# Machine-specific, one per agent runtime; never commit it.
+AGENTS.local.md
