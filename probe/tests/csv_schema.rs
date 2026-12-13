@@ -24,7 +24,8 @@ use probe::{
     sink::{AggCsvSink, AggSink, CsvSink, Event, Sink},
 };
 use probe_common::{
-    ACTION_PASS, AggKey, CONFIG_VERSION, DIRECTION_INGRESS, FAMILY_IPV4, FAMILY_IPV6, ProbeConfig,
+    ACTION_BLOCK, ACTION_PASS, AggKey, CONFIG_VERSION, DIRECTION_INGRESS, FAMILY_IPV4, FAMILY_IPV6,
+    ProbeConfig, REASON_RULE_MATCH,
 };
 
 const SAMPLE_COLUMNS: usize = 7;
@@ -308,7 +309,7 @@ fn c_schema_02_aggregate_csv_is_sixteen_typed_columns() {
     let config = test_config();
     let clock = Clock::new(1_000_000_000, 0);
 
-    let rows_in = [
+    let mut rows_in = [
         agg_record(
             0,
             FAMILY_IPV4,
@@ -327,6 +328,9 @@ fn c_schema_02_aggregate_csv_is_sixteen_typed_columns() {
         ),
     ];
 
+    rows_in[0].key.action = ACTION_BLOCK;
+    rows_in[0].key.rule_id = 1;
+    rows_in[0].key.reason = REASON_RULE_MATCH as u8;
     let mut sink =
         AggCsvSink::create(&path, "veth0", false, config, clock).expect("create aggregate CSV");
     sink.write_rows(&rows_in).expect("write aggregate rows");
@@ -374,6 +378,8 @@ fn c_schema_02_aggregate_csv_is_sixteen_typed_columns() {
         assert_eq!(row[15], "1", "closed windows are complete");
     }
 
+    assert_eq!(&rows[1][8..10], ["block", "1"]);
+    assert_eq!(&rows[2][8..10], ["pass", "0"]);
     assert_eq!(rows[1][4], "10.99.0.0/24");
     assert_eq!(rows[2][4], "fd00:99::/64");
 

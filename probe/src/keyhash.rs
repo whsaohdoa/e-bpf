@@ -73,7 +73,10 @@ pub fn key_hash_hex(k: &AggKey) -> String {
 
 #[cfg(test)]
 mod tests {
-    use probe_common::{ACTION_BLOCK, ACTION_PASS, DIRECTION_INGRESS, FAMILY_IPV4, FAMILY_IPV6};
+    use probe_common::{
+        ACTION_BLOCK, ACTION_PASS, CONFIG_VERSION, DIRECTION_INGRESS, FAMILY_IPV4, FAMILY_IPV6,
+        MatchFields, ProbeConfig, RuleEntry, SampleEvent, evaluate, parse::parse_ip,
+    };
 
     use super::*;
 
@@ -142,6 +145,83 @@ mod tests {
             reason: 0,
             pad: [0; 5],
         }
+    }
+
+    // Exercise the same network-order ports as the kernel and ring reader.
+    fn sample_key(rule_count: usize) -> AggKey {
+        let mut frame = *include_bytes!("../tests/fixtures/frames/ipv4_tcp.bin");
+        frame[26..30].copy_from_slice(&[10, 0, 1, 7]);
+        frame[30..34].copy_from_slice(&[10, 0, 2, 5]);
+        frame[36..38].copy_from_slice(&8080u16.to_be_bytes());
+        let pkt = parse_ip(&frame[..]).unwrap();
+        assert_eq!(u16::from_be(pkt.dst_port), 8080);
+        let fields = MatchFields {
+            src: pkt.src,
+            dst: pkt.dst,
+            dst_port: pkt.dst_port,
+            family: pkt.family,
+            protocol: pkt.protocol,
+            flags: 0,
+            pad: 0,
+        };
+        let rule = RuleEntry {
+            rule_index: 1,
+            priority: 10,
+            action: ACTION_BLOCK,
+            dst_port_count: 1,
+            dst_ports: [8080u16.to_be(), 0, 0, 0, 0, 0, 0, 0],
+            ..RuleEntry::default()
+        };
+        let cfg = ProbeConfig {
+            version: CONFIG_VERSION,
+            config_generation: 1,
+            window_ns: 1_000_000_000,
+            grace_ns: 0,
+            ipv4_prefix_len: 24,
+            ipv6_prefix_len: 64,
+            default_action: ACTION_PASS,
+            pad: [0; 5],
+        };
+        let decision = evaluate(&[rule], rule_count, &fields, cfg.default_action);
+        let sample = SampleEvent {
+            ts_ns: cfg.window_ns,
+            window_id: 1,
+            src_addr: pkt.src,
+            dst_addr: pkt.dst,
+            src_port: pkt.src_port,
+            dst_port: pkt.dst_port,
+            protocol: pkt.protocol,
+            family: pkt.family,
+            action: decision.action,
+            reason: decision.reason as u8,
+            rule_id: decision.rule_id,
+            reserved: 0,
+        };
+        AggKey::from_sample(&sample, &cfg)
+    }
+
+    #[test]
+    fn sample_path_contract_a() {
+        let key = sample_key(0);
+        assert_eq!((key.action, key.reason, key.rule_id), (ACTION_PASS, 0, 0));
+        assert_eq!(
+            key_hash_hex(&key),
+            HASH_A,
+            "input={}",
+            bytes_to_hex(&key_hash_input(&key))
+        );
+    }
+
+    #[test]
+    fn sample_path_contract_b() {
+        let key = sample_key(1);
+        assert_eq!((key.action, key.reason, key.rule_id), (ACTION_BLOCK, 1, 1));
+        assert_eq!(
+            key_hash_hex(&key),
+            HASH_B,
+            "input={}",
+            bytes_to_hex(&key_hash_input(&key))
+        );
     }
 
     #[test]

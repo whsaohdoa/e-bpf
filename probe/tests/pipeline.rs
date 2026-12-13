@@ -1422,6 +1422,7 @@ fn p17_blocked_rows_carry_action_and_rule_id() -> Result<()> {
     let mut blocked = sample(ms(1), window_ns, src, dst, 443, 6);
     blocked.action = ACTION_BLOCK;
     blocked.rule_id = 1;
+    blocked.reason = probe_common::REASON_RULE_MATCH as u8;
     harness.raw(record_of(&blocked));
     harness.kernel.insert(
         AggKey::from_sample(&blocked, &harness.config),
@@ -1452,6 +1453,18 @@ fn p17_blocked_rows_carry_action_and_rule_id() -> Result<()> {
         .find(|row| row.key.action == ACTION_PASS)
         .expect("the passed row");
     assert_eq!(blocked_row.key.rule_id, 1);
+    assert_eq!(blocked_row.key.reason, 1);
+    assert_eq!(finished.report_samples.len(), 2);
+    for row in &finished.aggs {
+        assert!(
+            finished
+                .report_samples
+                .iter()
+                .any(|sample| sample.block == (row.key.action == ACTION_BLOCK)
+                    && sample.key_hash == probe::keyhash::key_hash(&row.key)),
+            "missing sample for {row:?}"
+        );
+    }
     assert_eq!(blocked_row.count, 3);
     assert_eq!(passed_row.key.rule_id, 0);
     assert_eq!(passed_row.count, 2);
