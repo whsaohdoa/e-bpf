@@ -6,6 +6,7 @@ members = [
     "probe-common",
     "probe-ebpf",
     "testkit",
+    "traffic",
     "xtask",
 ]
 # `xtask` stays out of the default members: `cargo build`/`cargo test` should
@@ -13,6 +14,7 @@ members = [
 default-members = ["probe", "probe-common"]
 
 [workspace.package]
+version = "0.1.0"
 license = "MIT OR Apache-2.0"
 edition = "2024"
 

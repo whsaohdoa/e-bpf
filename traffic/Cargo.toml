@@ -1,0 +1,16 @@
+[package]
+name = "traffic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "traffic"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
