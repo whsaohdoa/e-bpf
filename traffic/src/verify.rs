@@ -165,7 +165,8 @@ pub fn compare(s: &Scenario, count: u64, table: &CsvTable, opt: &Options) -> io:
     let mut expected = Counts::new();
     let mut rejected = 0;
     for n in 0..count {
-        let elapsed = n * 1000 / s.rate;
+        // Use the same 1 ms batches as Schedule, including fractional rates.
+        let elapsed = ((n + 1) * 1000).div_ceil(s.rate) - 1;
         let w = start
             .checked_add(elapsed / width * width)
             .ok_or_else(|| invalid("window overflow"))?;

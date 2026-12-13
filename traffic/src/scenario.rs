@@ -55,6 +55,7 @@ pub struct Profile {
     pub weight: u32,
     pub flow: Option<Flow>,
     pub labels: Vec<Label>,
+    pub files: Vec<String>,
     fixtures: Vec<Option<Tuple>>,
 }
 impl Profile {
@@ -140,6 +141,7 @@ impl Raw {
             weight: self.weight,
             flow: None,
             labels: vec![],
+            files: vec![],
             fixtures: vec![],
         };
         if profile.name.trim().is_empty() {
@@ -158,9 +160,10 @@ impl Raw {
             {
                 return Err("fixtures must be nonempty and exclusive");
             }
-            for name in names {
+            profile.files = names;
+            for name in &profile.files {
                 let spec = table
-                    .and_then(|t| t.specs.iter().find(|s| s.file == name))
+                    .and_then(|t| t.specs.iter().find(|s| &s.file == name))
                     .ok_or("fixtures unknown file")?;
                 let t = frame::parse(&spec.bytes).ok();
                 profile.fixtures.push(t);
@@ -254,7 +257,7 @@ impl Raw {
 
 pub fn load(text: &str, prefix: Prefix, strict: bool) -> io::Result<Scenario> {
     let error = |off: usize, msg: &str| {
-        let before = &text[..off];
+        let before = &text[..text.floor_char_boundary(off)];
         let line =
             before.lines().count() + usize::from(before.is_empty() || before.ends_with('\n'));
         let col = before
