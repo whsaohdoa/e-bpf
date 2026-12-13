@@ -1,11 +1,11 @@
-//! Privileged end-to-end cases E-01..E-08 (TEST-PLAN §5.4).
+//! Privileged end-to-end cases E-01..E-09 (TEST-PLAN §5.4).
 //!
 //! These cases need root, an XDP-capable kernel and the ability to create veth
 //! pairs, so they are `#[ignore]`d: a plain `cargo test` never picks them up and
 //! the unprivileged L0–L2 gates stay unchanged.  Run them with
 //!
 //! ```text
-//! cargo xtask e2e              # all eight cases, two build passes, -j 4
+//! cargo xtask e2e              # all nine cases, two build passes, -j 4
 //! cargo xtask e2e --case e03   # one case
 //! ```
 //!
@@ -586,35 +586,7 @@ fn case_e08_rule_block() {
         .expect("e08: build tokio runtime");
     let _guard = runtime.enter();
 
-    let clock = wall_clock().unwrap();
-    let options = ProbeOptions {
-        iface: iface.clone(),
-        sink: SinkKind::Csv,
-        out: env.samples_csv(),
-        agg_out: env.aggregates_csv(),
-        append: false,
-        flush_ms: 10,
-        scan_ms: 10,
-        clock: Some(clock),
-    };
-    // Bootstrap: generation 0 is the reserved "no rule table yet" handshake the
-    // probe binary performs at startup (`app.rs::validate`).
-    let bootstrap = probe_config(0, window_ns);
-    let sink = options.create_sink().unwrap();
-    let agg_sink = options.create_agg_sink(bootstrap, clock).unwrap();
-    let sample_sink: Box<dyn SampleSink + Send> = Box::new(NullSampleSink);
-
-    let mut probe = Probe::attach(&options, bootstrap, sink, agg_sink, sample_sink)
-        .unwrap_or_else(|err| panic!("e08: attach: {err:#}"));
-    assert_eq!(
-        probe.config().config_generation,
-        0,
-        "the bootstrap configuration never installs rules"
-    );
-    assert!(
-        net::xdp_prog_id(&iface).unwrap().is_some(),
-        "the case probe must be attached"
-    );
+    let mut probe = attach_csv_probe(&env, window_ns);
 
     // Publish generation 1: block every frame whose UDP destination port is 8080.
     let rule = RuleEntry {
@@ -732,6 +704,132 @@ fn case_e08_rule_block() {
         net::xdp_prog_id(&iface).unwrap().is_none(),
         "detach must remove the program"
     );
+}
+
+fn attach_csv_probe(env: &Env, window_ns: u64) -> Probe {
+    let clock = wall_clock().unwrap();
+    let options = ProbeOptions {
+        iface: env.pair.probe_iface().to_owned(),
+        sink: SinkKind::Csv,
+        out: env.samples_csv(),
+        agg_out: env.aggregates_csv(),
+        append: false,
+        flush_ms: 10,
+        scan_ms: 10,
+        clock: Some(clock),
+    };
+    // Bootstrap: generation 0 is the reserved "no rule table yet" handshake the
+    // probe binary performs at startup (`app.rs::validate`).
+    let bootstrap = probe_config(0, window_ns);
+    let sink = options.create_sink().unwrap();
+    let agg_sink = options.create_agg_sink(bootstrap, clock).unwrap();
+    let sample_sink: Box<dyn SampleSink + Send> = Box::new(NullSampleSink);
+
+    let probe = Probe::attach(&options, bootstrap, sink, agg_sink, sample_sink)
+        .unwrap_or_else(|err| panic!("{}: attach: {err:#}", env.case()));
+    assert_eq!(
+        probe.config().config_generation,
+        0,
+        "the bootstrap configuration never installs rules"
+    );
+    assert!(
+        net::xdp_prog_id(env.pair.probe_iface()).unwrap().is_some(),
+        "the case probe must be attached"
+    );
+
+    probe
+}
+
+/// E-09: apply must settle pending data before any new traffic or close scan.
+#[test]
+#[ignore = "privileged: run with `cargo xtask e2e --case e09`"]
+fn case_e09_rule_hot_update() {
+    let env = Env::new("e09");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let window_ns = WINDOW_MS * NANOS_PER_MS;
+    let mut probe = attach_csv_probe(&env, window_ns);
+    let rule = |port: u16| RuleEntry {
+        rule_index: 1,
+        priority: 1,
+        dst_port_count: 1,
+        dst_ports: [port.to_be(), 0, 0, 0, 0, 0, 0, 0],
+        action: ACTION_BLOCK,
+        ..RuleEntry::default()
+    };
+    let first = probe
+        .apply_config(probe_config(1, window_ns), &[rule(PASS_PORT)])
+        .expect("e09: publish generation 1");
+    assert_eq!(first.config_generation, 1);
+    assert_eq!(probe.config().config_generation, 1);
+
+    // The same fixture changes from blocked to unmatched. No IP address or
+    // socket is needed on this pair, even when E-08 runs concurrently.
+    let sender = env.sender();
+    let frame = env.frame("ipv4_udp.bin");
+    let path = env.aggregates_csv();
+    wait_window_start(window_ns);
+    let start = net::monotonic_ns() / window_ns;
+    assert_eq!(sender.send_repeat(&frame, BURST).unwrap(), BURST);
+    wait_for("e09: generation 1 burst in STATS", || {
+        (probe.kernel_counters().packets_total >= BURST as u64).then_some(())
+    });
+    probe.drain();
+    assert!(env.aggs().is_empty());
+    let second = probe
+        .apply_config(probe_config(2, window_ns), &[rule(BLOCKED_PORT)])
+        .expect("e09: publish generation 2");
+    assert_eq!(second.config_generation, 2);
+    assert_eq!(probe.config().config_generation, 2);
+    assert_eq!(probe.kernel_counters().config_missing, 0);
+    let old = env.aggs();
+    assert_eq!(old.len(), 1, "e09: pending row at apply: {old:?}");
+    assert_eq!((old[0].action.as_str(), old[0].rule_id), ("block", 1));
+    assert!(!old[0].window_complete);
+    assert_eq!(old[0].count, BURST as u64);
+    assert_eq!(env.samples().len(), 1, "e09: old sample flushed at apply");
+
+    wait_for("e09: fresh generation 2 window", || {
+        let now = net::monotonic_ns();
+        (now / window_ns > start && now % window_ns < window_ns / 10).then_some(())
+    });
+    assert_eq!(sender.send_repeat(&frame, BURST).unwrap(), BURST);
+    let rows = wait_aggs_pumping(
+        &path,
+        || {
+            probe
+                .tick(net::monotonic_ns())
+                .expect("e09: tick generation 2")
+        },
+        |rows| total_count(rows) >= (2 * BURST) as u64,
+    );
+    assert_eq!(rows.len(), 2, "e09: one row per generation: {rows:?}");
+    assert_eq!(rows[0], old[0], "e09: old row changed");
+    assert!(rows[1].window_start_ms >= rows[0].window_end_ms, "{rows:?}");
+    assert!(rows[1].window_complete);
+    assert_eq!((rows[1].action.as_str(), rows[1].rule_id), ("pass", 0));
+    assert_eq!(rows[1].count, BURST as u64);
+    for row in &rows {
+        assert_eq!((row.dst_port, row.protocol), (PASS_PORT, 17));
+        assert!(!row.degraded && !row.sample_dropped, "{row:?}");
+    }
+    let summary = probe.shutdown().expect("e09: shutdown");
+    assert_eq!(summary.kernel.packets_total, total_count(&rows));
+    assert_eq!(summary.kernel.config_missing, 0);
+    assert_eq!(summary.kernel.agg_overflow, 0);
+    assert_eq!(summary.kernel.sample_failed, 0);
+    assert_eq!(summary.stats.malformed, 0);
+    assert_eq!(summary.late_dropped, 0);
+    assert_eq!(
+        (summary.stats.agg_records, summary.stats.sample_rows),
+        (2, 2)
+    );
+    assert_eq!(env.aggs(), rows);
+    probe.detach();
+    assert_eq!(net::xdp_prog_id(env.pair.probe_iface()).unwrap(), None);
 }
 
 /// Rewrites the UDP destination port of an IPv4 frame.
