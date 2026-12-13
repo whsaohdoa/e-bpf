@@ -78,6 +78,7 @@ jobs:
               - 'probe-common/**'
               - 'probe-ebpf/**'
               - 'testkit/**'
+              - 'traffic/**'
               - 'xtask/**'
               - 'scripts/ci/**'
               - 'Dockerfile.ci'

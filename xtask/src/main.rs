@@ -153,7 +153,7 @@ fn test(args: &[String]) -> Result<ExitCode, String> {
 fn run_layer(layer: Layer, nextest: bool) -> Result<(), String> {
     match layer {
         Layer::L0 => {
-            // `probe`, `probe-common` and `agent` own the unit tests; naming
+            // These packages own the unit tests; naming
             // them explicitly keeps the layer identical when a test file is
             // added to another member later.
             let mut args = runner_args(nextest, layer)?;
@@ -164,6 +164,8 @@ fn run_layer(layer: Layer, nextest: bool) -> Result<(), String> {
                 "probe-common".into(),
                 "-p".into(),
                 "agent".into(),
+                "-p".into(),
+                "traffic".into(),
             ]);
             args.push("--lib".into());
             // Collect ABI results even if another library fails its contract.
