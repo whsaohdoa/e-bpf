@@ -26,6 +26,10 @@
 | `verification/REPORT-*.md` | 各切片的验收证据、分层门禁记录、已知限制 | 验收证据的唯一来源 | 某切片验收完成、补跑或证据变化 | 不写状态与计划（状态归 STATUS、计划归 design/Train0） |
 | `docs/runbooks/` | 环境清理、迁移、排障的操作手顺 | 可重复执行的操作步骤 | 环境或步骤变化 | 不写设计理由与决策过程 |
 
+### E6-a 数据面规则执行
+
+[设计 v0.4](design/E6-rule-execution-plan.md) · [验收矩阵、性能实测与契约复算](../verification/REPORT-e6.md)
+
 ### E11 开发期造流器与只读观测台
 
 - [设计草案](design/traffic-generator-plan.md) 说明使用场景、功能边界和设计取舍。

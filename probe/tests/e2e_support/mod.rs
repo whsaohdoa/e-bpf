@@ -1,4 +1,4 @@
-//! Harness shared by the privileged e2e cases (E-01..E-08, TEST-PLAN §5.4).
+//! Harness shared by the privileged e2e cases (E-01..E-09, TEST-PLAN §5.4).
 //!
 //! Every case gets its own veth pair and its own artifact directory under
 //! `target/e2e/<case>/`, so the cases are independent and `cargo xtask e2e -j 4`
@@ -171,7 +171,7 @@ pub fn wait_aggs(path: &Path, ready: impl Fn(&[AggRow]) -> bool) -> Vec<AggRow> 
     })
 }
 
-/// [`wait_aggs`] for a probe the caller owns in-process (E-08).
+/// [`wait_aggs`] for a probe the caller owns in-process (E-08/E-09).
 ///
 /// The subprocess cases let the probe's own event loop scan `AGG`; an
 /// in-process case has to call `drain`/`tick` itself, so this variant runs

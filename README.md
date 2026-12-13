@@ -23,14 +23,14 @@ IPv6，必要时取 TCP/UDP 端口，然后在**内核 per-CPU 哈希表里按�
 - **聚合 CSV**（`--agg-out`，16 列）：每窗口每键一行，`count` 是该窗口内该键的**完整
   包数**。
 
-程序的唯一判决是 `XDP_PASS`：本阶段是纯观察者，不做规则匹配、不丢包、不改包。
+`probe` CLI 以 generation 0 运行，默认放行。`probe-agent` 下发规则后，只有命中 `BLOCK` 才返回 `XDP_DROP`，被拦截的包也参与聚合与采样。
 
 ```
             NIC / veth ingress
                     │
                     ▼
     ┌───────────────────────────────────────────────┐
-    │ probe-ebpf（XDP，恒 XDP_PASS）                 │
+    │ probe-ebpf（XDP，PASS / DROP）                 │
     │  parse Ethernet → [VLAN×2] → IPv4 / IPv6      │
     │  每包恰好一次 bpf_ktime_get_ns()               │
     │  window_id = ts_ns / CONFIG.window_ns          │
@@ -38,7 +38,7 @@ IPv6，必要时取 TCP/UDP 端口，然后在**内核 per-CPU 哈希表里按�
     │  本 CPU 本窗口该键首包 → SAMPLES ringbuf（64B） │
     │  样本预留失败 → STATS[SAMPLE_FAILED]++          │
     └───────────┬───────────────────────┬───────────┘
-                │ CONFIG（启动前写、只读） │ SAMPLES ringbuf 256 KiB
+                │ CONFIG / RULES（按代更新） │ SAMPLES ringbuf 256 KiB
                 ▼                       ▼
     ┌───────────────────────────────────────────────┐
     │ probe（用户态，tokio）                         │
@@ -66,8 +66,7 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 
 ## 数据面流程
 
-1. **入口**：`probe(ctx)` 调用 `try_probe`，无论解析成功与否，返回值都只有
-   `XDP_PASS`。没有 per-packet 日志、格式化或动态分配。
+1. **入口**：`probe(ctx)` 调用 `try_probe`，按优先级升序取首条匹配规则，默认 `XDP_PASS`。没有 per-packet 日志、格式化或动态分配。
 2. **解析**：Ethernet(14 B) → 最多两层 `0x8100`/`0x88A8` VLAN（每层 4 B）→ 按内层
    ethertype 分流：`0x0800 → IPv4`、`0x86DD → IPv6`。其它 ethertype、截断包、
    version/ihl 非法的包直接 `XDP_PASS`，不产生聚合、不产生样本。
@@ -86,7 +85,7 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
    `count` 从 0 变成 1 的那个包就是“本 CPU、本窗口、该键的首包”。
 6. **样本**：仅首包尝试 `SAMPLES.reserve::<SampleEvent>()` 写一条恰好 64 B 的记录；
    ringbuf 满时累加 `STATS[STATS_SAMPLE_FAILED]`，并把该槽位的
-   `AggValue.sample_dropped` 置 1。样本失败**不影响 count**，也不影响 `XDP_PASS`。
+   `AggValue.sample_dropped` 置 1。样本失败**不影响 count**，也不改变规则判决。
 7. **统计**：`STATS` 是 per-CPU array，索引见下；用户态退出时按 CPU 求和。
 
 `AGG` 满（插入失败）时累加 `STATS[STATS_AGG_OVERFLOW]` 并跳过该包的样本尝试，数据面
@@ -96,7 +95,8 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 
 | map | 类型 | 条目数 | key | value | 说明 |
 |---|---|---:|---|---|---|
-| `CONFIG` | `Array` | 1 | `u32` 索引 | `ProbeConfig`（32 B） | attach 前由用户态写入；数据面只读 |
+| `CONFIG` | `Array` | 1 | `u32` 索引 | `ProbeConfig`（32 B） | attach 前初始化，更新时回读校验，数据面只读 |
+| `RULES` | `Array` | 2 | `u32` 索引 | `RuleTable`（2312 B） | agent 更新时先写入并校验下一代槽位，再切换 CONFIG |
 | `AGG` | `PerCpuHashMap` | 131072 | `AggKey`（56 B） | `AggValue`（32 B） | 每 CPU 独立计数；窗口结束后由用户态读走并删除 |
 | `SAMPLES` | `RingBuf` | 256 KiB | — | `SampleEvent`（64 B） | 每 CPU 每窗口每键最多一条首包样本 |
 | `STATS` | `PerCpuArray` | 8 | `u32` 索引 | `u64` | per-CPU 计数器，索引见下表 |
@@ -189,7 +189,7 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 
 E6-a 在 `probe-common` 冻结数据面规则 ABI 与纯函数 `evaluate()`。PR1 冻结 ABI、PR2 完成内核
 接线：数据面按 `ProbeConfig.config_generation` 选 `RULES[2]` 双缓冲表，只有表的 `generation`
-与之精确相等且非 0 时才执行规则；`config_generation = 0`（bootstrap/无规则）时行为与之前
+与之精确相等且非 0 时才执行规则；`config_generation = 0`（bootstrap）时行为与之前
 逐字节一致——0 次额外 lookup、恒 `XDP_PASS`。
 
 `RuleEntry` 逐字段：
@@ -422,15 +422,15 @@ sudo -E ./target/release/probe --iface veth0   # 默认写 /workspace/{packets,a
 ## 验证方式
 
 ```bash
-cargo xtask test   # L0 纯逻辑/ABI → L1 CLI 契约 → L2 进程内管线（无需特权、无需内核）
-cargo xtask e2e    # L3 真机 E-01…E-07（需特权容器，默认 -j 4，全绿约 10–20 秒）
+cargo xtask test   # L0 纯逻辑/ABI → L1 CLI 契约 → L2 进程内管线 → agent（无需特权）
+cargo xtask e2e    # L3 真机 E-01…E-09（需特权容器，默认 --jobs 4）
 ```
 
 L0 是 `aggregate`/`sink`/`ports` 的纯逻辑与 ABI 布局，L1 是 `probe/tests/csv_schema.rs`
-的 CLI 与列序契约，L2 是进程内管线 P-01…P-16（假 AGG map、可脚本化 ringbuf、注入时钟）。
+的 CLI 与列序契约，L2 是进程内管线 P-01…P-18（假 AGG map、可脚本化 ringbuf、注入时钟）。
 L3 是 Rust 驱动的真机层，用例清单、分层细节与证据见 `CONTRIBUTING.md#3-测试与门禁`、
 `verification/REPORT-e2e.md`；性能对比用 `cargo xtask e2e --legacy`（`verification/run_perf.sh`），
-结论见 `verification/REPORT-aggregation.md`。
+聚合基线见 `verification/REPORT-aggregation.md`。规则执行、热更新与哈希复算见 [E6-a 验收报告](verification/REPORT-e6.md)。
 
 快速手工验证：
 
@@ -630,15 +630,15 @@ spool**（不进 deadletter），UNKNOWN 3 次才 deadletter。`truncated` 覆�
 | # | 限制 | 影响 |
 | --- | --- | --- |
 | L1 | 默认放行（fail-open），没有 fail-closed 路径；XDP drop 只来自命中 BLOCK 规则（E6-a） | 默认行为仍是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 |
-| L2 | 规则已执行（E6-a）；`default_action` 只接受 `PASS`（E6-b），端口规则对非首分片/ICMP 不生效（E6-c） | 带 `rules` 的配置由数据面真实拦截；只有 `rules_execution=false` 的旧 agent 才降级 |
+| L2 | 规则已执行（E6-a）；默认动作仅支持 `PASS`，非首分片与 ICMP 缺少可匹配的端口 | 命中 `BLOCK` 的包由数据面拦截；只有 `rules_execution=false` 的旧 agent 才降级 |
 | L3 | `window_id` 高 24 位是 boot epoch、低位是单调窗口号（E8-4） | 宿主重启回零已由 boot epoch 解决；跨 boot 的窗口不合并、已上报历史不回改；`epoch.json` 丢失且离线时 fail-closed 不启动 |
 | L4 | 真控制面的 `Watch` 返回 `UNIMPLEMENTED` | 配置生效延迟退化为心跳间隔（落后 1s / 追平 5s）；推送路径只在 stub 上被测过 |
 | L5 | 单一 CA、无吊销列表 | 吊销只靠 `control.agent.status`，不校验 CRL/OCSP；证书轮换不做 |
 | L6 | 无发布 API 的端到端链路 | G1 只能以 stub 为基准测「推送/心跳 → 拉取 → 校验 → ack」，不是计划 :30 的「发布 API 200 → ack」 |
 
-`rules` 的形状在 proto 里已经冻结（契约 §4），E6-a PR2 起 agent 真实下发规则并在 ack 里声明
+`rules` 的形状在 proto 里已经冻结（契约 §4），E6-a PR2 起 agent 真实下发规则并在 Register 里声明
 `rules_execution=true`：文档里的 `rules` 写进内核双缓冲规则表并执行，命中 BLOCK 的包走
-`XDP_DROP`，仍照常聚合/采样（聚合 CSV 落 `action=block`）；`generation=0`（bootstrap/无规则）
+`XDP_DROP`，仍照常聚合/采样（聚合 CSV 落 `action=block`）；`generation=0`（bootstrap）
 与旧行为逐字节一致。
 
 ### 与数据面老功能的关系
@@ -655,10 +655,9 @@ spool**（不进 deadletter），UNKNOWN 3 次才 deadletter。`truncated` 覆�
 
 - **规则已执行（E6-a）**：数据面按 `ProbeConfig.config_generation` 选 `RULES[2]` 双缓冲表执行规则——
   命中 `BLOCK` 规则时包被 `XDP_DROP`，但仍聚合/采样，聚合 CSV 出现 `action=block, rule_id=1-based`；
-  未命中或 `config_generation = 0`（bootstrap/无规则）时 `action=pass, rule_id=0`，行为与 PR1 前逐字节
-  一致（0 次额外 lookup、恒 `XDP_PASS`）。agent 真实下发规则并在 ack 里声明 `rules_execution=true`。
-  已知限制：`default_action` 仍只接受 `PASS`（E6-b）；端口规则对非首分片/ICMP 不生效（E6-c）；
-  规则热更新属后续 PR（E-09）。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
+  未命中时默认放行，`rule_id=0`。只有 bootstrap（`config_generation=0`）跳过规则表查找。
+  已发布的空规则表仍有代号。配置切换会刷新旧窗口。上报的 `key_hash` 直接使用目的端口的网络序字节，历史窗口重试应沿用原哈希，见 [复算结果](verification/REPORT-e6.md)。
+  E6-b 的默认拒绝策略尚未启用，E6-c 的分片端口补齐尚未实现。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
   聚合与样本上报（见上节），`control-center/` 的 `AgentControl` 六个方法已就绪（`Watch` 未实现）；
   E10 的特权 agent Pod 已在本地 k3d 实跑，E8-5 验收输出 `report_sample=33`；CI 的 L3 档在
   main 上亦已实跑 PASS（2026-12-09 核对，证据：`verification/REPORT-e8.md` §2.5）。`probe` 二进制本身仍然只写本地 CSV、不上报。

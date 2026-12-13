@@ -75,7 +75,7 @@ commands:
   test [--layer l0|l1|l2|agent|all]
                                 run the test layers (default: all)
   bpf                           build the eBPF object; nightly is the default toolchain
-  e2e [--case ID] [--jobs N]    run the privileged L3 driver (E-01..E-08)
+  e2e [--case ID] [--jobs N]    run the privileged L3 driver (E-01..E-09)
   e2e --legacy [--script NAME]  run the leftover bash suite (verification/run_perf.sh)
   send --iface IF [--frames D] [--count N] [--only accept|reject|all]
                                 replay the fixture frame matrix through AF_PACKET
@@ -168,6 +168,10 @@ fn run_layer(layer: Layer, nextest: bool) -> Result<(), String> {
                 "traffic".into(),
             ]);
             args.push("--lib".into());
+            // Collect ABI results even if another library fails its contract.
+            if !nextest {
+                args.push("--no-fail-fast".into());
+            }
             run(cargo_command(&args), layer.describe())
         }
         Layer::Agent => {
@@ -329,7 +333,9 @@ const E2E_WORKSPACE: &str = "/workspace";
 const LEGACY_SCRIPTS: [&str; 1] = ["run_perf.sh"];
 
 /// Test function suffixes in `probe/tests/e2e.rs`, in execution order.
-const E2E_CASES: [&str; 8] = ["e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08"];
+const E2E_CASES: [&str; 9] = [
+    "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08", "e09",
+];
 
 /// Cases that need the `small-maps` data path (AGG shrunk to 1024 entries):
 /// they assert on `agg_overflow`, which the default 131072 entry map cannot
@@ -352,7 +358,7 @@ fn normalize_case(case: &str) -> Result<String, String> {
         Ok(padded)
     } else {
         Err(format!(
-            "unknown e2e case `{case}`: expected one of E-01..E-08\n\n{USAGE}"
+            "unknown e2e case `{case}`: expected one of E-01..E-09\n\n{USAGE}"
         ))
     }
 }

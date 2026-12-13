@@ -261,7 +261,7 @@ message Capabilities {
   repeated uint32 config_schema = 1;
   // Supported default_action values. Train 0: [DEFAULT_ACTION_PASS].
   repeated DefaultAction default_action = 2;
-  // Whether the agent can enforce rules. Train 0: false.
+  // Whether the agent can enforce rules. True for E6-a agents.
   bool rules_execution = 3;
 }
 
@@ -568,7 +568,7 @@ message ConfigNotification {
 | 9 | `aggregates` | `repeated Aggregate` | 是 | 本窗口聚合行（§4.4） |
 | 10 | `samples` | `repeated Sample` | 是 | 本窗口首包样本（display-only）；字段保持 3 个，不变 |
 
-窗口级元数据的强制语义见 §5.5.2。
+窗口级元数据的强制语义见 §5.5.2。`config_version` 取自配置文档信封。内核的 `config_generation` 是本地切换表槽的代号，两者独立，均不进入 §7.2 的哈希输入。
 
 ### 4.4 `Aggregate` 字段与维度语义（v2）
 
@@ -650,7 +650,7 @@ enum Direction {
 
 - `result`：`APPLIED`（写 CONFIG 成功 + 回读校验，规矩见 `probe/probe/src/app.rs:178-181`）/ `REJECTED`（文档不合规，**没动数据面**）/ `FAILED`（校验通过但落地失败，数据面可能已变）。
 - `ACK_RESULT_UNSPECIFIED` 是非法值：控制面收到按 `request.invalid` 记错，**不得**当成 APPLIED。
-- `degraded_features`：接受了但没能生效的能力。Train 0 唯一可能是 `"rules"`。
+- `degraded_features`：接受了但没能生效的能力。E6-a agent 此列表为空，旧 agent 的 `"rules"` 语义见 §6.3。
 - `received_at` 是控制面时钟，G1 用它（§9）。
 - 幂等：同 `(agent_id, version)` 覆盖，保留首次 `applied_at`。
 - `version > desired_version` → `FAILED_PRECONDITION` + `ack.version_unknown`。
@@ -755,7 +755,7 @@ enum Direction {
 
 两个必须写进单测的细节：
 
-1. **`DEFAULT_ACTION_PASS = 0` 在 proto3 里被省略**，所以文档 A 的 12 字节里**没有** `default_action` 字段。缺这个字段 = pass，不是「非法」。控制面要下发 `DROP`（E8 才允许）时值为 1，线上看得见，agent 按 §6.3 硬拒绝。
+1. **`DEFAULT_ACTION_PASS = 0` 在 proto3 里被省略**，所以文档 A 的 12 字节里**没有** `default_action` 字段。缺这个字段 = pass，不是「非法」。`DROP` 的编码值为 1，E6-a agent 按 §6.3 拒绝该配置。默认策略变更归 E6-b。
 2. `grace_ms <= window_ms` 与「`priority` 唯一」proto 表达不了，靠代码校验。
 
 ### 6.3 能力协商（防「ack applied 但没落地」）
@@ -763,7 +763,7 @@ enum Direction {
 | 配置内容 | 允许值 | 越界时 |
 | --- | --- | --- |
 | `default_action` | Train 0 只有 `PASS` | **硬拒绝**：ack `REJECTED` + `config.unsupported_default_action` |
-| `rules` 非空 | `rules_execution=true`（E6-a PR2 起 agent 默认能力） | **真实下发并执行**；只有 `rules_execution=false` 的旧 agent 才**降级接受**：ack `APPLIED` + `degraded_features:["rules"]` |
+| `rules` 非空 | Register 上报 `rules_execution=true`（E6-a） | 应用成功后 ack `APPLIED`，`degraded_features` 为空。只有 `rules_execution=false` 的旧 agent 才**降级接受**：ack `APPLIED` + `degraded_features:["rules"]` |
 | `schema_version` | `capabilities.config_schema` 列出的值 | 拒绝：`config.schema_unsupported` |
 
 为什么区别对待：`default_action` 决定「不匹配时是否放行」，静默忽略等于改了安全语义，所以硬拒绝；`rules` 只是「额外拦截」——E6-a PR2 起 agent 声明 `rules_execution=true` 即真实执行（命中 `BLOCK` 的包 `XDP_DROP`，聚合 CSV 落 `action=block`），只有仍声明 `rules_execution=false` 的旧 agent 才降级，ack 里出现 `degraded_features:["rules"]`，让 Web 能显示「已应用、规则未生效」。
@@ -916,7 +916,7 @@ v2 的配置应用时机（§5.5.2）：`sync_config` 必须等当前未关闭�
 | # | 限制 | 影响 | 详见 |
 | --- | --- | --- | --- |
 | L1 | 数据面恒放行，没有 XDP drop 路径 | 实际行为是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 | §8.1 |
-| L2 | 规则已执行（E6-a）；`default_action` 只允许 `PASS`（E6-b），端口规则对非首分片/ICMP 不生效（E6-c） | 带 `rules` 的配置由数据面真实拦截（`XDP_DROP`）；只有 `rules_execution=false` 的旧 agent 降级，ack 里出现 `degraded_features:["rules"]` | §6.3、`probe/README.md` 已知限制 E6 行 |
+| L2 | 规则已执行（E6-a）；默认策略仅支持 `PASS`，非首分片和 ICMP 无可匹配端口 | 命中 `BLOCK` 的包由数据面拦截（`XDP_DROP`）；只有 `rules_execution=false` 的旧 agent 降级，ack 里出现 `degraded_features:["rules"]` | §6.3、`probe/README.md` 已知限制 E6 行 |
 | L3 | `window_id` 低 40 位来自 `CLOCK_MONOTONIC` | 宿主重启后 mono 回零；E8-4 起高 24 位 `boot_epoch`（state 目录持久化递增）保证窗口号单调，不再覆盖旧行；spool 中无 epoch 的遗留窗口按 §5.5.1 处理 | §5.5.1 |
 | L4 | 真控制面的 `Watch` 返回 `UNIMPLEMENTED` | 配置生效延迟退化为心跳间隔（落后 1s / 追平 5s）；推送路径只在 stub 上被测过 | §3、§9 |
 | L5 | 单一 CA、无吊销列表 | 吊销只靠 `control.agent.status`，不校验 CRL/OCSP；证书轮换不做 | §1.2 |
