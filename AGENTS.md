@@ -52,9 +52,9 @@ git remote -v                  # origin = https://github.com/whsaohdoa/e-bpf.git
 ## 3. 命令速查（细节见 `CONTRIBUTING.md`）
 
 ```bash
-cargo xtask test --layer l0|l1|l2|all   # 分层测试（默认 all：L0→L1→L2，毫秒~秒级）
+cargo xtask test --layer l0|l1|l2|agent|all   # 分层测试（默认 all：L0→L1→L2→agent）
 cargo xtask bpf                          # 只构建 eBPF 对象（nightly + bpf-linker）
-cargo xtask e2e [--case E-0N] [--jobs N]# L3 真机驱动（特权容器），E-01…E-07
+cargo xtask e2e [--case E-0N] [--jobs N]# L3 真机驱动（特权容器），E-01…E-09
 cargo xtask e2e --legacy [--script NAME]# 遗留 bash：目前只剩 verification/run_perf.sh 性能对比
 cargo xtask send --iface IF [--count N]  # 定帧发送器（与 e2e 共用 testkit）
 cargo xtask report                       # 汇总上次 JUnit

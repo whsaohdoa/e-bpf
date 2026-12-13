@@ -120,8 +120,8 @@ item `panic_impl`”。真实 eBPF 构建使用 `--target bpfel-unknown-none` +
 |---|---|---|
 | L0 | `cargo xtask test --layer l0` | `aggregate` / `sink` / `ports` 的纯逻辑单测与 ABI 布局 |
 | L1 | `cargo xtask test --layer l1` | CLI 契约：`probe/tests/csv_schema.rs`（列序、表头、退出码） |
-| L2 | `cargo xtask test --layer l2` | 进程内管线 P-01…P-16：假 AGG map、可脚本化 ringbuf、内存 sink、注入时钟 |
-| L3 | `cargo xtask e2e` | 特权真机驱动 `probe/tests/e2e.rs`，E-01…E-07 |
+| L2 | `cargo xtask test --layer l2` | 进程内管线 P-01…P-18：假 AGG map、可脚本化 ringbuf、内存 sink、注入时钟 |
+| L3 | `cargo xtask e2e` | 特权真机驱动 `probe/tests/e2e.rs`，E-01…E-09 |
 | agent | `cargo xtask test --layer agent` | `-p agent --tests`：进程内 TLS 假控制面 + agent 状态机（不需要 root、不碰内核） |
 
 `cargo xtask test`（不带 `--layer`）按 L0→L1→L2→agent 跑全部；优先用 `cargo nextest`
@@ -157,6 +157,10 @@ L3 用例（`cargo xtask e2e [--case E-0N] [--jobs N]`，默认 `-j 4`，全绿�
 | E-05 | `CONFIG` 版本不匹配：`STATS[CONFIG_MISSING]` 累加，仍 `XDP_PASS`、计数不丢 |
 | E-06 | `--features small-maps`（AGG=1024）+ 1100 个键：`agg_overflow>0` 且键数守恒 |
 | E-07 | 两个 probe 分挂 veth 两端共写一份 CSV（`--append`）：一条 header、两个 iface、无错行 |
+| E-08 | 单条 BLOCK 规则与未命中对照，核对 UDP 接收端、聚合和计数 |
+| E-09 | 同一流量跨代切换规则，核对 apply 时旧窗落盘、新窗判决及退出统计 |
+
+单跑规则回归用 `cargo xtask e2e --case E-08` 或 `cargo xtask e2e --case E-09`。
 
 发帧器由 `cargo xtask send --iface IF [--count N]` 暴露，与用例共用 `testkit` 的 AF_PACKET 实现。
 每个用例自建唯一命名的 veth 对与 `target/e2e/<case>/` 产物目录，`Drop` 负责清理；断言全在
@@ -287,6 +291,7 @@ docker build -f Dockerfile.agent --target check .
 | 外部用法、架构、map/ABI/CSV 契约、产品级限制 | `README.md` |
 | 测试分层设计与用例编号 | `verification/TEST-PLAN.md` |
 | S1–S3 分层测试落地结果 | `verification/REPORT-layered-tests.md` |
+| E6-a 规则执行与热更新 | [验收记录](verification/REPORT-e6.md) |
 | S4 真机 e2e 证据 | `verification/REPORT-e2e.md` |
 | 聚合验收证据（A2–A7） | `verification/REPORT-aggregation.md` |
 | 控制中心边界、部署、迁移 | `control-center/README.md` |
