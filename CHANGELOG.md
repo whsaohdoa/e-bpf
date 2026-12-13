@@ -40,6 +40,7 @@
 
 ### Docs
 
+- 在 `AGENTS.md` 中区分通用约束与 Codex 专属约定，`.gitignore` 排除 dsh 本机配置 `AGENTS.local.md`（#50）。
 - 状态只写在 issue 与 `docs/STATUS.md`，计划文档（`docs/Train0-Plan-6x1.md`）只保留目标与验收门（本 PR）。
 - 明确 `CONTRIBUTING.md` 管构建与门禁命令、`docs/PROCESS.md` 管协同时序（本 PR）。
 - `docs/runbooks/` 新增 agent 侧四篇手顺（worktree、验证环、API 推分支、环境提案）并建 `00-README.md` 索引（#30）。
