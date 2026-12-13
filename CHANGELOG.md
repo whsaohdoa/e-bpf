@@ -15,7 +15,6 @@
 ### Added
 
 - 新增开发工具 traffic 与离线帧字节验证，见 traffic/src/frame.rs 的 GT-05（#54）。
-- 正式采纳 ADR-0018 开发期造流与离线对账决策（#55）。
 
 - 流程规范 `docs/PROCESS.md`：范围与原则、分支命名、提交、PR 与评审降配、合并发布、Issue、ADR、DoD、反例、责任矩阵、文档关系（本 PR）。
 - 状态与索引文档：`docs/STATUS.md`（唯一状态看板）、`docs/backlog.md`（未排期池）、`docs/README.md`（文档索引）、`docs/adr/`（架构决策记录）、`docs/runbooks/`（操作手顺）（本 PR）。
@@ -44,6 +43,7 @@
 ### Docs
 
 - 登记 E11 开发期造流器 ADR-0018 提议与 GT-01…12 验收矩阵，见 verification/TEST-PLAN.md §5.8（#53）。
+- 正式采纳 ADR-0018 开发期造流与离线对账决策（#55）。
 
 - 在 `AGENTS.md` 中区分通用约束与 Codex 专属约定，`.gitignore` 排除 dsh 本机配置 `AGENTS.local.md`（#50）。
 - 状态只写在 issue 与 `docs/STATUS.md`，计划文档（`docs/Train0-Plan-6x1.md`）只保留目标与验收门（本 PR）。
