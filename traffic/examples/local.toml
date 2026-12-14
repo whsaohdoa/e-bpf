@@ -1,0 +1,10 @@
+seed = 42
+rate_pps = 1000
+
+[[profile]]
+name = "dns"
+weight = 3
+l3 = { family = 4, src = "127.0.0.1", dst = "127.0.0.2" }
+l4 = { proto = "udp", sport = "40000-40001", dport = 5300 }
+payload = { size = 32, kind = "seq" }
+dist = { sport = "uniform" }

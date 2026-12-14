@@ -13,6 +13,7 @@ name = "traffic"
 path = "src/main.rs"
 
 [dependencies]
+probe-testkit = { path = "../testkit" }
 serde.workspace = true
 toml.workspace = true
 clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
