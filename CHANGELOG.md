@@ -44,6 +44,7 @@
 ### Docs
 
 - 登记 E11 开发期造流器 ADR-0018 提议与 GT-01…12 验收矩阵，见 verification/TEST-PLAN.md §5.8（#53）。
+- 正式采纳 ADR-0018 开发期造流与离线对账决策（#55）。
 
 - 在 `AGENTS.md` 中区分通用约束与 Codex 专属约定，`.gitignore` 排除 dsh 本机配置 `AGENTS.local.md`（#50）。
 - 状态只写在 issue 与 `docs/STATUS.md`，计划文档（`docs/Train0-Plan-6x1.md`）只保留目标与验收门（本 PR）。
