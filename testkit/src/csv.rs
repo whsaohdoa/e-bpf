@@ -114,6 +114,24 @@ fn split(line: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_reader_rejects_partial_rows_and_runtime_reader_tolerates_them() {
+        let path = PathBuf::from("aggregates.csv");
+        let text = "window,count\n1000,4\n2000\n";
+
+        let runtime = CsvTable::parse(path.clone(), text, false).unwrap();
+        assert_eq!(runtime.rows, [vec!["1000".to_string(), "4".to_string()]]);
+
+        let error = CsvTable::parse(path, text, true).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "CSV record 3: expected 2 fields, got 1");
+    }
+}
+
 fn field<'a>(header: &'a [String], record: &'a [String], name: &str) -> io::Result<&'a str> {
     let index = header
         .iter()
