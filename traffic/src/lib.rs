@@ -2,6 +2,7 @@
 
 pub mod frame;
 pub mod model;
+pub mod plan;
 pub mod scenario;
 #[cfg(test)]
 mod scenario_tests;

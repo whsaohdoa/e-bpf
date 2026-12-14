@@ -1,0 +1,20 @@
+seed = 42
+rate_pps = 400
+[[profile]]
+name = "web"
+weight = 2
+l2 = { vlan = 7, outer_vlan = 9 }
+l3 = { family = 6, src = "fd00::/120", dst = "fd00::100" }
+l4 = { proto = "tcp", sport = "40000-40100", dport = "80-89" }
+dist = { sport = "zipf", src = "uniform" }
+payload = { size = 120, kind = "random" }
+
+[[profile]]
+name = "vlan"
+l2 = { vlan = 7 }
+l3 = { family = 4, src = "10.0.0.1-10.0.0.4", dst = "10.0.1.1" }
+l4 = { proto = "udp", sport = 40000, dport = 8080 }
+
+[[profile]]
+name = "negative"
+fixtures = ["truncated_eth.bin", "arp.bin"]
