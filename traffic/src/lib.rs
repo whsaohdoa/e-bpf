@@ -7,3 +7,4 @@ pub mod scenario;
 #[cfg(test)]
 mod scenario_tests;
 pub mod schedule;
+pub mod stats;

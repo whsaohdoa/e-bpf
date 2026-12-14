@@ -1,0 +1,184 @@
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
+
+use serde_json::json;
+
+use crate::{
+    frame::Tuple,
+    plan::Sequence,
+    scenario::Scenario,
+    schedule::{Clock, Schedule},
+};
+
+pub trait Backend {
+    fn send(&mut self, id: usize, packet: Tuple, ordinal: u64) -> io::Result<()>;
+    fn drain(&mut self) -> io::Result<u64>;
+}
+pub struct Run<'a> {
+    pub scenario: &'a Scenario,
+    pub path: &'a str,
+    pub secs: u64,
+    pub count: Option<u64>,
+    pub fail_fast: bool,
+}
+
+impl Run<'_> {
+    pub fn execute(
+        &self,
+        mut clock: impl Clock,
+        backend: &mut impl Backend,
+        mut control: impl FnMut(&mut Schedule),
+        mut out: impl Write,
+    ) -> io::Result<()> {
+        let s = self.scenario;
+        let mut schedule = Schedule::new(s.rate, self.secs * 1000, self.count);
+        let mut seq = Sequence::new(s);
+        let mut sent = vec![0u64; s.profiles.len()];
+        let mut last = sent.clone();
+        let (mut attempts, mut send_err, mut blocked, mut received) = (0u64, 0u64, 0u64, 0u64);
+        let mut previous = Duration::ZERO;
+        let mut failure = None;
+        let mut fatal = false;
+        loop {
+            control(&mut schedule);
+            for _ in 0..schedule.tick(&mut clock) {
+                let (i, t) = seq.packet();
+                let t = t.ok_or_else(|| io::Error::other("no UDP tuple"))?;
+                let result = backend.send(i, t, attempts);
+                attempts += 1;
+                match result {
+                    Ok(()) => sent[i] += 1,
+                    Err(e) => {
+                        if e.kind() == io::ErrorKind::WouldBlock {
+                            blocked += 1
+                        } else {
+                            send_err += 1
+                        }
+                        failure = Some(e);
+                        if self.fail_fast {
+                            fatal = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            match backend.drain() {
+                Ok(n) => received += n,
+                Err(e) => {
+                    failure = Some(e);
+                    fatal = true
+                }
+            }
+            let now = clock.now();
+            let done = schedule.done() || fatal;
+            let elapsed = now.saturating_sub(previous).as_secs_f64();
+            if !done && elapsed < 1.0 {
+                continue;
+            }
+            let pps = |n: u64| {
+                if elapsed > 0.0 {
+                    n as f64 / elapsed
+                } else {
+                    0.0
+                }
+            };
+            let profiles:Vec<_>=s.profiles.iter().enumerate().map(|(i,p)|json!({
+                "name":p.name,"sent":sent[i],"pps_1s":pps(sent[i]-last[i]),"weight":p.weight,
+                "tuple_hash":format!("{:016x}",seq.hashes[i])
+            })).collect();
+            let total = sent.iter().sum::<u64>();
+            let row = json!({
+                "t_ms":now.as_millis() as u64,
+                "run":{"mode":"send","target_pps":schedule.rate(),"threads":1,"seed":s.seed,"scenario":self.path,"pcap":null,"speed":null},
+                "sent":total,"pps_1s":pps(total-last.iter().sum::<u64>()),
+                "errors":{"send_err":send_err,"would_block":blocked,"load_err":0},
+                "profiles":profiles,"planned":self.count.unwrap_or(s.rate*self.secs),
+                "attempted":attempts,"received":received,"failed":attempts-total,
+                "final":done,"stopped":schedule.stopped(),"runtime_error":failure.as_ref().map(ToString::to_string)
+            });
+            writeln!(out, "{row}")?;
+            out.flush()?;
+            if done {
+                break;
+            }
+            previous = now;
+            last.clone_from(&sent);
+        }
+        if let Some(e) = failure {
+            return Err(io::Error::other(e));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        scenario::{Prefix, load},
+        schedule::Virtual,
+    };
+    struct Mock(bool);
+    impl Backend for Mock {
+        fn send(&mut self, _: usize, _: Tuple, n: u64) -> io::Result<()> {
+            match n {
+                1 => Err(io::ErrorKind::WouldBlock.into()),
+                2 => Err(io::Error::other("failed")),
+                _ => Ok(()),
+            }
+        }
+        fn drain(&mut self) -> io::Result<u64> {
+            if self.0 {
+                Err(io::Error::other("receive"))
+            } else {
+                Ok(0)
+            }
+        }
+    }
+    #[test]
+    fn ndjson_and_backend_errors() {
+        let s = load(include_str!("../examples/local.toml"), Prefix(24, 64), true).unwrap();
+        for (fail_fast, recv, attempted) in
+            [(true, false, 2), (false, false, 2000), (false, true, 1)]
+        {
+            let mut out = Vec::new();
+            let run = Run {
+                scenario: &s,
+                path: "input",
+                secs: 2,
+                count: None,
+                fail_fast,
+            };
+            assert!(
+                run.execute(Virtual::default(), &mut Mock(recv), |_| {}, &mut out)
+                    .is_err()
+            );
+            let rows: Vec<serde_json::Value> = String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let r = rows.last().unwrap();
+            assert_eq!(r["attempted"], attempted);
+            assert_eq!(r["final"], true);
+            assert_eq!(r["planned"], 2000);
+            assert_eq!(
+                r["run"],
+                json!({"mode":"send","target_pps":1000,"threads":1,"seed":42,"scenario":"input","pcap":null,"speed":null})
+            );
+            if attempted == 2000 {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["pps_1s"], 998.0);
+                assert_eq!(r["t_ms"], 2000);
+                assert_eq!(r["profiles"][0]["sent"], 1998);
+                assert_eq!(r["profiles"][0]["pps_1s"], 1000.0);
+                assert_eq!(
+                    r["errors"],
+                    json!({"send_err":1,"would_block":1,"load_err":0})
+                );
+            }
+        }
+    }
+}
