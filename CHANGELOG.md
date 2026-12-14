@@ -18,6 +18,7 @@
 - 新增 traffic 确定性地址、端口分布与负载模型，见 traffic/src/model.rs（#56）。
 - 新增 TOML 场景装载与校验、聚合标签投影示例，见 traffic/src/scenario.rs（#57）。
 - 新增 traffic 场景 dry-run 预演与可重复五元组序列摘要（#58）。
+- 新增 traffic 可注入毫秒调度器与暂停、恢复、改速率控制状态机（#59）。
 
 - 流程规范 `docs/PROCESS.md`：范围与原则、分支命名、提交、PR 与评审降配、合并发布、Issue、ADR、DoD、反例、责任矩阵、文档关系（本 PR）。
 - 状态与索引文档：`docs/STATUS.md`（唯一状态看板）、`docs/backlog.md`（未排期池）、`docs/README.md`（文档索引）、`docs/adr/`（架构决策记录）、`docs/runbooks/`（操作手顺）（本 PR）。
