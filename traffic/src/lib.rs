@@ -10,3 +10,4 @@ mod scenario_tests;
 pub mod schedule;
 pub mod stats;
 pub mod udp;
+pub mod verify;
