@@ -22,14 +22,21 @@ impl CsvTable {
     pub fn read(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let text = fs::read_to_string(&path)?;
-        Ok(Self::parse(path, &text))
+        Self::parse(path, &text, false)
+    }
+
+    /// A completed artifact cannot contain a partially written row.
+    pub fn read_strict(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let text = fs::read_to_string(&path)?;
+        Self::parse(path, &text, true)
     }
 
     /// Reads `path`, treating a missing file as an empty table.
     pub fn read_or_empty(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         match fs::read_to_string(&path) {
-            Ok(text) => Ok(Self::parse(path, &text)),
+            Ok(text) => Self::parse(path, &text, false),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self {
                 path,
                 header: Vec::new(),
@@ -39,16 +46,16 @@ impl CsvTable {
         }
     }
 
-    fn parse(path: PathBuf, text: &str) -> Self {
+    fn parse(path: PathBuf, text: &str, strict: bool) -> io::Result<Self> {
         let mut lines = text.lines().filter(|line| !line.trim().is_empty());
         let header: Vec<String> = match lines.next() {
             Some(line) => split(line),
             None => {
-                return Self {
+                return Ok(Self {
                     path,
                     header: Vec::new(),
                     rows: Vec::new(),
-                };
+                });
             }
         };
         let mut rows = Vec::new();
@@ -57,6 +64,17 @@ impl CsvTable {
             // A concurrently growing file may end in a partial row: only the
             // last row can be short, and a full row is always complete.
             if record.len() != header.len() {
+                if strict {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "CSV record {}: expected {} fields, got {}",
+                            rows.len() + 2,
+                            header.len(),
+                            record.len()
+                        ),
+                    ));
+                }
                 if rows.is_empty() && record.len() < header.len() {
                     break;
                 }
@@ -64,7 +82,7 @@ impl CsvTable {
             }
             rows.push(record);
         }
-        Self { path, header, rows }
+        Ok(Self { path, header, rows })
     }
 
     /// Column index by header name.
@@ -94,6 +112,24 @@ fn split(line: &str) -> Vec<String> {
         .split(',')
         .map(|field| field.to_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_reader_rejects_partial_rows_and_runtime_reader_tolerates_them() {
+        let path = PathBuf::from("aggregates.csv");
+        let text = "window,count\n1000,4\n2000\n";
+
+        let runtime = CsvTable::parse(path.clone(), text, false).unwrap();
+        assert_eq!(runtime.rows, [vec!["1000".to_string(), "4".to_string()]]);
+
+        let error = CsvTable::parse(path, text, true).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "CSV record 3: expected 2 fields, got 1");
+    }
 }
 
 fn field<'a>(header: &'a [String], record: &'a [String], name: &str) -> io::Result<&'a str> {
