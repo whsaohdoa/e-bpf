@@ -31,6 +31,13 @@ fn verify(rows: &[String], strict: bool, count: u64) -> io::Result<Report> {
     )
 }
 #[test]
+fn gt09_submillisecond_boundary() {
+    let r = row(100, 5300, 1000, 1);
+    let timestamp = |ms| r.replace(",100,100,0,0,", &format!(",100,{ms},0,0,"));
+    assert_eq!(verify(&[timestamp(1100)], true, 1000).unwrap().code(), 0);
+    assert!(verify(&[timestamp(1101)], true, 1000).is_err());
+}
+#[test]
 fn gt09_counts_and_json() {
     let exact = row(100, 5300, 1000, 1);
     let good = verify(std::slice::from_ref(&exact), true, 1000).unwrap();

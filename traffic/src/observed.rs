@@ -81,7 +81,8 @@ fn key(row: &AggRow, check_action: bool) -> io::Result<Key> {
         || row.count == 0
         || row.first_seen_ms > row.last_seen_ms
         || row.first_seen_ms < row.window_start_ms
-        || row.last_seen_ms >= row.window_end_ms
+        // Probe floors both the last packet and the exclusive boundary to ms.
+        || row.last_seen_ms > row.window_end_ms
     {
         return Err(bad("invalid metadata, count or timestamps"));
     }

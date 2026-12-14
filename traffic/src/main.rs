@@ -20,6 +20,36 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Compare a deterministic plan with a finished probe aggregates.csv.
+    Verify {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long)]
+        csv: String,
+        #[arg(long)]
+        iface: Option<String>,
+        #[arg(long,default_value_t=10000,value_parser=clap::value_parser!(u64).range(1..))]
+        window_ms: u64,
+        /// Expected first window boundary (Unix ms).
+        #[arg(long)]
+        start_ms: Option<u64>,
+        /// Include windows starting at or after this boundary.
+        #[arg(long)]
+        from_ms: Option<u64>,
+        /// Exclude windows starting at or after this boundary.
+        #[arg(long)]
+        to_ms: Option<u64>,
+        /// Disable the one-window tolerance.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        ignore_action: bool,
+        /// Require the same action and rule for every expected key.
+        #[arg(long,conflicts_with="ignore_action",value_name="pass:0|block:N",value_parser=action)]
+        assert_action: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Send to paired loopback receivers, or preview any offline profile.
     Send {
         #[command(flatten)]
@@ -31,6 +61,9 @@ enum Command {
         control_stdin: bool,
         #[arg(long, conflicts_with = "dry_run")]
         no_fail_fast: bool,
+        /// Stop on the first send failure (default).
+        #[arg(long, conflicts_with_all=["no_fail_fast","dry_run"])]
+        fail_fast: bool,
         #[arg(long,default_value="ndjson",value_parser=["ndjson"])]
         stats: String,
     },
@@ -43,8 +76,12 @@ struct Input {
     pps: Option<u64>,
     #[arg(long)]
     seed: Option<u64>,
-    #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u64).range(1..=3600))]
-    secs: u64,
+    /// Active seconds, default 1 or enough time for --count.
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..=3600))]
+    secs: Option<u64>,
+    /// This local backend supports one sender.
+    #[arg(long,value_parser=clap::value_parser!(u16).range(1..=1))]
+    threads: Option<u16>,
     /// Limit the number of attempted packets, within the time budget.
     #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
     count: Option<u64>,
@@ -56,6 +93,10 @@ struct Input {
     strict_labels: bool,
 }
 impl Input {
+    fn duration(&self, rate: u64) -> u64 {
+        self.secs
+            .unwrap_or_else(|| self.count.map_or(1, |n| n.div_ceil(rate)).min(3600))
+    }
     fn load(&self) -> io::Result<(Scenario, u64)> {
         let path = &self.scenario;
         let text =
@@ -72,7 +113,7 @@ impl Input {
         if let Some(seed) = self.seed {
             s.seed = seed
         }
-        let budget = s.rate * self.secs;
+        let budget = s.rate * self.duration(s.rate);
         let count = self.count.unwrap_or(budget);
         if count > budget {
             return Err(io::Error::new(
@@ -95,19 +136,80 @@ fn preview(input: &Input, s: &Scenario, count: u64) -> io::Result<()> {
     writeln!(
         out,
         "scenario={} seed={} rate_pps={} secs={} threads=1 planned={} prefixes={:?} strict_labels={}",
-        input.scenario, s.seed, s.rate, input.secs, count, s.prefix, input.strict_labels
+        input.scenario,
+        s.seed,
+        s.rate,
+        input.duration(s.rate),
+        count,
+        s.prefix,
+        input.strict_labels
     )?;
     for (i, p) in s.profiles.iter().enumerate() {
         writeln!(
             out,
-            "profile={} weight={} planned={} tuple_hash={:016x} labels={:?} config={:?}",
-            p.name, p.weight, seq.counts[i], seq.hashes[i], p.labels, p.flow
+            "profile={} weight={} planned={} tuple_hash={:016x} labels={:?} config={:?} fixtures={:?} udp={:?}",
+            p.name,
+            p.weight,
+            seq.counts[i],
+            seq.hashes[i],
+            p.labels,
+            p.flow,
+            p.files,
+            p.udp().map(|_| "supported")
         )?;
     }
     Ok(())
 }
+fn action(text: &str) -> Result<String, String> {
+    if let Some((a, id)) = text.split_once(':')
+        && matches!(a, "pass" | "block")
+        && let Ok(id) = id.parse::<u32>()
+    {
+        return Ok(format!("{a}:{id}"));
+    }
+    Err("expected pass:ID or block:ID".into())
+}
 fn run() -> io::Result<u8> {
     match Cli::parse().command {
+        Command::Verify {
+            input,
+            csv,
+            iface,
+            window_ms,
+            start_ms,
+            from_ms,
+            to_ms,
+            strict,
+            assert_action,
+            json,
+            ..
+        } => {
+            if !input.strict_labels {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "verify requires strict labels",
+                ));
+            }
+            let (scenario, count) = input.load()?;
+            let table = probe_testkit::csv::CsvTable::read_strict(&csv)
+                .map_err(|e| io::Error::other(format!("{csv}: {e}")))?;
+            let filter = traffic::observed::Filter {
+                iface,
+                from: from_ms,
+                to: to_ms,
+                action: assert_action,
+            };
+            let options = traffic::verify::Options {
+                window_ms,
+                start_ms,
+                strict,
+                filter,
+            };
+            let report = traffic::verify::compare(&scenario, count, &table, &options)
+                .map_err(|e| io::Error::new(e.kind(), format!("{csv}: {e}")))?;
+            report.write(io::stdout().lock(), json)?;
+            Ok(report.code())
+        }
         Command::Send {
             input,
             dry_run,
@@ -122,7 +224,7 @@ fn run() -> io::Result<u8> {
                 let run = traffic::stats::Run {
                     scenario: &s,
                     path: &input.scenario,
-                    secs: input.secs,
+                    secs: input.duration(s.rate),
                     count: input.count,
                     fail_fast: !no_fail_fast,
                 };
