@@ -20,12 +20,19 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Preview a deterministic sequence without opening sockets.
+    /// Send to paired loopback receivers, or preview any offline profile.
     Send {
         #[command(flatten)]
         input: Input,
-        #[arg(long,required=true,action=clap::ArgAction::SetTrue)]
+        #[arg(long)]
         dry_run: bool,
+        /// Read pause, resume, rate N and stop from stdin. EOF stops the run.
+        #[arg(long, conflicts_with = "dry_run")]
+        control_stdin: bool,
+        #[arg(long, conflicts_with = "dry_run")]
+        no_fail_fast: bool,
+        #[arg(long,default_value="ndjson",value_parser=["ndjson"])]
+        stats: String,
     },
 }
 #[derive(Args)]
@@ -101,9 +108,26 @@ fn preview(input: &Input, s: &Scenario, count: u64) -> io::Result<()> {
 }
 fn run() -> io::Result<u8> {
     match Cli::parse().command {
-        Command::Send { input, .. } => {
+        Command::Send {
+            input,
+            dry_run,
+            control_stdin,
+            no_fail_fast,
+            ..
+        } => {
             let (s, count) = input.load()?;
-            preview(&input, &s, count)?;
+            if dry_run {
+                preview(&input, &s, count)?;
+            } else {
+                let run = traffic::stats::Run {
+                    scenario: &s,
+                    path: &input.scenario,
+                    secs: input.secs,
+                    count: input.count,
+                    fail_fast: !no_fail_fast,
+                };
+                traffic::udp::send(run, control_stdin, io::stdout().lock())?;
+            }
             Ok(0)
         }
     }

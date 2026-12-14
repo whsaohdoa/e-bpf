@@ -43,7 +43,18 @@ impl Run<'_> {
         let mut fatal = false;
         loop {
             control(&mut schedule);
-            for _ in 0..schedule.tick(&mut clock) {
+            for index in 0..schedule.tick(&mut clock) {
+                // Drain within a tick too, even for small kernel receive queues.
+                if index > 0 && index % 16 == 0 {
+                    match backend.drain() {
+                        Ok(n) => received += n,
+                        Err(e) => {
+                            failure = Some(e);
+                            fatal = true;
+                            break;
+                        }
+                    }
+                }
                 let (i, t) = seq.packet();
                 let t = t.ok_or_else(|| io::Error::other("no UDP tuple"))?;
                 let result = backend.send(i, t, attempts);
@@ -91,6 +102,7 @@ impl Run<'_> {
             let total = sent.iter().sum::<u64>();
             let row = json!({
                 "t_ms":now.as_millis() as u64,
+                "pps_avg":total as f64/now.as_secs_f64().max(1e-9),
                 "run":{"mode":"send","target_pps":schedule.rate(),"threads":1,"seed":s.seed,"scenario":self.path,"pcap":null,"speed":null},
                 "sent":total,"pps_1s":pps(total-last.iter().sum::<u64>()),
                 "errors":{"send_err":send_err,"would_block":blocked,"load_err":0},
