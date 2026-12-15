@@ -1507,3 +1507,39 @@ fn gt12_state_semantics_keep_w2_rows_and_w4_additive_fields_intact() {
     hub.push(future.clone());
     assert_eq!(state_json(&hub, &cfg, VIEWER), future);
 }
+
+#[test]
+fn gt12_feed_serves_original_ndjson_text_without_float_rewriting() {
+    let hub = Hub::new();
+    let cfg = config();
+    // serde_json's default float parser rewrites this literal when a parsed
+    // value is serialized again, so the watch serves the original line text.
+    let first = r#"{"t_ms":55000,"pps_1s":199972.37904731018,"sent":11000000,"final":false}"#;
+    let second = r#"{"t_ms":65000,"pps_1s":199972.37904731018,"sent":13000000,"final":true}"#;
+    let summary = feed_ndjson(Cursor::new(format!("{first}\n{second}\n")), &hub).expect("feed");
+    assert_eq!(summary.states, 2);
+    assert_eq!(summary.reason, "final");
+
+    let response = get(&hub, &cfg, "/state.json", Some(VIEWER));
+    assert_eq!(body_text(&response), second);
+
+    let mut fresh = open_events(&hub, &cfg, VIEWER, None)
+        .into_sse()
+        .expect("SSE body");
+    let snapshot = fresh.try_next().expect("snapshot");
+    assert_eq!(snapshot.event, "state");
+    assert_eq!(snapshot.id, Some(2));
+    assert_eq!(snapshot.data, second);
+    assert_eq!(next_farewell(&mut fresh)["last_id"], 2);
+
+    let mut replay = open_events(&hub, &cfg, VIEWER, Some("0"))
+        .into_sse()
+        .expect("SSE body");
+    let first_event = replay.try_next().expect("first replayed state");
+    assert_eq!(first_event.id, Some(1));
+    assert_eq!(first_event.data, first);
+    let second_event = replay.try_next().expect("second replayed state");
+    assert_eq!(second_event.id, Some(2));
+    assert_eq!(second_event.data, second);
+    assert_eq!(next_farewell(&mut replay)["last_id"], 2);
+}

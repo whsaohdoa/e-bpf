@@ -318,18 +318,31 @@ impl SseEvent {
     }
 }
 
-fn state_event(id: u64, state: &Value) -> SseEvent {
+fn data_event(id: u64, data: &str) -> SseEvent {
     SseEvent {
         event: "state",
         id: Some(id),
-        data: state.to_string(),
+        data: data.to_owned(),
     }
+}
+
+/// One stored state row: the parsed value for farewell logic and the exact
+/// JSON text (without the trailing newline) for `/state.json` and SSE `data`.
+///
+/// Serving the original NDJSON text keeps numbers byte-for-byte identical to
+/// the sender row. Re-serializing a parsed `serde_json::Value` is not exact
+/// for floats: with the default parser a value such as `199972.37904731018`
+/// round-trips as `199972.37904731015`.
+#[derive(Clone)]
+struct StoredState {
+    value: Value,
+    data: String,
 }
 
 struct Inner {
     next_id: u64,
-    current: Option<(u64, Value)>,
-    buffer: VecDeque<(u64, Value)>,
+    current: Option<(u64, StoredState)>,
+    buffer: VecDeque<(u64, StoredState)>,
     farewell: Option<String>,
     subscribers: Vec<mpsc::Sender<SseEvent>>,
 }
@@ -374,15 +387,22 @@ impl Hub {
     ///
     /// Rows pushed after `finish` are ignored and return the last id.
     pub fn push(&self, state: Value) -> u64 {
+        let data = state.to_string();
+        self.push_prepared(state, data)
+    }
+
+    /// Publish a row whose exact JSON text is already available.
+    fn push_prepared(&self, state: Value, data: String) -> u64 {
         let mut inner = self.lock();
         if inner.farewell.is_some() {
             return inner.next_id;
         }
         inner.next_id += 1;
         let id = inner.next_id;
-        let event = state_event(id, &state);
-        inner.current = Some((id, state.clone()));
-        inner.buffer.push_back((id, state));
+        let event = data_event(id, &data);
+        let stored = StoredState { value: state, data };
+        inner.current = Some((id, stored.clone()));
+        inner.buffer.push_back((id, stored));
         while inner.buffer.len() > REPLAY_CAPACITY {
             inner.buffer.pop_front();
         }
@@ -401,11 +421,15 @@ impl Hub {
             return;
         }
         let (last_id, final_flag, stopped_flag, runtime_error) = match &inner.current {
-            Some((id, state)) => (
+            Some((id, stored)) => (
                 *id,
-                state.get("final").and_then(Value::as_bool),
-                state.get("stopped").and_then(Value::as_bool),
-                state.get("runtime_error").cloned().unwrap_or(Value::Null),
+                stored.value.get("final").and_then(Value::as_bool),
+                stored.value.get("stopped").and_then(Value::as_bool),
+                stored
+                    .value
+                    .get("runtime_error")
+                    .cloned()
+                    .unwrap_or(Value::Null),
             ),
             None => (0, None, None, Value::Null),
         };
@@ -430,7 +454,18 @@ impl Hub {
 
     /// Latest published state and its id, if any.
     pub fn latest(&self) -> Option<(u64, Value)> {
-        self.lock().current.clone()
+        self.lock()
+            .current
+            .as_ref()
+            .map(|(id, stored)| (*id, stored.value.clone()))
+    }
+
+    /// Latest published state as the exact JSON text (without a newline).
+    pub fn latest_json(&self) -> Option<String> {
+        self.lock()
+            .current
+            .as_ref()
+            .map(|(_, stored)| stored.data.clone())
     }
 
     /// Number of live subscriber channels (dead ones are pruned on `push`).
@@ -459,12 +494,12 @@ impl Hub {
                     .is_some_and(|(oldest, _)| *oldest > last.saturating_add(1)),
             };
             if snapshot {
-                pending.push_back(state_event(current_id, &current_state));
+                pending.push_back(data_event(current_id, &current_state.data));
             } else if let Some(last) = last_event_id
                 && last < current_id
             {
-                for (id, state) in inner.buffer.iter().filter(|(id, _)| *id > last) {
-                    pending.push_back(state_event(*id, state));
+                for (id, stored) in inner.buffer.iter().filter(|(id, _)| *id > last) {
+                    pending.push_back(data_event(*id, &stored.data));
                 }
             }
         }
@@ -570,7 +605,7 @@ pub fn feed_ndjson<R: BufRead>(mut reader: R, hub: &Hub) -> io::Result<FeedSumma
                 }
                 match serde_json::from_str::<Value>(text) {
                     Ok(value) if value.is_object() => {
-                        hub.push(value.clone());
+                        hub.push_prepared(value.clone(), text.to_owned());
                         states += 1;
                         last = Some(value);
                     }
@@ -938,10 +973,8 @@ pub fn handle_request(request: &Request, hub: &Hub, config: &WatchConfig) -> Res
             if request_role(request, config).is_none() {
                 return error_response(401, "missing or invalid token");
             }
-            match hub.latest() {
-                Some((_, state)) => {
-                    bytes_response(200, CONTENT_TYPE_JSON, state.to_string().into_bytes())
-                }
+            match hub.latest_json() {
+                Some(data) => bytes_response(200, CONTENT_TYPE_JSON, data.into_bytes()),
                 None => error_response(503, "no state available yet"),
             }
         }
