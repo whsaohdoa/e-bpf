@@ -11,3 +11,4 @@ pub mod schedule;
 pub mod stats;
 pub mod udp;
 pub mod verify;
+pub mod web;
