@@ -32,8 +32,7 @@
    - 同一能力不得同时出现在"已有"和"还没有"：以 §6 的六方法清单为准，
      粗粒度句必须限定为"仅服务端骨架，Watch UNIMPLEMENTED"。
    检查点：`docs/STATUS.md` §1 仲裁表逐行覆盖上述三类。
-4. 更新触发：每次合并到 main、每次 demo 后 24h 内，由 PR 作者更新 STATUS，reviewer 检查。
-   检查点：合并 PR 的 diff 含 `docs/STATUS.md`（纯文档/CI 变更除外）。
+4. 更新触发：由 [ADR-0019](0019-status-update-trigger.md) 取代；STATUS 的单一权威原则继续有效。
 5. 新冲突先补进 STATUS §1 仲裁表，再改文案；不得只改一边。
    检查点：仲裁表行数只增不减（被推翻时保留并标注失效）。
 ## 替代方案与被否原因（≥1 条，写清代价）
@@ -55,7 +54,7 @@ STATUS 的更新责任写进 `docs/PROCESS.md` 的合并清单。
 ## 证据（file:line 列表，路径相对仓库根 probe/）
 
 - `docs/STATUS.md:3`："本文件是当前进度的唯一权威"；计划只写计划。
-- `docs/STATUS.md:4`：更新触发（合并 main、demo 后 24h）。
+- `docs/adr/0019-status-update-trigger.md`：状态更新改由实质状态变化触发。
 - `docs/STATUS.md:7-11`：三条矛盾的仲裁表（gRPC 服务端、E6/E8、计划能否当进度）。
 - `docs/STATUS.md:39-42`：最急待拍板 3 条（D2/D3/D5）。
 - `docs/README.md:12`：STATUS 的职责与"不写计划/不复制命令/不写设计理由"。

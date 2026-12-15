@@ -334,7 +334,7 @@ docker build -f Dockerfile.agent --target check .
 | S4 真机 e2e 证据 | `verification/REPORT-e2e.md` |
 | 聚合验收证据（A2–A7） | `verification/REPORT-aggregation.md` |
 | 控制中心边界、部署、迁移 | `control-center/README.md` |
-| 跨切片状态与今日优先级（每日必看） | `docs/STATUS.md` |
+| 跨切片状态与当前优先级 | `docs/STATUS.md` |
 | 协作流程（分支/PR/评审/发布） | `docs/PROCESS.md` |
 | 待办与优先级 | `docs/backlog.md` |
 | 架构决策记录 | `docs/adr/` |
@@ -352,5 +352,5 @@ docker build -f Dockerfile.agent --target check .
 - 门禁：`gate` 必须绿；它恒执行，skipped 视为通过。`fast`/`bpf` 由 paths-filter 决定是否跑，不作为合并条件。
 - 合并：squash merge，保持 `main` 线性；合并提交信息沿用 PR 标题。
 - 发布：demo 打 tag `v0.<周>-w<N>`（周为两位，N 为该周第 N 次），tag 从 `main` 打。
-- 状态：合并即更新 `docs/STATUS.md`（状态、下一步、阻塞项），并在 PR 描述里写验证命令与结果。
+- 状态：实质状态变化时更新 `docs/STATUS.md`（状态、下一步、阻塞项）；合并本身不触发更新。规则见 `docs/adr/0019-status-update-trigger.md`。PR 描述仍记录验证命令与结果。
 - 详细流程与例外以 `docs/PROCESS.md` 为准；CI 分工见本文件 `128-132` 与 `.github/workflows/ci.yml`。

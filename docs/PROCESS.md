@@ -77,7 +77,7 @@
 | 删分支 | 合并后删本地分支；squash 后 `git branch -d` 可能报未合并，用 `git branch -D` | `git branch` 不再列出该分支 | `git branch` |
 | 打 tag | 每次 demo 在 main 上打 `v0.<周>-w<N>`，如 `v0.2-w2`：`git tag -a v0.2-w2 -m "W2 demo" && git push origin v0.2-w2` | `git tag -l 'v0.*'` 出现当周 tag | GitHub Tags / Releases |
 | CHANGELOG | 合并 PR 时同步加 `Unreleased` 条目；打 tag 的 PR 把 Unreleased 落成版本段 | PR diff 含 `CHANGELOG.md` | PR Files changed |
-| 状态更新 | “合并即更新 `docs/STATUS.md`”，最迟次日 | STATUS 出现该 PR 号与合并日期 | `docs/STATUS.md` |
+| 状态更新 | 项目状态发生实质变化时更新 `docs/STATUS.md`；规则见 ADR-0019 | STATUS 的里程碑、下一步或阻塞与当前事实一致 | `docs/STATUS.md` |
 
 ## 6. Issue 流程
 
@@ -94,8 +94,8 @@
 | 计划条目 | `文件:行` | 可点开定位 |
 
 - 状态流转：`Todo` → `In Progress`（开 PR 时）→ `Review`（PR 待评审）→ `Done`（合并且 gate 绿）；关闭由作者做，PO 复核。
-- 状态只写在 issue 与 `docs/STATUS.md` 两处，计划文档不写状态。
-  检查点：计划文档 diff 无状态词；issue 的 label/状态与 STATUS 一致；证据：issue 页 + STATUS diff。
+- 状态只写在 issue 与 `docs/STATUS.md` 两处，计划文档不写状态。每个 PR 无需仅为合并而改 STATUS。
+  检查点：计划文档 diff 无状态词；项目级里程碑、下一步或阻塞变化时 STATUS 已同步；证据：issue 页 + STATUS diff。
 
 ## 7. ADR 流程
 

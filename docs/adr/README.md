@@ -82,6 +82,7 @@ ADR 不写进度。能力"有没有实现、实现到哪"只看 `docs/STATUS.md`
 | [0016](0016-window-id-boot-epoch.md) | 窗口身份：window_id 编码 boot epoch | 已接受 | 2026-12-08 | `(epoch<<40)\|mono`，epoch 原子持久化、离线无状态 fail-closed |
 | [0017](0017-spool-overflow-policy.md) | spool 溢出与配额：先丢样本、再墓碑、默认保旧 | 已接受 | 2026-12-07 | 有界 spool 三级降级，默认 drop-newest，样本淘汰新→旧 |
 | [0018](0018-dev-traffic-tool.md) | 开发期造流与离线对账 | 已接受 | 2026-12-14 | 独立 traffic 工具，保留 ADR-0014 门禁包源 |
+| [0019](0019-status-update-trigger.md) | STATUS 按实质状态变化更新 | 已接受 | 2026-12-15 | 项目状态变化时更新，合并事件本身不再触发 |
 
 ## 维护规则
 
