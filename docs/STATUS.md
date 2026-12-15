@@ -1,9 +1,8 @@
 # 项目状态（STATUS）
 
-更新 2026-12-11 22:35（#30 `346f631` 合并后复核：main 上 `chain`/`ci`/`control-center`/两个镜像 workflow 全 success；main 分支保护已配 required `gate` + `enforce_admins`、CODEOWNERS 仍缺；E8-6＝#21 已合并、E10 仍余两缺口；O2 查询 API 已落地 #24 `c1fb2c5`）｜**本文件是当前进度的唯一权威**；计划文档只写计划，不写状态。
-更新触发：每次合并到 main、每次 demo 后 24h 内；其余时间不维护。2026-12-11 因 #24 查询 API、#29 `chain` 改名、#30 环境加固与台账对齐追加一次。
+更新 2026-12-15（基于 main `f138ba1` 及仓库内合并记录；未重新查询 GitHub Actions）｜**本文件是当前进度的唯一权威**；计划文档只写计划，不写状态。更新规则见 [ADR-0019](adr/0019-status-update-trigger.md)。
 
-2026-12-14 补记 E6-a 验收，历史 CI 数据仍按 §6 所列日期。
+状态复核覆盖截至 2026-12-15 已合并内容。门禁表保留最后一次可核实的历史结果，详见 §6。
 
 ## 1. 口径仲裁
 | 争议 | 冲突双方 | 裁决 |
@@ -17,12 +16,13 @@
 | S1-3 RBAC3 策略引擎 | 未开始 | `control-center/README.md:120`：登录/会话/JWT 还没有 |
 | S1-5 提案/发布 API | 未开始 | `control-center/README.md:121`：`/api/proposals` 未实现 |
 | S1-6 控制面版本/注册/通知 | 部分：gRPC 六方法与库表已合并，发布入口未定 | `control-center/README.md:126-131`；PR #10 / `97ea0d8` |
-| S1-8b E6 规则匹配 | **E6-a 验收阻塞**。#38 冻结 ABI，#39 实现规则执行与 Register 能力声明，E-08/E-09 通过，业务 A/B 复算通过 | [验收矩阵及实测记录](../verification/REPORT-e6.md) · [Issue #31](https://github.com/whsaohdoa/e-bpf/issues/31) |
+| S1-8b E6 规则匹配 | **E6-a 已完成**。#38 冻结 ABI，#39 实现规则执行与 Register 能力声明；E-08/E-09 通过，热更新及业务 A/B 复算通过。E6-b/E6-c 后续排期 | [验收矩阵及实测记录](../verification/REPORT-e6.md) · [Issue #31](https://github.com/whsaohdoa/e-bpf/issues/31) |
 | E10 环境与真机链路 | **已实现并合并 main** | PR #14（`158a267`，25 文件）+ #15（`00a46bf`，修 CI 基础镜像）；证据 `verification/REPORT-e10.md`、`docs/design/E10-review.md`、ADR 0012–0015 |
 | E8 样本上报 | **已完成**（E8-1 #13 `f7d151c`；E8-2/E8-3 #18 `dd746f9`；E8-4 #19 `19fc198`；E8-5 #20 `74394a4`；E8-6 文档收尾 #21，2026-12-08 已合并） | `docs/design/E8-sample-reporting-plan.md` §9、`verification/REPORT-e8.md`、`docs/backlog.md` §2 |
 | O2 控制面查询 API | **已落地并合并 main**（#24 `c1fb2c5`，2026-12-09） | `control-center/docs/query-api.md`；`control-center/app/src/main/java/dev/train0/cc/control/query/`；`TrafficQueryIT`（真 PG）；本分支 `chain-check.sh` step 7 + L3 接入 |
 
 ## 3. 进行中
+- E11 开发期造流与离线对账：W1–W6 已实现并合入，W7/W8 文档已合入（#54–#69）；veth 200k pps × 60 s 与三方对账有实测记录。物理网卡性能验收未验证，4 线程线性度也未证明；完整 DoD 未满足，见 `verification/REPORT-e11.md` §9–10 与 `docs/backlog.md` E11 行。
 - E10 剩余验证：L3 已三次实跑 PASS（PR #17 dispatch 46924833712、E8-5 后 main dispatch 48106659294、#30 后 main push 48802574066：L2 阻断档 + L3 `report_window=5 report=423 report_sample=23 truncated=PASS`）；剩余 `env-up --profile dev` 无实跑记录、真机重启导致的 epoch 提升未验收（见 `docs/design/E8-sample-reporting-plan.md` §11，已建 issue #32）。
 - O2 查询 API：`/internal/v1/traffic/{summary,timeseries,topn,windows,samples}` 已合并（#24 `c1fb2c5`，2026-12-09，契约 `control-center/docs/query-api.md`，`TrafficQueryIT` 真 PG 覆盖）；`chain-check.sh` step 7 做 PG 对账、L3 已接入；仍缺 Web 流量页（S2-7）与运维观测（O5/WP5 余项）。
 - M4 部署与验收：`smoke.sh` 已断言 9090 角色门，`PollingLatencyTest` 已打印 `g1_p95_ms`（`control-center/scripts/smoke.sh:96-106`、`control-center/app/src/test/java/dev/train0/cc/control/PollingLatencyTest.java:96-99`）；通过性未核实。
@@ -34,11 +34,12 @@
 - 默认策略仍为 PASS，命中 BLOCK 才拦截。E6-b 等待 PO 与安全决策，E6-c 分片缓存另行排期。
 - 6 个负向用例只有 `/api/machines` 一条形状断言（`control-center/README.md:133`、`Train0-Plan-6x1.md:36`）。
 
-## 5. 下周（W3）候选
-- 首选三条：E10 收尾（`env-up --profile dev` 实跑、真机重启 epoch 验收）、控制面管理面 API（S2-6/S2-7、S1-3）、E6 收尾（E6-b/E6-c）；完整候选见 `docs/backlog.md` §2（已完成任务归档在 `docs/backlog-archive.md`）——**未经 Planning 不承诺**。
+## 5. 当前优先级
+- E11 是否安排物理网卡性能验收、以及 veth 上 4 线程 ENOBUFS/线性度证据是否接受，待 PO 决策；具体候选见 `docs/backlog.md` §2 与 `verification/REPORT-e11.md` §10。
+- 其余候选见 `docs/backlog.md` §2；**未经 Planning 不承诺**。
 
 ## 6. 最近门禁
-核对方式：`gh run list/view --repo whsaohdoa/e-bpf`（2026-12-11 22:35 +08 核对，main @ `346f631`）。
+最近核对：`gh run list/view --repo whsaohdoa/e-bpf`（2026-12-11 22:35 +08，main @ `346f631`）。该表是历史快照，不代表 2026-12-15 的最新运行状态。
 
 | 工作流 | 最近 main 运行 | 结论 |
 |---|---|---|

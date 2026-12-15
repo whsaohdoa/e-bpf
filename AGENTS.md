@@ -102,7 +102,7 @@ cargo xtask soak --minutes N             # 占位，未实现
 | 测试分层设计与用例编号 | `verification/TEST-PLAN.md` |
 | S1–S3 分层测试、S4 e2e、聚合验收证据 | `verification/REPORT-layered-tests.md`、`REPORT-e2e.md`、`REPORT-aggregation.md` |
 | 控制中心边界、部署、迁移 | `control-center/README.md` |
-| 跨切片状态与今日优先级（每日必看） | `docs/STATUS.md` |
+| 跨切片状态与当前优先级 | `docs/STATUS.md` |
 | 协作流程（分支/PR/评审/发布） | `docs/PROCESS.md` |
 | 待办与优先级 | `docs/backlog.md` |
 | 架构决策记录 | `docs/adr/` |
