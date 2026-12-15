@@ -4,12 +4,17 @@ use std::{
     fs,
     io::{self, Write},
     process::ExitCode,
+    sync::Arc,
 };
 
 use clap::{Args, Parser, Subcommand};
 use traffic::{
+    pcap::{self, Pace, Speed},
     plan::Sequence,
+    replay::{Config as ReplayConfig, DryRunClock, DryRunSender, Outcome, PreloadSource, replay},
     scenario::{self, MAX_RATE, MAX_THREADS, Prefix, Scenario},
+    schedule::Clock,
+    send::Sender,
 };
 
 #[derive(Parser)]
@@ -70,6 +75,44 @@ enum Command {
         /// Stop on the first send failure (default).
         #[arg(long, conflicts_with_all=["no_fail_fast","dry_run"])]
         fail_fast: bool,
+        #[arg(long,default_value="ndjson",value_parser=["ndjson"])]
+        stats: String,
+    },
+    /// Replay a classic pcap file (EN10MB) at its original pace or a fixed rate.
+    Replay {
+        /// Classic pcap file to replay (µs or ns timestamps, either byte order).
+        pcap: String,
+        /// Scale original inter-frame intervals by 1 / X (X > 1 is faster; default 1).
+        #[arg(long, conflicts_with = "rate", value_name = "X", value_parser = parse_speed)]
+        speed: Option<String>,
+        /// Ignore original timestamps and schedule uniformly at N pps.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=MAX_RATE))]
+        rate: Option<u64>,
+        /// Replay-time budget in seconds (default: replay the file once).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        secs: Option<u64>,
+        /// Stop after this many frames were handed to the sender.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        count: Option<u64>,
+        /// Restart at the first record at EOF; requires --secs or --count.
+        #[arg(long = "loop")]
+        loop_forever: bool,
+        /// Send non-IP frames raw instead of skipping and counting them.
+        #[arg(long)]
+        send_non_ip: bool,
+        /// Load every record into memory first (bounded by --preload-max-bytes).
+        #[arg(long)]
+        preload: bool,
+        /// Maximum stream bytes a preloaded pcap may occupy.
+        #[arg(long, default_value_t = pcap::DEFAULT_PRELOAD_MAX_BYTES,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        preload_max_bytes: u64,
+        /// Parse and pace on a virtual clock, write stats, and open no socket.
+        #[arg(long)]
+        dry_run: bool,
+        /// Interface used by raw AF_PACKET replay (needs CAP_NET_RAW).
+        #[arg(long)]
+        iface: Option<String>,
         #[arg(long,default_value="ndjson",value_parser=["ndjson"])]
         stats: String,
     },
@@ -199,6 +242,59 @@ fn action(text: &str) -> Result<String, String> {
     }
     Err("expected pass:ID or block:ID".into())
 }
+fn parse_speed(text: &str) -> Result<String, String> {
+    text.parse::<Speed>()
+        .map(|_| text.to_string())
+        .map_err(|e| e.to_string())
+}
+fn replay_summary(outcome: &Outcome, config: &ReplayConfig) -> String {
+    format!(
+        "replay: planned={} sent={} skipped={} failed={} loops={} eof={} truncated={}",
+        outcome.planned(config),
+        outcome.sent,
+        outcome.skipped,
+        outcome.attempted - outcome.sent,
+        outcome.loops,
+        outcome.eof,
+        outcome.truncated,
+    )
+}
+/// Replay `path` through the shared sender, streaming or with a bounded
+/// preload. `--preload` fails before reading when the file exceeds the cap.
+fn replay_open<D: Sender, C: Clock>(
+    path: &str,
+    config: &ReplayConfig,
+    preload: bool,
+    preload_max_bytes: u64,
+    sender: &mut D,
+    clock: &mut C,
+) -> io::Result<Outcome> {
+    let mut out = io::stdout().lock();
+    if preload {
+        let file =
+            fs::File::open(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > preload_max_bytes
+        {
+            return Err(pcap::Error::PreloadCap {
+                limit: preload_max_bytes,
+                required: meta.len(),
+            }
+            .into_io());
+        }
+        let preload =
+            Arc::new(pcap::preload(file, preload_max_bytes).map_err(pcap::Error::into_io)?);
+        let mut open = || Ok::<_, pcap::Error>(PreloadSource::new(Arc::clone(&preload)));
+        replay(path, config, &mut open, sender, clock, &mut out)
+    } else {
+        let mut open = || {
+            let file = fs::File::open(path)
+                .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+            pcap::PcapReader::new(file)
+        };
+        replay(path, config, &mut open, sender, clock, &mut out)
+    }
+}
 fn run() -> io::Result<u8> {
     match Cli::parse().command {
         Command::Verify {
@@ -289,6 +385,77 @@ fn run() -> io::Result<u8> {
                 };
                 traffic::udp::send(run, control_stdin, io::stdout().lock())?;
             }
+            Ok(0)
+        }
+        Command::Replay {
+            pcap: path,
+            speed,
+            rate,
+            secs,
+            count,
+            loop_forever,
+            send_non_ip,
+            preload,
+            preload_max_bytes,
+            dry_run,
+            iface,
+            ..
+        } => {
+            let pace = match rate {
+                Some(rate) => {
+                    Pace::rate(rate).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                }
+                None => {
+                    let speed = speed.as_deref().unwrap_or("1");
+                    let speed = speed
+                        .parse::<Speed>()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                    Pace::speed(speed)
+                }
+            };
+            if loop_forever && secs.is_none() && count.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--loop requires --secs or --count",
+                ));
+            }
+            let config = ReplayConfig {
+                pace,
+                send_non_ip,
+                max_frames: count,
+                max_secs: secs,
+                loop_forever,
+            };
+            let outcome = if dry_run {
+                let mut sender = DryRunSender;
+                let mut clock = DryRunClock;
+                replay_open(
+                    &path,
+                    &config,
+                    preload,
+                    preload_max_bytes,
+                    &mut sender,
+                    &mut clock,
+                )?
+            } else {
+                let iface = iface.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "replay without --dry-run requires --iface",
+                    )
+                })?;
+                let mut sender = traffic::send::raw::RawSender::open(&iface)?;
+                let mut clock = std::time::Instant::now();
+                replay_open(
+                    &path,
+                    &config,
+                    preload,
+                    preload_max_bytes,
+                    &mut sender,
+                    &mut clock,
+                )?
+            };
+            eprintln!("{}", replay_summary(&outcome, &config));
             Ok(0)
         }
     }

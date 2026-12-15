@@ -3,7 +3,9 @@
 pub mod frame;
 pub mod model;
 pub mod observed;
+pub mod pcap;
 pub mod plan;
+pub mod replay;
 pub mod scenario;
 #[cfg(test)]
 mod scenario_tests;
