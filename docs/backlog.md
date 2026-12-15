@@ -20,7 +20,7 @@
 
 | ID | 来源文件:行 | 一句话内容 | 状态 | 证据 | 备注 |
 |---|---|---|---|---|---|
-| E11 | [设计草案](design/traffic-generator-plan.md) §10、[实现计划](design/E11-implementation-plan.md) §2 | 开发期造流器与 CSV 对账 | 排期未定 | [ADR-0018](adr/0018-dev-traffic-tool.md)、[GT-01…12](../verification/TEST-PLAN.md) | 不改变链路门禁包源 |
+| E11 | [设计草案](design/traffic-generator-plan.md) §10、[实现计划](design/E11-implementation-plan.md) §2 | 开发期造流器与 CSV 对账 | 进行中（W1–W6 已实现；W7 真机性能未验证） | [ADR-0018](adr/0018-dev-traffic-tool.md)、[GT-01…12](../verification/TEST-PLAN.md)、[REPORT-e11](../verification/REPORT-e11.md)：W1–W3 已合并（#54–#64），W4 #66，W5 #67，W6 #68，W7/W8 #69；veth 实测 200k pps×60 s 与三方对账见报告；物理 NIC 200k pps×60 s 未验证 | 不改变链路门禁包源；W7 真机验收待 PO 决定（Q11）并预约真机窗口；四线程线性度 ≥3× 因 veth 单队列 + probe 饱和未证明 |
 | E6 | `docs/Train0-Plan-6x1.md:57`；`probe/README.md` 已知限制 E6 行 | eBPF 规则数组匹配、优先级、默认策略 | 进行中（E6-a 已完成，PR2） | E6-a PR2：内核按 `config_generation` 选 `RULES[2]` 双缓冲表执行规则，命中 `BLOCK` 即 `XDP_DROP` 但仍聚合/采样（聚合 CSV 落 `action=block, rule_id=1-based`），`generation=0` 与旧行为逐字节一致；agent 真实下发并 ack `rules_execution=true`；证据 L1 `agent/tests/rules.rs`（C-RULE-01..04）、L2 规则行、L3 `E-08`（`probe/tests/e2e.rs` `case_e08_rule_block`）、`verification/TEST-PLAN.md` §5.2–5.4 | P0-B，issue #31，拆 3 个 PR：PR1 ABI 冻结 #38 已合并、PR2 执行（本 PR，E6-a）、余 E6-b（`default_action`）/E6-c（端口规则对非首分片/ICMP）/E-09（热更新） |
 | S1-3 | `docs/Train0-Plan-6x1.md:429` | 登录/会话/JWT、RBAC3、SoD | 未开始 | `control-center/README.md:120` | W2 计划项，已滑到 W3；report 查询出口不在这里，见 S2-6/S2-7 行 |
 | E1/E3/E5 | `control-center/README.md:133`；`docs/Train0-Plan-6x1.md:36` | 6 个负向用例自动化 | 未开始 | 仅有 `/api/machines` 一条形状断言 | 依赖 S1-3 |

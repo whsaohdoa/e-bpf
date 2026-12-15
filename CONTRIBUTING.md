@@ -112,6 +112,45 @@ item `panic_impl`”。真实 eBPF 构建使用 `--target bpfel-unknown-none` +
 `-Z build-std=core`，没有 std，仍然需要该 handler。`target_arch = "bpf"` 正好区分这
 两种视图，不改变生成的 eBPF 对象。这个 `#[cfg]` 不能删。
 
+### 开发期造流器 `traffic`
+
+`traffic` 是独立的开发/验收期 crate（定位、权限边界见 [README.md](README.md#开发期造流器-traffic)，
+场景与字段语义见 [traffic/README.md](traffic/README.md)）。构建与测试：
+
+```bash
+cargo build --release -p traffic                        # 二进制在 target/release/traffic
+cargo test -p traffic                                   # L0 单测 + CLI 测试，不需要特权
+cargo clippy -p traffic --all-targets -- -D warnings
+cargo xtask test --layer l0                             # 含 traffic 的分层 L0
+```
+
+常用命令（`bin=${CARGO_TARGET_DIR:-target}/release/traffic`；在 `aya-dev` 内、仓库根执行）：
+
+```bash
+# 预演 / 回环 UDP 造流（普通用户）
+"$bin" send --scenario traffic/examples/local.toml --dry-run
+"$bin" send --scenario traffic/examples/local.toml --pps 1000 --secs 1 --stats ndjson
+"$bin" send --scenario traffic/examples/local.toml --control-stdin   # 逐行 pause / resume / rate N / stop
+
+# 原始帧发送（AF_PACKET，需要 CAP_NET_RAW；veth 发送端与挂好 XDP 的接收端由调用方准备）
+"$bin" send --scenario <scenario.toml> --raw --iface <veth-tx> --pps 10000 --secs 10 --threads 1
+"$bin" send --scenario <scenario.toml> --raw --iface <veth-tx> --pps 200000 --secs 60 --threads 4
+
+# classic pcap 回放（默认 --speed 1；--speed 与 --rate 互斥；--dry-run 不需要接口）
+"$bin" replay <file.pcap> --speed 1 --iface <veth-tx> --secs 5
+"$bin" replay <file.pcap> --rate 5000 --dry-run --stats ndjson
+
+# 离线对账（使用已关闭的 aggregates.csv）
+"$bin" verify --scenario <scenario.toml> --csv <aggregates.csv> --window-ms 10000 --iface <iface>
+
+# 只读观测台（只监听 IPv4 回环；token 不落日志、不进 URL）
+"$bin" send --scenario traffic/examples/local.toml --pps 1000 --secs 5 --stats ndjson > out/traffic.ndjson
+TRAFFIC_WATCH_TOKEN=change-me "$bin" watch --state out/traffic.ndjson --listen 127.0.0.1:0
+```
+
+W4/W7 的 veth 测量、200k pps 目标与三方对账、W5/W6 的 GT 用例和 W7 真机未验证项见
+[REPORT-e11.md](verification/REPORT-e11.md)；veth 演练需要特权容器，时序/性能阈值不作为 CI 门禁。
+
 ## 3. 测试与门禁
 
 全部宿主侧测试不需要特权、不需要内核：

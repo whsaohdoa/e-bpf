@@ -651,6 +651,36 @@ spool**（不进 deadletter），UNKNOWN 3 次才 deadletter。`truncated` 覆�
 - `probe-agent` 复用 `probe/src/driver.rs` 的门面 attach XDP：先按 `--window-ms` 等
   bootstrap 参数跑，第一个 `GetConfig` 到达后换成控制面文档。
 
+## 开发期造流器 `traffic`
+
+`traffic` 是独立 crate，定位为**开发/验收期**的本地造流与对账工具（E11，ADR-0018），
+不进入产品镜像，不替代 `xtask send` 与 E10 门禁包源，也不修改 probe 的 ABI、CSV 列序、
+`probe-ebpf`、agent 或控制面。它覆盖回环 UDP 造流、AF_PACKET 原始帧发送、classic pcap
+回放、逐秒 NDJSON 状态、聚合 CSV 离线对账，以及只读的本机观测台。pcapng、多机流量、
+TCP 状态机/TLS 仿真与对外监听都不在范围内。
+
+权限与边界：
+
+- `send`（默认回环 UDP）、`send --dry-run`、`replay --dry-run`、`verify`、`watch` 以普通用户运行；
+- `send --raw` 与 `replay` 的实际发包使用 `AF_PACKET`/`SOCK_RAW`，需要 `CAP_NET_RAW`（特权容器或等价宿主）；
+- `traffic watch` 只绑定 IPv4 回环 `127.0.0.1`，拒绝 `0.0.0.0` 等非回环地址；页面只读、不提供写端点；
+  viewer/operator token 只从命令行或环境变量/文件读取，不写日志、不放 URL。
+
+最小示例（命令在 `aya-dev` 容器、仓库根目录执行；构建与测试命令见 [CONTRIBUTING.md](CONTRIBUTING.md)）：
+
+```bash
+cargo build --release -p traffic
+bin=${CARGO_TARGET_DIR:-target}/release/traffic
+"$bin" send --scenario traffic/examples/local.toml --dry-run
+"$bin" send --scenario traffic/examples/local.toml --pps 1000 --secs 1 --stats ndjson
+"$bin" replay <fixture.pcap> --speed 1 --iface <iface> --secs 5
+"$bin" watch --state out/traffic.ndjson --listen 127.0.0.1:0 --token "$TRAFFIC_WATCH_TOKEN"
+```
+
+场景格式、时间语义与对账规则见 [traffic/README.md](traffic/README.md)；设计见
+[造流器设计草案](docs/design/traffic-generator-plan.md) 与 [E11 实现计划](docs/design/E11-implementation-plan.md)；
+实测与验收证据（含 veth 与真机标记）见 [REPORT-e11](verification/REPORT-e11.md)。
+
 ## 已知限制
 
 - **规则已执行（E6-a）**：数据面按 `ProbeConfig.config_generation` 选 `RULES[2]` 双缓冲表执行规则——
