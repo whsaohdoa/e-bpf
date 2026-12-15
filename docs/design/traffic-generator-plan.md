@@ -6,6 +6,7 @@
 - 影响面：新增 crate `probe/traffic/`；复用 `probe/testkit/`、`probe/verification/traffic_gen.rs`；
   控制面（`control-center/`）**不改**；需新增 ADR-0018（见 §2）
 - 评审对象：本文 + 一份场景文件样例 + 一张页面草图 + §10 的 L0 用例清单
+- 实施结果与验收证据见 [REPORT-e11](../../verification/REPORT-e11.md)；本文保持设计口径，不回填状态
 
 变更记录：
 

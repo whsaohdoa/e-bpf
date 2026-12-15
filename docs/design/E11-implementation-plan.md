@@ -5,6 +5,7 @@
 > 范围声明：只落地"开发期造流器 + 只读观测台"。**不改**数据面/ABI/CSV 列序、`agent`/proto、控制面、
 > `control-center/scripts/chain-check.sh` 门禁包源（Q5 已拍板"先不做"）；不把工具打进 `probe/Dockerfile.agent`
 > 或生产镜像；不做非回环监听（Q4）；不做 pcapng（Q6 默认可选，见 §9）。
+> 实施结果、验证证据与 DoD 核对见 [REPORT-e11](../../verification/REPORT-e11.md)；本文只保留计划口径。
 
 ## 0. 验收目标（DoD 映射）
 
