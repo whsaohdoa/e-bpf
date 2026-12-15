@@ -1870,6 +1870,7 @@ name = "traffic"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "probe-testkit",
  "serde",
  "serde_json",

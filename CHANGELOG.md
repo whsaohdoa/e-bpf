@@ -24,6 +24,7 @@
 - 新增严格读取完整聚合 CSV，并用固定帧矩阵交叉验证离线观测键（#62）。
 - 新增按聚合键对账并消费相邻窗口计数的验证模块（#63）。
 - 新增 traffic verify CSV 对账命令、窗口过滤和差异退出码（#64）。
+- 新增 traffic `--raw` AF_PACKET 原始发送（sendmmsg 批量）、`--threads` 独立发送线程与逐线程统计汇总，见 traffic/src/send/（待补 PR 号）。
 
 - 流程规范 `docs/PROCESS.md`：范围与原则、分支命名、提交、PR 与评审降配、合并发布、Issue、ADR、DoD、反例、责任矩阵、文档关系（本 PR）。
 - 状态与索引文档：`docs/STATUS.md`（唯一状态看板）、`docs/backlog.md`（未排期池）、`docs/README.md`（文档索引）、`docs/adr/`（架构决策记录）、`docs/runbooks/`（操作手顺）（本 PR）。

@@ -22,6 +22,7 @@ pub struct Run<'a> {
     pub secs: u64,
     pub count: Option<u64>,
     pub fail_fast: bool,
+    pub threads: u16,
 }
 
 impl Run<'_> {
@@ -103,10 +104,13 @@ impl Run<'_> {
             let row = json!({
                 "t_ms":now.as_millis() as u64,
                 "pps_avg":total as f64/now.as_secs_f64().max(1e-9),
-                "run":{"mode":"send","target_pps":schedule.rate(),"threads":1,"seed":s.seed,"scenario":self.path,"pcap":null,"speed":null},
+                "run":{"mode":"send","target_pps":schedule.rate(),"threads":self.threads,"seed":s.seed,"scenario":self.path,"pcap":null,"speed":null},
                 "sent":total,"pps_1s":pps(total-last.iter().sum::<u64>()),
-                "errors":{"send_err":send_err,"would_block":blocked,"load_err":0},
-                "profiles":profiles,"planned":self.count.unwrap_or(s.rate*self.secs),
+                "errors":{"send_err":send_err,"would_block":blocked,"load_err":0,"short_send":0},
+                "profiles":profiles,
+                "threads":[{"id":0,"target_pps":schedule.rate(),"sent":total,"attempted":attempts,"send_err":send_err,"would_block":blocked,"short_send":0}],
+                "paused":schedule.paused(),
+                "planned":self.count.unwrap_or(s.rate*self.secs),
                 "attempted":attempts,"received":received,"failed":attempts-total,
                 "final":done,"stopped":schedule.stopped(),"runtime_error":failure.as_ref().map(ToString::to_string)
             });
@@ -162,6 +166,7 @@ mod tests {
                 secs: 2,
                 count: None,
                 fail_fast,
+                threads: 1,
             };
             assert!(
                 run.execute(Virtual::default(), &mut Mock(recv), |_| {}, &mut out)
@@ -188,8 +193,10 @@ mod tests {
                 assert_eq!(r["profiles"][0]["pps_1s"], 1000.0);
                 assert_eq!(
                     r["errors"],
-                    json!({"send_err":1,"would_block":1,"load_err":0})
+                    json!({"send_err":1,"would_block":1,"load_err":0,"short_send":0})
                 );
+                assert_eq!(r["paused"], false);
+                assert_eq!(r["threads"][0]["sent"], 1998);
             }
         }
     }
