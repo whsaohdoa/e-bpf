@@ -141,7 +141,7 @@ impl Distribution {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Dist {
     src: Distribution,
@@ -149,7 +149,7 @@ pub struct Dist {
     dport: Distribution,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct L3 {
     pub family: u8,
@@ -157,7 +157,7 @@ pub struct L3 {
     pub dst: Addresses,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct L4 {
     pub proto: String,
@@ -167,7 +167,7 @@ pub struct L4 {
     pub dport: Ports,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     #[default]
@@ -177,7 +177,7 @@ pub enum Kind {
     Random,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Payload {
     pub size: u16,
@@ -214,7 +214,7 @@ impl Payload {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Flow {
     pub ip: L3,
     pub ports: L4,
@@ -233,7 +233,86 @@ impl Flow {
             protocol: self.protocol,
         }
     }
+
+    /// Split the varying 5-tuple space into `threads` disjoint slices.
+    ///
+    /// The first dimension with at least `threads` values is chosen in the
+    /// order source addresses, destination addresses, source ports,
+    /// destination ports. Returns `None` when no dimension is large enough.
+    pub fn partition(&self, threads: u16) -> Option<Vec<Flow>> {
+        let t = usize::from(threads.max(1));
+        if t == 1 {
+            return Some(vec![self.clone()]);
+        }
+        let mut fields: Vec<(u8, u128)> = Vec::with_capacity(4);
+        for (field, len) in [
+            (0u8, range_len(self.ip.src.0, self.ip.src.1)),
+            (1, range_len(self.ip.dst.0, self.ip.dst.1)),
+            (2, Some(port_len(self.ports.sport))),
+            (3, Some(port_len(self.ports.dport))),
+        ] {
+            if let Some(len) = len
+                && len >= t as u128
+            {
+                fields.push((field, len));
+            }
+        }
+        let (field, len) = *fields.first()?;
+        let mut out = Vec::with_capacity(t);
+        for index in 0..t {
+            let (start, count) = slice_span(len, index, t);
+            let mut flow = self.clone();
+            match field {
+                0 => flow.ip.src = narrow_addr(self.ip.src, start, count)?,
+                1 => flow.ip.dst = narrow_addr(self.ip.dst, start, count)?,
+                2 => {
+                    let lo = self.ports.sport.0 + start as u16;
+                    flow.ports.sport = Ports(lo, lo + (count - 1) as u16);
+                }
+                _ => {
+                    let lo = self.ports.dport.0 + start as u16;
+                    flow.ports.dport = Ports(lo, lo + (count - 1) as u16);
+                }
+            }
+            out.push(flow);
+        }
+        Some(out)
+    }
 }
+
+fn range_len(start: IpAddr, end: IpAddr) -> Option<u128> {
+    match (start, end) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => u128::from(b.to_bits() - a.to_bits()).checked_add(1),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (b.to_bits() - a.to_bits()).checked_add(1),
+        _ => None,
+    }
+}
+fn port_len(p: Ports) -> u128 {
+    u128::from(p.1 - p.0) + 1
+}
+// Contiguous slices; the first `len % threads` slices get one extra slot.
+fn slice_span(len: u128, index: usize, threads: usize) -> (u128, u128) {
+    let t = threads as u128;
+    let base = len / t;
+    let rem = len % t;
+    let i = index as u128;
+    (i * base + i.min(rem), base + u128::from(i < rem))
+}
+fn narrow_addr(a: Addresses, start: u128, count: u128) -> Option<Addresses> {
+    let end = start.checked_add(count)?.checked_sub(1)?;
+    match (a.0, a.1) {
+        (IpAddr::V4(lo), IpAddr::V4(_)) => Some(Addresses(
+            Ipv4Addr::from(lo.to_bits() + start as u32).into(),
+            Ipv4Addr::from(lo.to_bits() + end as u32).into(),
+        )),
+        (IpAddr::V6(lo), IpAddr::V6(_)) => Some(Addresses(
+            Ipv6Addr::from(lo.to_bits() + start).into(),
+            Ipv6Addr::from(lo.to_bits() + end).into(),
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

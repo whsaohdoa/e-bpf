@@ -50,6 +50,14 @@ impl Schedule {
     pub fn stopped(&self) -> bool {
         self.state == State::Stopped
     }
+    pub fn paused(&self) -> bool {
+        self.state == State::Paused
+    }
+    /// Set the per-thread rate directly. Multi-thread runs pass a global
+    /// rate split through the shared control state and apply each slice here.
+    pub fn set_rate(&mut self, rate: u64) {
+        self.rate = rate.min(MAX_RATE);
+    }
     pub fn done(&self) -> bool {
         self.stopped() || self.remaining_ms == 0 || self.limit == 0
     }

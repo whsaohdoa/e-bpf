@@ -18,3 +18,4 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
+libc.workspace = true

@@ -9,6 +9,7 @@ use crate::{
 };
 
 pub const MAX_RATE: u64 = 1_000_000;
+pub const MAX_THREADS: u16 = 64;
 #[derive(Debug, Clone, Copy)]
 pub struct Prefix(pub u8, pub u8);
 impl Prefix {
@@ -43,13 +44,65 @@ impl Label {
     }
 }
 
+#[derive(Clone)]
 pub struct Scenario {
     pub rate: u64,
     pub seed: u64,
+    pub threads: u16,
     pub profiles: Vec<Profile>,
     pub prefix: Prefix,
     pub warnings: Vec<String>,
 }
+impl Scenario {
+    /// Build one scenario per sender thread with disjoint 5-tuple slices.
+    ///
+    /// Fixtures are rejected when `threads > 1` because they cannot be
+    /// partitioned; single-thread runs keep the original scenario unchanged.
+    pub fn partitioned(&self, threads: u16) -> Result<Vec<Scenario>, String> {
+        if threads == 0 || threads > MAX_THREADS {
+            return Err(format!("threads must be in 1..={MAX_THREADS}"));
+        }
+        if threads == 1 {
+            return Ok(vec![self.clone()]);
+        }
+        let mut out: Vec<Scenario> = (0..threads)
+            .map(|_| Scenario {
+                rate: self.rate,
+                seed: self.seed,
+                threads,
+                profiles: Vec::with_capacity(self.profiles.len()),
+                prefix: self.prefix,
+                warnings: vec![],
+            })
+            .collect();
+        for p in &self.profiles {
+            let Some(flow) = &p.flow else {
+                return Err(format!(
+                    "{}: fixtures cannot be partitioned across threads",
+                    p.name
+                ));
+            };
+            let flows = flow.partition(threads).ok_or_else(|| {
+                format!(
+                    "{}: no varying 5-tuple field has at least {threads} values",
+                    p.name
+                )
+            })?;
+            for (i, f) in flows.into_iter().enumerate() {
+                out[i].profiles.push(Profile {
+                    name: p.name.clone(),
+                    weight: p.weight,
+                    flow: Some(f),
+                    labels: p.labels.clone(),
+                    files: p.files.clone(),
+                    fixtures: p.fixtures.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+#[derive(Clone)]
 pub struct Profile {
     pub name: String,
     pub weight: u32,
@@ -273,7 +326,10 @@ pub fn load(text: &str, prefix: Prefix, strict: bool) -> io::Result<Scenario> {
         .map_err(|e: toml::de::Error| error(e.span().map_or(0, |s| s.start), &e.to_string()))?;
     for (valid, key) in [
         ((1..=MAX_RATE).contains(&input.rate_pps), "rate_pps"),
-        (input.threads == 1, "threads"),
+        (
+            (1..=u32::from(MAX_THREADS)).contains(&input.threads),
+            "threads",
+        ),
         (
             !input.profile.is_empty() && input.profile.len() <= 256,
             "profile",
@@ -333,6 +389,7 @@ pub fn load(text: &str, prefix: Prefix, strict: bool) -> io::Result<Scenario> {
     Ok(Scenario {
         rate: input.rate_pps,
         seed: input.seed,
+        threads: input.threads as u16,
         profiles,
         prefix,
         warnings,

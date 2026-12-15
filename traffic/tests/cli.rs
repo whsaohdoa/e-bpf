@@ -45,6 +45,56 @@ fn gt09_cli_exit_codes() {
 }
 
 #[test]
+fn w4_cli_threads_and_raw_errors() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_traffic"))
+            .args(["send", "--scenario", "examples/local.toml"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--dry-run", "--threads", "2"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("threads=2"), "{stdout}");
+    assert!(stdout.contains("thread=0 target_pps="), "{stdout}");
+    assert!(stdout.contains("thread=1 target_pps="), "{stdout}");
+    assert!(stdout.contains("profile=dns"), "{stdout}");
+
+    // Multi-threaded UDP is rejected before any socket is opened.
+    let out = run(&["--threads", "2"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("--threads > 1 requires --raw"), "{stderr}");
+
+    // --raw and --iface require each other.
+    let out = run(&["--raw"]);
+    let code = out.status.code();
+    assert_eq!(code, Some(2), "{out:?}");
+    let out = run(&["--iface", "lo"]);
+    let code = out.status.code();
+    assert_eq!(code, Some(2), "{out:?}");
+    let out = run(&["--raw", "--dry-run", "--iface", "lo"]);
+    let code = out.status.code();
+    assert_eq!(code, Some(2), "{out:?}");
+
+    // Missing interfaces fail with a diagnostic naming the interface.
+    let out = run(&[
+        "--raw",
+        "--iface",
+        "e11-no-such-iface0",
+        "--count",
+        "1",
+        "--rate",
+        "1000",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("e11-no-such-iface0"), "{stderr}");
+    assert!(stderr.contains("not found"), "{stderr}");
+}
+
+#[test]
 fn gt03_cli_location() {
     let input = PathBuf::from("examples/invalid.toml");
     let output = Command::new(env!("CARGO_BIN_EXE_traffic"))
