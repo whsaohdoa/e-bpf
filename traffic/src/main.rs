@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    env::{self, VarError},
     fs,
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
+    net::TcpListener,
+    path::Path,
     process::ExitCode,
     sync::Arc,
+    thread,
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -116,6 +120,35 @@ enum Command {
         #[arg(long,default_value="ndjson",value_parser=["ndjson"])]
         stats: String,
     },
+    /// Serve a local read-only watch dashboard for an NDJSON state stream.
+    ///
+    /// Binds only IPv4 loopback; read endpoints need a viewer or operator
+    /// token. The dashboard has no write or control endpoints.
+    Watch {
+        #[command(flatten)]
+        options: WatchOptions,
+    },
+}
+#[derive(Args)]
+struct WatchOptions {
+    /// NDJSON state input: a file path, or '-' to read stdin.
+    #[arg(long, visible_alias = "from")]
+    state: String,
+    /// IPv4 loopback address; port 0 picks a free port.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    listen: String,
+    /// Viewer token value (or TRAFFIC_WATCH_TOKEN). Prefer --viewer-token-file.
+    #[arg(long, visible_alias = "viewer-token", conflicts_with = "token_file")]
+    token: Option<String>,
+    /// File containing the viewer token, trimmed; '-' reads one line of stdin.
+    #[arg(long, visible_alias = "viewer-token-file", conflicts_with = "token")]
+    token_file: Option<String>,
+    /// Operator token value (or TRAFFIC_WATCH_OPERATOR_TOKEN); read-only for now.
+    #[arg(long, conflicts_with = "operator_token_file")]
+    operator_token: Option<String>,
+    /// File containing the operator token, trimmed; '-' reads one line of stdin.
+    #[arg(long, conflicts_with = "operator_token")]
+    operator_token_file: Option<String>,
 }
 #[derive(Args)]
 struct Input {
@@ -458,7 +491,103 @@ fn run() -> io::Result<u8> {
             eprintln!("{}", replay_summary(&outcome, &config));
             Ok(0)
         }
+        Command::Watch { options } => watch(options),
     }
+}
+fn resolve_watch_token(
+    flag: Option<String>,
+    file: Option<String>,
+    env_name: &str,
+    stdin_taken: &mut bool,
+) -> io::Result<Option<String>> {
+    if let Some(token) = flag {
+        return Ok(Some(token));
+    }
+    if let Some(path) = file {
+        if path == "-" {
+            if *stdin_taken {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stdin is already used for --state or another token",
+                ));
+            }
+            *stdin_taken = true;
+            let mut line = String::new();
+            io::stdin().lock().read_line(&mut line)?;
+            if line.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "token file '-': stdin is empty",
+                ));
+            }
+            return Ok(Some(line.trim().to_owned()));
+        }
+        return Ok(Some(traffic::web::Tokens::read_token_file(Path::new(
+            &path,
+        ))?));
+    }
+    match env::var(env_name) {
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        Ok(_) | Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{env_name} is not valid Unicode"),
+        )),
+    }
+}
+fn watch(options: WatchOptions) -> io::Result<u8> {
+    // Validate arguments before opening files or binding a socket.
+    let address = traffic::web::parse_listen(&options.listen)?;
+    // Stdin carries either the state stream or at most one token, never both.
+    let mut stdin_taken = options.state == "-";
+    let viewer = resolve_watch_token(
+        options.token,
+        options.token_file,
+        "TRAFFIC_WATCH_TOKEN",
+        &mut stdin_taken,
+    )?;
+    let operator = resolve_watch_token(
+        options.operator_token,
+        options.operator_token_file,
+        "TRAFFIC_WATCH_OPERATOR_TOKEN",
+        &mut stdin_taken,
+    )?;
+    let tokens = traffic::web::Tokens::new(viewer, operator)?;
+    // Open the state input before binding so a bad path never prints a URL.
+    let input: Box<dyn BufRead + Send> = if options.state == "-" {
+        Box::new(BufReader::new(io::stdin()))
+    } else {
+        let file = fs::File::open(&options.state)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", options.state)))?;
+        Box::new(BufReader::new(file))
+    };
+    let listener = TcpListener::bind(address)
+        .map_err(|e| io::Error::other(format!("cannot bind {address}: {e}")))?;
+    let port = listener.local_addr()?.port();
+    let config = Arc::new(traffic::web::WatchConfig::new(port, tokens));
+    let hub = Arc::new(traffic::web::Hub::new());
+    // Print the accessible URL exactly once; it never carries a token.
+    {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "http://127.0.0.1:{port}/");
+        let _ = out.flush();
+    }
+    let feed_hub = Arc::clone(&hub);
+    thread::Builder::new()
+        .name("traffic-watch-feed".to_owned())
+        .spawn(move || match traffic::web::feed_ndjson(input, &feed_hub) {
+            Ok(summary) if summary.ignored > 0 => {
+                eprintln!(
+                    "warning: ignored {} malformed NDJSON line(s)",
+                    summary.ignored
+                );
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("watch: state feed error: {error}"),
+        })
+        .map_err(|e| io::Error::other(format!("cannot start state feed thread: {e}")))?;
+    traffic::web::serve(listener, hub, config)?;
+    Ok(0)
 }
 fn main() -> ExitCode {
     match run() {

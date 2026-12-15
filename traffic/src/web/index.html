@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>traffic watch · 本地只读观测台</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b1220;
+    --panel: #111a2c;
+    --panel-2: #0e1626;
+    --border: #22304a;
+    --text: #e6edf7;
+    --muted: #8fa3bf;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 24px;
+    align-items: flex-end;
+    justify-content: space-between;
+    padding: 18px 24px 14px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #0f1a2e, #0b1220);
+  }
+  .brand h1 { margin: 0; font-size: 20px; letter-spacing: 0.02em; font-family: var(--mono); color: var(--accent); }
+  .subtitle { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+  .auth { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .auth form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .auth label { color: var(--muted); font-size: 12px; }
+  .auth input {
+    width: 220px;
+    max-width: 60vw;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #0a1120;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .auth input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button {
+    padding: 6px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: #17233a;
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .badge.ok { color: var(--ok); border-color: #1f5c4a; background: #0c2721; }
+  .badge.warn { color: var(--warn); border-color: #614c17; background: #251d0a; }
+  .badge.err { color: var(--err); border-color: #6b2a2a; background: #2a1010; }
+  .message {
+    margin: 12px 24px 0;
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    color: var(--muted);
+    font-size: 13px;
+    word-break: break-word;
+  }
+  .message.ok { color: #a7f3d0; border-color: #1f5c4a; }
+  .message.warn { color: #fde68a; border-color: #614c17; }
+  .message.err { color: #fecaca; border-color: #6b2a2a; background: #2a1010; }
+  main { padding: 16px 24px 28px; max-width: 1400px; margin: 0 auto; }
+  .panel {
+    margin: 16px 0;
+    padding: 16px 18px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--panel);
+  }
+  .panel h2 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+  .panel h2 .num { color: var(--accent); font-family: var(--mono); }
+  .panel h3 { margin: 14px 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .card {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    min-width: 0;
+  }
+  .card .k { color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+  .card .v { font-family: var(--mono); font-size: 16px; font-weight: 600; word-break: break-word; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 4px 24px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { padding: 5px 8px; text-align: left; vertical-align: top; border-bottom: 1px solid #1a2740; }
+  thead th { color: var(--muted); font-size: 11px; font-weight: 600; white-space: nowrap; border-bottom: 1px solid var(--border); }
+  td { font-family: var(--mono); word-break: break-word; }
+  table.kv th { width: 42%; color: var(--muted); font-weight: 500; white-space: nowrap; }
+  table.kv td { font-family: var(--mono); }
+  .scroll { overflow-x: auto; }
+  .note { color: var(--muted); font-size: 12px; margin: 4px 0 8px; }
+  .footnote { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
+  .alert {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border: 1px solid #6b2a2a;
+    border-radius: 6px;
+    background: #2a1010;
+    color: #fecaca;
+    font-family: var(--mono);
+    font-size: 12px;
+    word-break: break-word;
+  }
+  .logs {
+    list-style: none;
+    margin: 4px 0 0;
+    padding: 8px 10px;
+    max-height: 260px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #080e19;
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .logs li { padding: 2px 0; border-bottom: 1px dotted #1a2740; word-break: break-word; }
+  .logs li:last-child { border-bottom: 0; }
+  .logs li.empty { color: var(--muted); }
+  footer { margin: 18px 0 0; color: var(--muted); font-size: 11px; }
+  footer p { margin: 4px 0; }
+  noscript { display: block; margin: 16px 24px; color: var(--warn); }
+  @media (max-width: 720px) {
+    .topbar { padding: 14px 14px 10px; }
+    .message { margin: 10px 14px 0; }
+    main { padding: 10px 14px 20px; }
+    .panel { padding: 12px; }
+    .auth input { width: 160px; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>traffic watch</h1>
+    <p class="subtitle">E11 本地只读观测台 · 不发送、不控制、不落盘 · 无外部资源</p>
+  </div>
+  <div class="auth">
+    <form id="token-form" autocomplete="off">
+      <label for="token">查看令牌</label>
+      <input id="token" name="watch-token" type="password" autocomplete="off" spellcheck="false" placeholder="viewer / operator 令牌">
+      <button id="connect-btn" type="submit">连接</button>
+      <button id="clear-btn" type="button">清除令牌</button>
+    </form>
+    <div class="conn"><span id="conn-badge" class="badge warn">需要令牌</span></div>
+  </div>
+</header>
+
+<div id="conn-message" class="message" role="status" aria-live="polite">需要查看令牌：请输入 viewer 或 operator 令牌后连接。令牌仅保存在本标签页 sessionStorage，不进入地址栏、持久化本地存储或日志。</div>
+<noscript>本页需要 JavaScript 才能读取只读状态流；未启用 JavaScript 时仅显示静态说明。</noscript>
+
+<main>
+  <section id="overview" class="panel">
+    <h2><span class="num">①</span> 总览</h2>
+    <div class="cards">
+      <div class="card"><div class="k">目标 pps（run.target_pps）</div><div class="v" id="ov-target">等待状态…</div></div>
+      <div class="card"><div class="k">实测 pps（pps_1s）</div><div class="v" id="ov-pps">等待状态…</div></div>
+      <div class="card"><div class="k">平均 pps（pps_avg）</div><div class="v" id="ov-pps-avg">等待状态…</div></div>
+      <div class="card"><div class="k">运行时长（t_ms）</div><div class="v" id="ov-t">等待状态…</div></div>
+      <div class="card"><div class="k">发送线程（run.threads）</div><div class="v" id="ov-threads">等待状态…</div></div>
+      <div class="card"><div class="k">暂停状态（paused）</div><div class="v" id="ov-paused">等待状态…</div></div>
+      <div class="card"><div class="k">结束标记（final / stopped）</div><div class="v" id="ov-final">等待状态…</div></div>
+    </div>
+    <div class="grid2">
+      <div>
+        <h3>计数</h3>
+        <table class="kv">
+          <tbody>
+            <tr><th>sent</th><td id="ov-sent">—</td></tr>
+            <tr><th>planned</th><td id="ov-planned">—</td></tr>
+            <tr><th>attempted</th><td id="ov-attempted">—</td></tr>
+            <tr><th>received</th><td id="ov-received">—</td></tr>
+            <tr><th>failed</th><td id="ov-failed">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <h3>错误（errors）</h3>
+        <table class="kv">
+          <tbody>
+            <tr><th>send_err</th><td id="err-send">—</td></tr>
+            <tr><th>would_block</th><td id="err-wouldblock">—</td></tr>
+            <tr><th>load_err</th><td id="err-load">—</td></tr>
+            <tr><th>short_send（W4 新增）</th><td id="err-short">—</td></tr>
+          </tbody>
+        </table>
+        <div id="ov-runtime-error" class="alert" hidden></div>
+      </div>
+    </div>
+    <h3>逐线程（state.threads，W4 起提供；W2 行没有该字段）</h3>
+    <div id="threads-note" class="note"></div>
+    <div class="scroll">
+      <table id="threads-table" hidden>
+        <thead>
+          <tr><th>id</th><th>target_pps</th><th>sent</th><th>attempted</th><th>send_err</th><th>would_block</th><th>short_send</th></tr>
+        </thead>
+        <tbody id="threads-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="profiles" class="panel">
+    <h2><span class="num">②</span> profile 计数与权重达成</h2>
+    <div id="profiles-note" class="note"></div>
+    <div class="scroll">
+      <table id="profiles-table" hidden>
+        <thead>
+          <tr><th>profile</th><th>weight</th><th>期望份额</th><th>期望计数*</th><th>sent</th><th>达成率*</th><th>pps_1s</th><th>tuple_hash</th></tr>
+        </thead>
+        <tbody id="profiles-body"></tbody>
+      </table>
+    </div>
+    <p class="footnote">* 期望份额 = weight / Σweight；期望计数 = state.sent × 期望份额；达成率 = sent / 期望计数。以上三项为页面展示派生值，权威计数直接显示 state 中的 sent / pps_1s，不由页面重算。</p>
+  </section>
+
+  <section id="reconcile" class="panel">
+    <h2><span class="num">③</span> 对账与探针（可选字段）</h2>
+    <div class="grid2">
+      <div>
+        <h3>verify（state 行内的对账结果）</h3>
+        <table class="kv">
+          <tbody>
+            <tr><th>state</th><td id="verify-state">未提供</td></tr>
+            <tr><th>delta_keys</th><td id="verify-delta">未提供</td></tr>
+            <tr><th>failed_profiles</th><td id="verify-failed">未提供</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <h3>probe（探针聚合）</h3>
+        <table class="kv">
+          <tbody>
+            <tr><th>available</th><td id="probe-avail">未提供</td></tr>
+            <tr><th>agg_rows</th><td id="probe-agg">不可用</td></tr>
+            <tr><th>sample_dropped_rows</th><td id="probe-dropped">不可用</td></tr>
+            <tr><th>sum_count</th><td id="probe-sum">不可用</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <p class="footnote">字段缺失时显示“未提供/不可用”，不会用 0 代替不可用值。</p>
+  </section>
+
+  <section id="context" class="panel">
+    <h2><span class="num">④</span> 场景与最近状态</h2>
+    <div class="grid2">
+      <div>
+        <h3>运行上下文（run）</h3>
+        <table class="kv">
+          <tbody>
+            <tr><th>mode</th><td id="ctx-mode">未提供</td></tr>
+            <tr><th>scenario</th><td id="ctx-scenario">未提供</td></tr>
+            <tr><th>seed</th><td id="ctx-seed">未提供</td></tr>
+            <tr><th>pcap</th><td id="ctx-pcap">未提供</td></tr>
+            <tr><th>speed</th><td id="ctx-speed">未提供</td></tr>
+            <tr><th>target_pps</th><td id="ctx-pps">未提供</td></tr>
+            <tr><th>threads</th><td id="ctx-threads">未提供</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <h3>最近 20 条状态 / 事件（按事件派生，仅展示）</h3>
+        <ul id="logs" class="logs"><li class="empty">等待事件…</li></ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <p>只读观测台：没有写端点、发送控制、暂停/限速/停止接口，不写任何文件。令牌仅通过 Authorization 请求头发送；不使用 Cookie，不使用 URL 查询参数。</p>
+    <p>页面为单文件离线静态资源，无外部脚本、字体、图片或网络请求；状态通过同源 fetch + SSE 读取。</p>
+  </footer>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var TOKEN_KEY = 'traffic-watch.token';
+  var MAX_LOGS = 20;
+  var RECONNECT_MS = 1000;
+
+  var currentToken = null;
+  var lastEventId = null;
+  var farewellSeen = false;
+  var controller = null;
+  var reconnectTimer = null;
+  var logLines = [];
+
+  function byId(id) { return document.getElementById(id); }
+
+  function clearChildren(element) {
+    while (element && element.firstChild) { element.removeChild(element.firstChild); }
+  }
+
+  function cell(row, value) {
+    var td = document.createElement('td');
+    td.textContent = value;
+    row.appendChild(td);
+    return td;
+  }
+
+  function fmtNumber(value) {
+    if (typeof value !== 'number' || !isFinite(value)) { return null; }
+    if (Number.isInteger(value)) { return String(value); }
+    return value.toFixed(2);
+  }
+
+  function fmt(value, fallback) {
+    var missing = fallback || '未提供';
+    if (value === undefined || value === null || value === '') { return missing; }
+    if (typeof value === 'number') { return fmtNumber(value) || missing; }
+    if (typeof value === 'boolean') { return value ? 'true' : 'false'; }
+    if (typeof value === 'object') { return JSON.stringify(value); }
+    return String(value);
+  }
+
+  function display(value) {
+    if (value === undefined || value === null) { return '未提供'; }
+    if (Array.isArray(value)) {
+      if (value.length === 0) { return '无'; }
+      return value.map(function (item) {
+        return typeof item === 'string' ? item : JSON.stringify(item);
+      }).join(', ');
+    }
+    return fmt(value, '未提供');
+  }
+
+  function boolLabel(value) {
+    if (value === true) { return 'true'; }
+    if (value === false) { return 'false'; }
+    if (value === undefined || value === null) { return '未提供'; }
+    return String(value);
+  }
+
+  function obj(value) {
+    return (value && typeof value === 'object' && !Array.isArray(value)) ? value : {};
+  }
+
+  function arr(value) { return Array.isArray(value) ? value : null; }
+
+  function setText(id, text) {
+    var element = byId(id);
+    if (element) { element.textContent = text; }
+  }
+
+  function renderOverview(state) {
+    var run = obj(state.run);
+    var errors = obj(state.errors);
+    setText('ov-target', fmt(run.target_pps));
+    setText('ov-pps', fmt(state.pps_1s));
+    setText('ov-pps-avg', fmt(state.pps_avg));
+    setText('ov-t', state.t_ms === undefined || state.t_ms === null ? '未提供' : fmt(state.t_ms) + ' ms');
+    setText('ov-threads', fmt(run.threads));
+    setText('ov-paused', state.paused === true ? '已暂停（paused=true）' : state.paused === false ? '未暂停（paused=false）' : '未提供');
+    setText('ov-final', 'final=' + boolLabel(state.final) + ' · stopped=' + boolLabel(state.stopped));
+    setText('ov-sent', fmt(state.sent));
+    setText('ov-planned', fmt(state.planned));
+    setText('ov-attempted', fmt(state.attempted));
+    setText('ov-received', fmt(state.received));
+    setText('ov-failed', fmt(state.failed));
+    setText('err-send', fmt(errors.send_err));
+    setText('err-wouldblock', fmt(errors.would_block));
+    setText('err-load', fmt(errors.load_err));
+    setText('err-short', fmt(errors.short_send));
+
+    var errBox = byId('ov-runtime-error');
+    if (state.runtime_error !== undefined && state.runtime_error !== null && state.runtime_error !== '') {
+      errBox.hidden = false;
+      errBox.textContent = 'runtime_error: ' + display(state.runtime_error);
+    } else {
+      errBox.hidden = true;
+      errBox.textContent = '';
+    }
+
+    var threads = arr(state.threads);
+    var note = byId('threads-note');
+    var table = byId('threads-table');
+    var body = byId('threads-body');
+    clearChildren(body);
+    if (threads === null) {
+      table.hidden = true;
+      note.textContent = '未提供逐线程统计（state.threads 缺失；W2 行没有该字段，属于向后兼容情况）。';
+    } else if (threads.length === 0) {
+      table.hidden = true;
+      note.textContent = 'state.threads 为空数组。';
+    } else {
+      table.hidden = false;
+      note.textContent = '共 ' + threads.length + ' 个线程；short_send 缺失时显示“未提供”。';
+      threads.forEach(function (thread) {
+        var item = obj(thread);
+        var row = document.createElement('tr');
+        cell(row, fmt(item.id));
+        cell(row, fmt(item.target_pps));
+        cell(row, fmt(item.sent));
+        cell(row, fmt(item.attempted));
+        cell(row, fmt(item.send_err));
+        cell(row, fmt(item.would_block));
+        cell(row, fmt(item.short_send));
+        body.appendChild(row);
+      });
+    }
+  }
+
+  function renderProfiles(state) {
+    var profiles = arr(state.profiles);
+    var note = byId('profiles-note');
+    var table = byId('profiles-table');
+    var body = byId('profiles-body');
+    clearChildren(body);
+    if (profiles === null) {
+      table.hidden = true;
+      note.textContent = '未提供 profiles 字段。';
+      return;
+    }
+    if (profiles.length === 0) {
+      table.hidden = true;
+      note.textContent = 'profiles 为空数组。';
+      return;
+    }
+    var totalWeight = 0;
+    profiles.forEach(function (profile) {
+      var weight = obj(profile).weight;
+      if (typeof weight === 'number' && isFinite(weight)) { totalWeight += weight; }
+    });
+    var totalSent = (typeof state.sent === 'number' && isFinite(state.sent)) ? state.sent : null;
+    table.hidden = false;
+    note.textContent = 'Σweight = ' + fmt(totalWeight) + '；期望计数以 state.sent 为总量计算；sent / pps_1s 等权威值直接取自 state。';
+    profiles.forEach(function (profile) {
+      var item = obj(profile);
+      var weight = (typeof item.weight === 'number' && isFinite(item.weight)) ? item.weight : null;
+      var share = (weight !== null && totalWeight > 0) ? weight / totalWeight : null;
+      var expected = (share !== null && totalSent !== null) ? totalSent * share : null;
+      var attainment = (expected !== null && expected > 0 && typeof item.sent === 'number' && isFinite(item.sent)) ? item.sent / expected : null;
+      var row = document.createElement('tr');
+      cell(row, display(item.name));
+      cell(row, weight === null ? '未提供' : fmt(weight));
+      cell(row, share === null ? '未提供' : (share * 100).toFixed(1) + '%');
+      cell(row, expected === null ? '未提供' : fmt(expected));
+      cell(row, fmt(item.sent));
+      cell(row, attainment === null ? '未提供' : (attainment * 100).toFixed(1) + '%');
+      cell(row, fmt(item.pps_1s));
+      cell(row, display(item.tuple_hash));
+      body.appendChild(row);
+    });
+  }
+
+  function renderReconcile(state) {
+    var hasVerify = state.verify !== undefined && state.verify !== null && typeof state.verify === 'object' && !Array.isArray(state.verify);
+    if (hasVerify) {
+      var verify = obj(state.verify);
+      setText('verify-state', display(verify.state));
+      setText('verify-delta', display(verify.delta_keys));
+      setText('verify-failed', display(verify.failed_profiles));
+    } else {
+      setText('verify-state', '未提供');
+      setText('verify-delta', '未提供');
+      setText('verify-failed', '未提供');
+    }
+
+    var hasProbe = state.probe !== undefined && state.probe !== null && typeof state.probe === 'object' && !Array.isArray(state.probe);
+    if (!hasProbe) {
+      setText('probe-avail', '不可用（未提供）');
+      setText('probe-agg', '不可用');
+      setText('probe-dropped', '不可用');
+      setText('probe-sum', '不可用');
+      return;
+    }
+    var probe = obj(state.probe);
+    if (probe.available === true) {
+      setText('probe-avail', '可用（available=true）');
+      setText('probe-agg', fmt(probe.agg_rows));
+      setText('probe-dropped', fmt(probe.sample_dropped_rows));
+      setText('probe-sum', fmt(probe.sum_count));
+    } else {
+      setText('probe-avail', probe.available === false ? '不可用（available=false）' : '未提供（available 缺失）');
+      setText('probe-agg', '不可用');
+      setText('probe-dropped', '不可用');
+      setText('probe-sum', '不可用');
+    }
+  }
+
+  function renderContext(state) {
+    var run = obj(state.run);
+    setText('ctx-mode', display(run.mode));
+    setText('ctx-scenario', display(run.scenario));
+    setText('ctx-seed', display(run.seed));
+    setText('ctx-pcap', display(run.pcap));
+    setText('ctx-speed', display(run.speed));
+    setText('ctx-pps', display(run.target_pps));
+    setText('ctx-threads', display(run.threads));
+  }
+
+  function renderState(state) {
+    renderOverview(state);
+    renderProfiles(state);
+    renderReconcile(state);
+    renderContext(state);
+  }
+
+  function describeState(state) {
+    var errors = obj(state.errors);
+    var parts = [];
+    if (state.t_ms !== undefined && state.t_ms !== null) { parts.push('t_ms=' + fmt(state.t_ms)); }
+    if (state.pps_1s !== undefined) { parts.push('pps_1s=' + fmt(state.pps_1s)); }
+    if (state.sent !== undefined) { parts.push('sent=' + fmt(state.sent)); }
+    if (state.errors !== undefined && state.errors !== null) {
+      parts.push('send_err=' + fmt(errors.send_err) + ' would_block=' + fmt(errors.would_block));
+    }
+    if (state.paused === true) { parts.push('paused'); }
+    if (state.final === true) { parts.push('final'); }
+    if (state.stopped === true) { parts.push('stopped'); }
+    if (state.runtime_error !== undefined && state.runtime_error !== null) {
+      parts.push('runtime_error=' + display(state.runtime_error));
+    }
+    if (state.verify !== undefined && state.verify !== null) {
+      var verify = obj(state.verify);
+      if (verify.state !== undefined && verify.state !== null) { parts.push('verify=' + display(verify.state)); }
+    }
+    return parts.join(' ');
+  }
+
+  function renderLogs() {
+    var list = byId('logs');
+    clearChildren(list);
+    if (logLines.length === 0) {
+      var empty = document.createElement('li');
+      empty.className = 'empty';
+      empty.textContent = '等待事件…';
+      list.appendChild(empty);
+      return;
+    }
+    logLines.forEach(function (line) {
+      var item = document.createElement('li');
+      item.textContent = line;
+      list.appendChild(item);
+    });
+  }
+
+  function pushLog(line) {
+    logLines.push(line);
+    if (logLines.length > MAX_LOGS) { logLines = logLines.slice(logLines.length - MAX_LOGS); }
+    renderLogs();
+  }
+
+  function setBadge(kind, text) {
+    var badge = byId('conn-badge');
+    badge.className = 'badge ' + kind;
+    badge.textContent = text;
+  }
+
+  function setMessage(kind, text) {
+    var box = byId('conn-message');
+    box.className = 'message ' + kind;
+    box.textContent = text;
+  }
+
+  function parseBlock(block) {
+    var event = 'message';
+    var id = null;
+    var data = [];
+    block.split('\n').forEach(function (line) {
+      if (line === '' || line.charAt(0) === ':') { return; }
+      var colon = line.indexOf(':');
+      var field = colon === -1 ? line : line.slice(0, colon);
+      var value = colon === -1 ? '' : line.slice(colon + 1);
+      if (value.charAt(0) === ' ') { value = value.slice(1); }
+      if (field === 'event') { event = value; }
+      else if (field === 'id') { id = value; }
+      else if (field === 'data') { data.push(value); }
+    });
+    return { event: event, id: id, data: data.join('\n') };
+  }
+
+  function handleEvent(evt) {
+    if (evt.event === 'state') {
+      var state;
+      try {
+        state = JSON.parse(evt.data);
+      } catch (error) {
+        pushLog('[error] 无法解析 state 事件: ' + String(error));
+        return;
+      }
+      if (evt.id !== null && evt.id !== '') { lastEventId = evt.id; }
+      renderState(state);
+      pushLog('[' + (state.t_ms !== undefined && state.t_ms !== null ? fmt(state.t_ms) + 'ms' : 't=?') + '] ' + describeState(state));
+      setBadge('ok', '实时');
+      setMessage('ok', '已连接，正在接收 SSE 状态流。');
+    } else if (evt.event === 'farewell') {
+      var info;
+      try { info = JSON.parse(evt.data); } catch (error) { info = { reason: evt.data }; }
+      farewellSeen = true;
+      renderFarewell(info);
+      pushLog('[farewell] ' + evt.data);
+      setBadge('warn', '已结束');
+      var reason = (info && info.reason !== undefined) ? info.reason : 'unknown';
+      var detail = '状态流已结束（reason=' + reason + '）';
+      if (info && info.runtime_error !== undefined && info.runtime_error !== null) {
+        detail += '；runtime_error=' + display(info.runtime_error);
+      }
+      setMessage('warn', detail + '。可点击“连接”重新读取最新状态。');
+    } else if (evt.event === 'error') {
+      pushLog('[error] ' + evt.data);
+    } else {
+      pushLog('[' + evt.event + '] ' + evt.data);
+    }
+  }
+
+  function renderFarewell(info) {
+    var text = 'final=' + boolLabel(info ? info.final : undefined) + ' · stopped=' + boolLabel(info ? info.stopped : undefined);
+    if (info && info.last_id !== undefined && info.last_id !== null) { text += ' · last_id=' + fmt(info.last_id); }
+    setText('ov-final', text);
+  }
+
+  function feedBuffer(buffer) {
+    var normalized = buffer.replace(/\r\n/g, '\n');
+    var index;
+    while ((index = normalized.indexOf('\n\n')) !== -1) {
+      var block = normalized.slice(0, index);
+      normalized = normalized.slice(index + 2);
+      if (block !== '') { handleEvent(parseBlock(block)); }
+    }
+    return normalized;
+  }
+
+  function abortConnection() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (controller !== null) {
+      var old = controller;
+      controller = null;
+      old.abort();
+    }
+  }
+
+  function scheduleReconnect() {
+    if (farewellSeen || !currentToken) { return; }
+    if (reconnectTimer !== null) { return; }
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      connect(false);
+    }, RECONNECT_MS);
+  }
+
+  function handleStreamEnd(myController) {
+    if (myController.signal.aborted || controller !== myController) { return; }
+    if (farewellSeen) { return; }
+    if (!currentToken) { return; }
+    controller = null;
+    setBadge('warn', '连接已断开');
+    setMessage('warn', '状态流已断开，正在重连' + (lastEventId !== null ? '（Last-Event-ID: ' + lastEventId + '）' : '') + '…');
+    scheduleReconnect();
+  }
+
+  function connect(reset) {
+    if (!currentToken) {
+      setBadge('warn', '需要令牌');
+      setMessage('warn', '需要查看令牌：请输入 viewer 或 operator 令牌后再连接。');
+      byId('token').focus();
+      return;
+    }
+    abortConnection();
+    if (reset) {
+      lastEventId = null;
+      farewellSeen = false;
+      logLines = [];
+      renderLogs();
+    }
+    var myController = new AbortController();
+    controller = myController;
+    var headers = { 'Authorization': 'Bearer ' + currentToken, 'Accept': 'text/event-stream' };
+    if (lastEventId !== null) { headers['Last-Event-ID'] = lastEventId; }
+    setBadge('warn', reset ? '连接中…' : '重连中…');
+    fetch('/events', {
+      method: 'GET',
+      headers: headers,
+      cache: 'no-store',
+      credentials: 'omit',
+      signal: myController.signal
+    }).then(function (response) {
+      if (myController.signal.aborted || controller !== myController) { return null; }
+      if (!response.ok) {
+        if (controller === myController) { controller = null; }
+        if (response.status === 401) {
+          setBadge('err', '401 未授权');
+          setMessage('err', '401 未授权：查看令牌缺失或无效。请重新输入 viewer 或 operator 令牌后连接。');
+        } else if (response.status === 403) {
+          setBadge('err', '403 禁止访问');
+          setMessage('err', '403 禁止访问：Host 或 Origin 校验失败，请通过本机回环地址访问。');
+        } else {
+          setBadge('err', 'HTTP ' + response.status);
+          setMessage('err', '请求 /events 失败（HTTP ' + response.status + '）。');
+        }
+        if (response.body && response.body.cancel) { response.body.cancel().catch(function () {}); }
+        return null;
+      }
+      setBadge('ok', '实时');
+      setMessage('ok', '已连接，正在接收 SSE 状态流。');
+      return response.body ? response.body.getReader() : null;
+    }).then(function (reader) {
+      if (!reader) { return null; }
+      var decoder = new TextDecoder('utf-8');
+      var buffer = '';
+      function pump() {
+        return reader.read().then(function (result) {
+          if (result.done) { return handleStreamEnd(myController); }
+          buffer = feedBuffer(buffer + decoder.decode(result.value, { stream: true }));
+          if (farewellSeen) {
+            reader.cancel().catch(function () {});
+            return null;
+          }
+          if (myController.signal.aborted || controller !== myController) { return null; }
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function (error) {
+      if (myController.signal.aborted) { return; }
+      if (error && error.name === 'AbortError') { return; }
+      if (controller === myController) { controller = null; }
+      setBadge('warn', '连接中断');
+      setMessage('warn', 'SSE 连接中断，正在重试…（' + String(error && error.message ? error.message : error) + '）');
+      scheduleReconnect();
+    });
+  }
+
+  function onConnectSubmit(event) {
+    event.preventDefault();
+    var input = byId('token');
+    var token = input.value.trim();
+    if (!token) {
+      setBadge('warn', '需要令牌');
+      setMessage('warn', '需要查看令牌：请输入 viewer 或 operator 令牌后再连接。');
+      input.focus();
+      return;
+    }
+    currentToken = token;
+    input.value = token;
+    try { sessionStorage.setItem(TOKEN_KEY, token); } catch (error) { /* sessionStorage may be unavailable */ }
+    connect(true);
+  }
+
+  function onClear() {
+    abortConnection();
+    currentToken = null;
+    lastEventId = null;
+    farewellSeen = false;
+    logLines = [];
+    renderLogs();
+    try { sessionStorage.removeItem(TOKEN_KEY); } catch (error) { /* ignore */ }
+    byId('token').value = '';
+    setBadge('warn', '未连接');
+    setMessage('warn', '已清除令牌。输入查看令牌后可重新连接。');
+    byId('token').focus();
+  }
+
+  function init() {
+    byId('token-form').addEventListener('submit', onConnectSubmit);
+    byId('clear-btn').addEventListener('click', onClear);
+    renderLogs();
+    var stored = null;
+    try { stored = sessionStorage.getItem(TOKEN_KEY); } catch (error) { stored = null; }
+    if (stored) {
+      stored = stored.trim();
+      if (stored) {
+        currentToken = stored;
+        byId('token').value = stored;
+        connect(true);
+        return;
+      }
+    }
+    setBadge('warn', '需要令牌');
+    setMessage('warn', '需要查看令牌：请输入 viewer 或 operator 令牌后连接。令牌仅保存在本标签页 sessionStorage，不进入地址栏、持久化本地存储或日志。');
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
