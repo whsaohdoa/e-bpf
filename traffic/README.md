@@ -43,6 +43,36 @@ sent 为成功发送，failed 为 send_err 与 would_block 之和。received 是
 不保证等于 sent。pps_1s 按采样间隔计算，pps_avg 按包含暂停的总用时计算。
 改速、提前停止及发送失败可能导致静态场景计划与实发量不同。
 
+## pcap 回放
+
+只读 classic pcap（µs/ns × 小端/大端 4 种 magic，linktype 仅 EN10MB）；pcapng 与其他
+linktype 明确报错。默认流式单遍读取，`--preload` 先全量装载再回放，默认内存上限
+64 MiB，可用 `--preload-max-bytes` 调整，超限报错退出。坏文件报记录号与字节偏移。
+
+```bash
+f=/path/to/capture.pcap
+"$bin" replay "$f" --dry-run --speed 2        # 离线：虚拟时钟，不 sleep，不开 socket
+"$bin" replay "$f" --dry-run --rate 1000 --loop --count 5
+"$bin" replay "$f" --raw --iface lo --rate 1000   # 真发：复用 send 的 AF_PACKET 发送器
+```
+
+- `--speed X`（默认 1）按 `原间隔 / X` 调度，X>1 加速，首帧为基准、不等待历史；
+  `--rate N` 忽略原时间戳按每秒 N 帧均匀调度；两者互斥。时间换算为整数算术，按轮次
+  累积、逐帧四舍五入到纳秒，无浮点漂移。
+- `--loop` 在 EOF 回到文件头重建时间基准（零间隙：下一轮首帧沿用上一轮末帧的截止
+  时间），必须同时给 `--secs` 或 `--count`。`--count` 限制交给发送器的帧数（跳过帧
+  不计），`--secs` 限制回放时间；非 IP 帧默认跳过并计数原因，`--send-non-ip` 原样
+  发送。截断帧（incl_len < orig_len）按捕获内容原样发送并计入 `truncated`，不补齐。
+- 帧按 1 ms 窗口合并批量提交（每批最多 32 帧，批内首帧截止时间对齐），发送失败
+  沿用带 1 ms 退避的重试，阻塞/可重试错误预算 1 秒，Fatal 立即结束并写入
+  `runtime_error`。
+- 统计走 NDJSON（stdout），结束时 stderr 另打印一行 `replay: planned=… sent=… skipped=…`。
+  `run.mode="replay"`、`run.pcap` 为文件路径、`run.speed`/`run.target_pps` 按模式填
+  一个；`replay` 字段含 `sent`、`skipped`、`loops`、`eof`、`truncated`、`records`、
+  `count_hit`、`secs_hit`、`skipped_reasons`。`eof` 仅在最后一轮读到文件尾且未再循环
+  时为 true；被 `--count`/`--secs` 停止时为 false。退出码：0 成功；1 文件 I/O、发送
+  或重试超时；2 参数错误、坏 pcap 或 preload 超限。
+
 ## 离线对账
 
 使用已关闭的 aggregates.csv，列序见 [sink.rs](../probe/src/sink.rs)。以下用临时文件
