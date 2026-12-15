@@ -2,7 +2,7 @@
 
 - 日期：2026-12-15（Asia/Shanghai）
 - 依据：[ADR-0018](../docs/adr/0018-dev-traffic-tool.md)、[设计草案](../docs/design/traffic-generator-plan.md)、[E11 实现计划](../docs/design/E11-implementation-plan.md)、[TEST-PLAN §5.8](TEST-PLAN.md)
-- 实现仓库：`whsaohdoa/e-bpf`；本报告随 W7/W8 PR（`#W8PR`）提交，记录的是**实际运行过**的测试与测量，不含估算或补写数据。
+- 实现仓库：`whsaohdoa/e-bpf`；本报告随 W7/W8 PR（`#69`）提交，记录的是**实际运行过**的测试与测量，不含估算或补写数据。
 
 > **重要声明（W7 与线性度）**
 >
@@ -18,7 +18,7 @@ W1–W3（场景/帧构建、本地 UDP 与调度、NDJSON 统计与 CSV 对账�
 | W4 AF_PACKET 原始发送、多线程、批量发送 | `feat/e11-raw-threads` | [#66](https://github.com/whsaohdoa/e-bpf/pull/66) | OPEN，base `main`；head `5c86ad8`；13 文件 +1757/−31（超 400 行门，拆分理由见 PR） |
 | W5 classic pcap 回放 | `feat/e11-pcap-w5` | [#67](https://github.com/whsaohdoa/e-bpf/pull/67) | OPEN，base `feat/e11-raw-threads`（W4 合并后 retarget `main`）；head `9dc5edb`；7 文件 +3274/−0（不含 W4 提交） |
 | W6 本地只读观测台 | `feat/e11-watch-w6` | [#68](https://github.com/whsaohdoa/e-bpf/pull/68) | OPEN，base `feat/e11-raw-threads`（W4 合并后 retarget `main`）；head `f79384e`；7 文件 +3776/−1（不含 W4 提交） |
-| W7 性能验收 + W8 文档收口 | `chore/e11-perf-docs` | `#W8PR` | OPEN，base `main`，仅文档与报告；含 CHANGELOG 更新 |
+| W7 性能验收 + W8 文档收口 | `chore/e11-perf-docs` | `#69` | OPEN，base `main`，仅文档与报告；含 CHANGELOG 更新 |
 
 未自行合并任何 PR，未改分支保护，未改 `docs/STATUS.md`（按仓库规则合并后由状态文档触发规则处理）。
 
@@ -210,7 +210,7 @@ CLI 验证（临时 pcap：4 条记录 = 2 条 IP + 1 条非 IP + 1 条截断）
 
 ## 8. W8 — 文档与证据归档
 
-本 PR（`#W8PR`）更新：
+本 PR（`#69`）更新：
 
 - `README.md`：新增 `## 开发期造流器 traffic` 定位、权限与边界、最小示例；不混入内部实现细节。
 - `CONTRIBUTING.md`：新增 `### 开发期造流器 traffic` 构建/测试/命令（唯一来源，命令可复制）；链接本报告。

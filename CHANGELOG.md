@@ -27,7 +27,7 @@
 - 新增 traffic `--raw` AF_PACKET 原始发送（sendmmsg 批量）、`--threads` 独立发送线程与逐线程统计汇总，见 traffic/src/send/（#66）。
 - 新增 traffic classic pcap 解析与 `replay` 回放子命令（流式单遍、`--speed`/`--rate` 整数时间换算、`--loop`、非 IP 帧跳过计数、dry-run 与 NDJSON 统计），见 traffic/src/pcap.rs、traffic/src/replay.rs 与 GT-07/GT-08（#67）。
 - 新增 traffic 本地只读观测台 `watch` 子命令：SSE 状态推送、viewer/operator token 与 Host/Origin 校验、无写端点，见 traffic/src/web/（#68）。
-- E11 W7/W8：完成 veth 造流性能测量与三方对账（traffic 自报 / `ip -s link` / probe 聚合 CSV），新增 [REPORT-e11](verification/REPORT-e11.md)、README 造流器定位段、CONTRIBUTING 造流器命令、TEST-PLAN 与设计文档回链；W7 真机 200k pps×60 s 因无物理 NIC 未验证（仅 veth 数据），见报告（#W8PR）。
+- E11 W7/W8：完成 veth 造流性能测量与三方对账（traffic 自报 / `ip -s link` / probe 聚合 CSV），新增 [REPORT-e11](verification/REPORT-e11.md)、README 造流器定位段、CONTRIBUTING 造流器命令、TEST-PLAN 与设计文档回链；W7 真机 200k pps×60 s 因无物理 NIC 未验证（仅 veth 数据），见报告（#69）。
 
 - 流程规范 `docs/PROCESS.md`：范围与原则、分支命名、提交、PR 与评审降配、合并发布、Issue、ADR、DoD、反例、责任矩阵、文档关系（本 PR）。
 - 状态与索引文档：`docs/STATUS.md`（唯一状态看板）、`docs/backlog.md`（未排期池）、`docs/README.md`（文档索引）、`docs/adr/`（架构决策记录）、`docs/runbooks/`（操作手顺）（本 PR）。
