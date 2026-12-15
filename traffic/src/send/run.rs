@@ -50,7 +50,7 @@ pub fn send(run: Run<'_>, iface: &str, stdin: bool, out: impl Write) -> io::Resu
     for _ in 0..threads {
         senders.push(RawSender::open(iface)?);
     }
-    run_with(&run, scenarios, senders, || Instant::now(), stdin, out)
+    run_with(&run, scenarios, senders, Instant::now, stdin, out)
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -428,8 +428,7 @@ where
                 shared.threads[args.index]
                     .sent
                     .fetch_add(result.sent as u64, Ordering::Relaxed);
-                for j in 0..result.sent {
-                    let id = pending_ids[j];
+                for &id in pending_ids.iter().take(result.sent) {
                     shared.profile_sent[id].fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -485,8 +484,7 @@ where
                 break;
             }
         }
-        for i in 0..profiles {
-            let current = seq.hashes[i];
+        for (i, &current) in seq.hashes.iter().enumerate() {
             let delta = prev_hashes[i] ^ current;
             if delta != 0 {
                 shared.profile_hash[i].fetch_xor(delta, Ordering::Relaxed);
@@ -810,7 +808,7 @@ mod tests {
                 kind: FailureKind::WouldBlock,
                 calls: 0,
             }],
-            || Virtual::default(),
+            Virtual::default,
             false,
             &mut out,
         )
@@ -833,7 +831,7 @@ mod tests {
                 kind: FailureKind::Retryable,
                 calls: 0,
             }],
-            || Virtual::default(),
+            Virtual::default,
             false,
             &mut out,
         )
@@ -857,7 +855,7 @@ mod tests {
             &r,
             scenarios,
             vec![PartialFatal { calls: 0 }],
-            || Virtual::default(),
+            Virtual::default,
             false,
             &mut out,
         )
@@ -885,7 +883,7 @@ mod tests {
             &r,
             scenarios,
             vec![Partial { calls: 0 }],
-            || Virtual::default(),
+            Virtual::default,
             false,
             &mut out,
         )
@@ -908,7 +906,7 @@ mod tests {
             &r,
             scenarios,
             vec![ShortOnce { calls: 0 }],
-            || Virtual::default(),
+            Virtual::default,
             false,
             &mut out,
         )
@@ -933,7 +931,7 @@ mod tests {
             &r,
             scenarios,
             vec![OkSender, OkSender, OkSender, OkSender],
-            || Virtual::default(),
+            Virtual::default,
             false,
             &mut out,
         )
@@ -962,7 +960,7 @@ mod tests {
             &r,
             scenarios,
             vec![OkSender, OkSender],
-            || Virtual::default(),
+            Virtual::default,
             false,
             &mut out,
         )
@@ -985,7 +983,7 @@ mod tests {
             &r,
             scenarios,
             vec![AlwaysBlock],
-            || Virtual::default(),
+            Virtual::default,
             false,
             &mut out,
         )
