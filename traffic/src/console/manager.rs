@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
+    batch::{Batch, BatchItem},
     child::{AckResult, Action, Event, ManagedChild, START_TIMEOUT, valid_id},
     events::Events,
     model::{Draft, Limits, RunSnapshot},
@@ -101,6 +102,8 @@ pub(crate) struct Manager {
     active: Option<Active>,
     locked: bool,
     events: Events,
+    batches: BTreeMap<String, Batch>,
+    presets: BTreeMap<String, Draft>,
 }
 
 impl Manager {
@@ -164,6 +167,8 @@ impl Manager {
             active: None,
             locked,
             events: Events::default(),
+            batches: BTreeMap::new(),
+            presets: BTreeMap::new(),
         })
     }
 
@@ -337,6 +342,100 @@ impl Manager {
             self.publish_run(id, RecordClass::Control);
         }
         Ok(json!(receipt))
+    }
+
+    pub fn batch(&mut self, request_id: String, item: BatchItem) -> ApiResult {
+        if !valid_id(&request_id) {
+            return Err(ApiError(400, "invalid_id"));
+        }
+        Batch::validate(&item, &Limits::default()).map_err(|_| ApiError(400, "invalid_batch"))?;
+        if self.batches.values().any(|batch| batch.state == "running") {
+            return Err(ApiError(409, "batch_active"));
+        }
+        let batch = Batch {
+            batch_id: format!("batch-{}", now_ms()),
+            state: "queued".into(),
+            items: vec![item],
+            current: 0,
+            canceled: 0,
+        };
+        let result = serde_json::to_value(&batch).map_err(|_| ApiError(500, "batch_encode"))?;
+        self.batches.insert(batch.batch_id.clone(), batch);
+        Ok(result)
+    }
+
+    pub fn batch_action(&mut self, id: &str, action: &str) -> ApiResult {
+        let batch = self
+            .batches
+            .get_mut(id)
+            .ok_or(ApiError(404, "batch_not_found"))?;
+        match action {
+            "cancel_remaining" | "emergency_stop" => {
+                batch.canceled = batch.items.len().saturating_sub(batch.current) as u32;
+                batch.state = "canceled".into();
+                if action == "emergency_stop"
+                    && let Some(active) = self.active.as_mut()
+                {
+                    if let Some(run) = self.runs.get_mut(&active.id) {
+                        run.state = "stopping";
+                        run.reason = Some("emergency_stop".into());
+                    }
+                    active.stopping = true;
+                    active.forced = true;
+                    let _ = active.child.kill();
+                }
+            }
+            "continue" if batch.state == "stopped" => batch.state = "queued".into(),
+            _ => return Err(ApiError(400, "invalid_batch_action")),
+        }
+        serde_json::to_value(batch).map_err(|_| ApiError(500, "batch_encode"))
+    }
+
+    pub fn preset(&mut self, id: String, draft: Draft) -> ApiResult {
+        if !valid_id(&id) {
+            return Err(ApiError(400, "invalid_id"));
+        }
+        self.previews
+            .validate_draft(&draft)
+            .map_err(|_| ApiError(400, "invalid_draft"))?;
+        self.presets.insert(id.clone(), draft);
+        Ok(json!({"preset_id":id,"saved":true}))
+    }
+
+    pub fn verifications(
+        &mut self,
+        id: &str,
+        request: super::verification::VerificationRequest,
+    ) -> ApiResult {
+        let run = self.runs.get(id).ok_or(ApiError(404, "run_not_found"))?;
+        let scenario = crate::scenario::load(
+            &run.snapshot.scenario_toml,
+            crate::scenario::Prefix(24, 64),
+            true,
+        )
+        .map_err(|_| ApiError(500, "snapshot_invalid"))?;
+        let root = std::env::temp_dir();
+        let (mut record, _) = super::verification::verify_csv(
+            &scenario,
+            run.snapshot.preview.planned,
+            &request,
+            &root,
+            Limits::default().max_scenario_bytes,
+        )
+        .map_err(|_| ApiError(400, "verification_invalid"))?;
+        record.run_id = id.into();
+        serde_json::to_value(record).map_err(|_| ApiError(500, "verification_encode"))
+    }
+
+    pub fn export(&self, id: &str) -> ApiResult {
+        let run = self.runs.get(id).ok_or(ApiError(404, "run_not_found"))?;
+        let records = self
+            .store
+            .read_records(id)
+            .map_err(|_| ApiError(404, "run_not_found"))?;
+        super::export::evidence(&run.public(), &records, &std::env::temp_dir())
+            .map(|bytes| json!({"run_id":id,"manifest":String::from_utf8_lossy(&bytes)}))
+            .map_err(|_| ApiError(500, "export_failed"))
     }
 
     pub fn tick(&mut self) {

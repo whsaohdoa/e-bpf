@@ -202,6 +202,38 @@ impl Server {
             ("GET", ["", "api", "runs", id]) => manager.run(id),
             ("GET", ["", "api", "runs", id, "commands", command]) => manager.receipt(id, command),
             ("POST", ["", "api", "runs", id, "commands"]) => manager.command(id, parse(body)?),
+            ("POST", ["", "api", "batches"]) => {
+                let value: serde_json::Value = parse(body)?;
+                manager.batch(
+                    value["request_id"].as_str().unwrap_or_default().into(),
+                    serde_json::from_value(value["item"].clone())
+                        .map_err(|_| ApiError(400, "invalid_batch"))?,
+                )
+            }
+            ("POST", ["", "api", "batches", id, "actions"]) => {
+                let value: serde_json::Value = parse(body)?;
+                manager.batch_action(id, value["action"].as_str().unwrap_or_default())
+            }
+            ("POST", ["", "api", "presets"]) => {
+                let value: serde_json::Value = parse(body)?;
+                manager.preset(
+                    value["preset_id"].as_str().unwrap_or_default().into(),
+                    serde_json::from_value(value["draft"].clone())
+                        .map_err(|_| ApiError(400, "invalid_draft"))?,
+                )
+            }
+            ("POST", ["", "api", "runs", id, "verifications"]) => {
+                manager.verifications(id, parse(body)?)
+            }
+            ("GET", ["", "api", "runs", id, "export"]) => manager.export(id),
+            ("POST", ["", "api", "pcap", "preview"]) => {
+                let value: serde_json::Value = parse(body)?;
+                let bytes: Vec<u8> = serde_json::from_value(value["bytes"].clone())
+                    .map_err(|_| ApiError(400, "pcap_bytes_required"))?;
+                super::pcap_index::preview(&bytes, 100_000, 16 * 1024 * 1024)
+                    .map(|preview| serde_json::to_value(preview).unwrap())
+                    .map_err(|_| ApiError(400, "pcap_invalid"))
+            }
             _ => Err(ApiError(404, "route_not_found")),
         }
     }
