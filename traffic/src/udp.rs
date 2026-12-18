@@ -12,7 +12,7 @@ use crate::{
     stats::{Backend, Run},
 };
 
-struct Local<'a> {
+pub(crate) struct Local<'a> {
     sources: HashMap<SocketAddr, UdpSocket>,
     sinks: HashMap<SocketAddr, UdpSocket>,
     flows: Vec<&'a Flow>,
@@ -34,7 +34,7 @@ fn invalid(s: impl Into<String>) -> io::Error {
 }
 
 impl<'a> Local<'a> {
-    fn open(run: &Run<'a>) -> io::Result<Self> {
+    pub(crate) fn open(run: &Run<'a>) -> io::Result<Self> {
         let mut sources = BTreeSet::new();
         let mut sinks = BTreeSet::new();
         let mut flows = vec![];

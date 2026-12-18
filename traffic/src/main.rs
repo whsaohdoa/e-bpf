@@ -29,6 +29,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    ConsoleSender,
     /// Compare a deterministic plan with a finished probe aggregates.csv.
     Verify {
         #[command(flatten)]
@@ -330,6 +332,10 @@ fn replay_open<D: Sender, C: Clock>(
 }
 fn run() -> io::Result<u8> {
     match Cli::parse().command {
+        Command::ConsoleSender => {
+            traffic::console::child::sender()?;
+            Ok(0)
+        }
         Command::Verify {
             input,
             csv,
