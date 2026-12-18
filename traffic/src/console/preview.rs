@@ -274,6 +274,14 @@ impl PreviewService {
         self.normalized_draft(draft).map(|_| ())
     }
 
+    pub(crate) fn catalog_json(&self) -> io::Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "scenarios": self.catalog.scenarios(self.limits.max_scenario_bytes)?,
+            "environments": self.catalog.environments(),
+            "limits": self.limits,
+        }))
+    }
+
     fn normalized_draft(
         &self,
         draft: &Draft,

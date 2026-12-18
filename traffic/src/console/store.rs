@@ -245,7 +245,22 @@ impl WorkspaceStore {
             .collect()
     }
 
-    fn read_run(&self, run_id: &str) -> io::Result<RunSnapshot> {
+    pub(crate) fn list_runs(&self) -> io::Result<Vec<RunSnapshot>> {
+        let mut runs = Vec::new();
+        for entry in fs::read_dir(self.root.join("runs"))? {
+            let entry = entry?;
+            let id = entry.file_name();
+            let Some(id) = id.to_str().filter(|id| valid_component(id)) else {
+                continue;
+            };
+            if entry.file_type()?.is_dir() {
+                runs.push(self.read_run(id)?);
+            }
+        }
+        Ok(runs)
+    }
+
+    pub(crate) fn read_run(&self, run_id: &str) -> io::Result<RunSnapshot> {
         if !valid_component(run_id) {
             return Err(invalid("run id is invalid"));
         }
