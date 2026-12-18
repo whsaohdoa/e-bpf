@@ -32,6 +32,11 @@ enum Command {
     /// Serve the local experiment console on IPv4 loopback.
     Console(ConsoleOptions),
     #[command(hide = true)]
+    ConsoleRelay {
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1024..))]
+        port: u16,
+    },
+    #[command(hide = true)]
     ConsoleSender,
     /// Compare a deterministic plan with a finished probe aggregates.csv.
     Verify {
@@ -348,6 +353,10 @@ fn replay_open<D: Sender, C: Clock>(
 fn run() -> io::Result<u8> {
     match Cli::parse().command {
         Command::Console(options) => console(options),
+        Command::ConsoleRelay { port } => {
+            console_relay(port)?;
+            Ok(0)
+        }
         Command::ConsoleSender => {
             traffic::console::child::sender()?;
             Ok(0)
@@ -516,6 +525,21 @@ fn run() -> io::Result<u8> {
         Command::Watch { options } => watch(options),
     }
 }
+fn console_relay(port: u16) -> io::Result<()> {
+    use std::net::{Ipv4Addr, Shutdown, TcpStream};
+    let mut stream = TcpStream::connect_timeout(
+        &(Ipv4Addr::LOCALHOST, port).into(),
+        std::time::Duration::from_secs(3),
+    )?;
+    let mut writer = stream.try_clone()?;
+    thread::Builder::new().spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut writer);
+        let _ = writer.shutdown(Shutdown::Write);
+    })?;
+    io::copy(&mut stream, &mut io::stdout().lock())?;
+    Ok(())
+}
+
 fn console(options: ConsoleOptions) -> io::Result<u8> {
     let mut stdin_taken = false;
     let viewer = resolve_watch_token(

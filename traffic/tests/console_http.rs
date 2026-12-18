@@ -91,6 +91,14 @@ impl Drop for Console {
 #[test]
 fn authorized_start_and_control_retry() {
     let console = Console::open();
+    let mut page = String::new();
+    let mut stream = console.connect();
+    write!(stream, "GET / HTTP/1.1\r\nHost: {}\r\n\r\n", console.host).unwrap();
+    stream.read_to_string(&mut page).unwrap();
+    assert!(page.contains("Content-Type: text/html"));
+    assert!(page.contains("实验控制台"));
+    assert!(!page.contains("sessionStorage"));
+    assert!(!page.contains("test-operator"));
     let origin = format!(
         "Origin: http://{}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n",
         console.host

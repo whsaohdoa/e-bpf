@@ -119,6 +119,9 @@ impl Server {
             Ok(length) => length,
             Err(error) => return json_response(reader.get_mut(), Err(error)),
         };
+        if route == "/" && request.method == "GET" {
+            return page(reader.get_mut());
+        }
         if route == "/events" && request.method == "GET" {
             let id = request
                 .header("last-event-id")
@@ -192,7 +195,6 @@ impl Server {
         let mut manager = self.manager.lock().expect("manager lock");
         let parts: Vec<_> = path.split('/').collect();
         match (method, parts.as_slice()) {
-            ("GET", ["", ""]) => Ok(json!({"service":"traffic console"})),
             ("GET", ["", "api", "catalog"]) => manager.catalog(),
             ("GET", ["", "api", "runs"]) => Ok(manager.list()),
             ("POST", ["", "api", "previews"]) => manager.preview(parse(body)?),
@@ -228,6 +230,17 @@ impl Server {
             thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+fn page(out: &mut impl Write) -> io::Result<()> {
+    let page = include_str!("index.html");
+    write!(
+        out,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {}\r\n\r\n",
+        page.len(),
+        crate::web::CSP
+    )?;
+    out.write_all(page.as_bytes())
 }
 
 fn single<'a>(request: &'a Request, name: &'a str) -> Result<Option<&'a str>, ApiError> {
