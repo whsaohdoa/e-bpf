@@ -349,6 +349,8 @@ L2 共 26 条，含 P-01..P-18、3 条渲染与 schema 守卫、2 条配置与 f
 | GT-11 | W6 | SSE 首帧、增量、重连，接口级 | 事件顺序与 Last-Event-ID 正确 |
 | GT-12 | W6 | token、Origin，接口级 | 401/403 正确，无写端点 |
 
+E11 控制台回归补充了 A2 受管进程握手与控制、A3 HTTP 幂等/权限/SSE、B 批次边界和急停、C verify 五类结果及 pcap 有界上传。目标测试分别为 traffic/tests/console_process.rs、console_http.rs 和 console_evidence.rs。真实浏览器与 Windows 转发验收需要宿主端继续执行。
+
 ## 6. 确定性与抗抖动
 
 | 风险源 | 现有做法 | 新做法 |
