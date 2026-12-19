@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+pub mod console;
 pub mod frame;
 pub mod model;
 pub mod observed;

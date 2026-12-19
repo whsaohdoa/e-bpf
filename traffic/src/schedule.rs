@@ -29,6 +29,7 @@ pub struct Schedule {
     state: State,
     rate: u64,
     remaining_ms: u64,
+    active_ms: u64,
     limit: u64,
     carry: u64,
     wall_ms: u64,
@@ -39,6 +40,7 @@ impl Schedule {
             rate,
             state: State::Running,
             remaining_ms: ms,
+            active_ms: 0,
             limit: count.unwrap_or(u64::MAX),
             carry: 0,
             wall_ms: 0,
@@ -52,6 +54,9 @@ impl Schedule {
     }
     pub fn paused(&self) -> bool {
         self.state == State::Paused
+    }
+    pub fn active_ms(&self) -> u64 {
+        self.active_ms
     }
     /// Set the per-thread rate directly. Multi-thread runs pass a global
     /// rate split through the shared control state and apply each slice here.
@@ -82,15 +87,20 @@ impl Schedule {
     }
     // Keep deadlines absolute. Paused ticks advance wall time only.
     pub fn tick(&mut self, clock: &mut impl Clock) -> u64 {
+        self.tick_until(clock, Duration::MAX)
+    }
+
+    pub(crate) fn tick_until(&mut self, clock: &mut impl Clock, wall: Duration) -> u64 {
         if self.done() {
             return 0;
         }
         self.wall_ms += 1;
-        clock.wait(Duration::from_millis(self.wall_ms));
-        if self.state == State::Paused {
+        clock.wait(Duration::from_millis(self.wall_ms).min(wall));
+        if self.state == State::Paused || clock.now() >= wall {
             return 0;
         }
         self.remaining_ms -= 1;
+        self.active_ms += 1;
         self.carry += self.rate;
         let n = (self.carry / 1000).min(self.limit);
         self.carry %= 1000;
@@ -115,6 +125,22 @@ impl Clock for Virtual {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_tick_stops_at_wall_deadline() {
+        let mut clock = Virtual::default();
+        let mut schedule = Schedule::new(1000, 10, Some(5));
+        let deadline = Duration::from_millis(5);
+        assert_eq!(schedule.tick_until(&mut clock, deadline), 1);
+        schedule.control("pause").unwrap();
+        for _ in 0..3 {
+            assert_eq!(schedule.tick_until(&mut clock, deadline), 0);
+        }
+        schedule.control("resume").unwrap();
+        assert_eq!(schedule.tick_until(&mut clock, deadline), 0);
+        assert_eq!(clock.now(), deadline);
+        assert_eq!(schedule.active_ms(), 1);
+    }
     #[test]
     fn gt01_counts() {
         let mut c = Virtual::default();

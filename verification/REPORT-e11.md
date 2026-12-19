@@ -248,7 +248,23 @@ CLI 验证（临时 pcap：4 条记录 = 2 条 IP + 1 条非 IP + 1 条截断）
 4. 观测台人工验证在 Chromium 124 headless 完成，截图在 `.tmp`，未提交；Firefox/Safari/Edge 未验证；W5 真实 pcap 回放在 veth 上未运行（仅 dry-run/单测）；全仓 `cargo xtask test --layer l0` 未在未合并的分支树上运行（traffic 包级测试已覆盖）。
 5. 未改 `docs/STATUS.md`、未自行合并 PR、未改分支保护；W4 合并后需把 #67、#68 的 base retarget 到 `main` 再评审/合并。
 
-## 11. 复现命令与原始产物位置
+## 11. E11 控制台阶段交付
+
+| 工作包 | 提交 | 实际结果 |
+|---|---|---|
+| A1 | c3780e3 | 预演、目录、修订失效、不可变快照、工作区锁和配额。preview 9/9、store 4/4。 |
+| A2 | 7251fa3 | 受管 UDP ready/release、pause/resume/rate/stop 回执、EOF、墙钟和尝试上限。进程 5/5。 |
+| A3 | e3ff298 | 单活动运行、幂等启动、控制修订、回执查询、HTTP 权限/Origin/Host 和 SSE 快照。console_http、web、watch_cli 全过。 |
+| A4 | 2592390 | 内嵌控制台页面、内存令牌、图表、历史视图和 loopback relay 入口。页面入口回归通过。 |
+| B1/B2/C1/C2/C3 | 8e43d89 | 批次校验、急停清队列、预设/历史接口、verify CSV、证据清单和 classic pcap 有界时间线。evidence 2/2、batch 2/2。 |
+
+收尾门禁在 aya-dev 的 Compose 项目 ebpf 中通过。traffic 包级测试、Clippy、nightly rustfmt、L0 和 diff 检查均通过。
+
+相对设计的实现调整是首版控制台将 CSV 和 pcap 作为浏览器上传的字节内容处理，不接受服务器路径。pcap 预览当前返回 classic pcap 记录索引，跳过分类和浏览器拖动需要后续扩展。批次接口已提供有界校验与急停清队列，阶段自动出队和完整历史对比仍需后续迭代。
+
+未完成验收包括 Windows 宿主浏览器经容器转发的人工实测、真实 probe 回环采集后的三方对账、批次跨阶段真实发送，以及完整的五类 verify 浏览器展示。Docker 容器内的自动化回归和离线夹具已完成，物理网卡性能项沿用原报告的未验证状态。
+
+## 12. 复现命令与原始产物位置
 
 以下均在 `aya-dev` 容器内执行；工具脚本在临时区（不随仓库提交），可按本报告参数重建：
 

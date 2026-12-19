@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Write},
     net::TcpListener,
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     thread,
@@ -29,6 +29,15 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Serve the local experiment console on IPv4 loopback.
+    Console(ConsoleOptions),
+    #[command(hide = true)]
+    ConsoleRelay {
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1024..))]
+        port: u16,
+    },
+    #[command(hide = true)]
+    ConsoleSender,
     /// Compare a deterministic plan with a finished probe aggregates.csv.
     Verify {
         #[command(flatten)]
@@ -128,6 +137,19 @@ enum Command {
         #[command(flatten)]
         options: WatchOptions,
     },
+}
+#[derive(Args)]
+struct ConsoleOptions {
+    #[arg(long, default_value = "127.0.0.1:0")]
+    listen: String,
+    #[arg(long)]
+    workspace: PathBuf,
+    #[arg(long)]
+    scenario_dir: Option<PathBuf>,
+    #[arg(long)]
+    viewer_token_file: Option<String>,
+    #[arg(long)]
+    operator_token_file: Option<String>,
 }
 #[derive(Args)]
 struct WatchOptions {
@@ -330,6 +352,15 @@ fn replay_open<D: Sender, C: Clock>(
 }
 fn run() -> io::Result<u8> {
     match Cli::parse().command {
+        Command::Console(options) => console(options),
+        Command::ConsoleRelay { port } => {
+            console_relay(port)?;
+            Ok(0)
+        }
+        Command::ConsoleSender => {
+            traffic::console::child::sender()?;
+            Ok(0)
+        }
         Command::Verify {
             input,
             csv,
@@ -493,6 +524,56 @@ fn run() -> io::Result<u8> {
         }
         Command::Watch { options } => watch(options),
     }
+}
+fn console_relay(port: u16) -> io::Result<()> {
+    use std::net::{Ipv4Addr, Shutdown, TcpStream};
+    let mut stream = TcpStream::connect_timeout(
+        &(Ipv4Addr::LOCALHOST, port).into(),
+        std::time::Duration::from_secs(3),
+    )?;
+    let mut writer = stream.try_clone()?;
+    thread::Builder::new().spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut writer);
+        let _ = writer.shutdown(Shutdown::Write);
+    })?;
+    io::copy(&mut stream, &mut io::stdout().lock())?;
+    Ok(())
+}
+
+fn console(options: ConsoleOptions) -> io::Result<u8> {
+    let mut stdin_taken = false;
+    let viewer = resolve_watch_token(
+        None,
+        options.viewer_token_file,
+        "TRAFFIC_CONSOLE_VIEWER_TOKEN",
+        &mut stdin_taken,
+    )?;
+    let operator = resolve_watch_token(
+        None,
+        options.operator_token_file,
+        "TRAFFIC_CONSOLE_OPERATOR_TOKEN",
+        &mut stdin_taken,
+    )?;
+    if viewer.is_none() || operator.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "console requires distinct viewer and operator tokens",
+        ));
+    }
+    let tokens = traffic::web::Tokens::new(viewer, operator)?;
+    let mut catalog = traffic::console::preview::Catalog::new();
+    if let Some(directory) = options.scenario_dir {
+        catalog = catalog.with_registered_root(directory);
+    }
+    let listener = TcpListener::bind(traffic::web::parse_listen(&options.listen)?)?;
+    traffic::console::http::serve(
+        listener,
+        &options.workspace,
+        catalog,
+        tokens,
+        env::current_exe()?,
+    )?;
+    Ok(0)
 }
 fn resolve_watch_token(
     flag: Option<String>,

@@ -926,10 +926,7 @@ fn origin_allowed(origin: &str, port: u16) -> bool {
 /// (a credential that does not even parse as `Bearer <token>` is ignored when
 /// `X-Watch-Token` is valid). Both roles are accepted for read endpoints.
 fn request_role(request: &Request, config: &WatchConfig) -> Option<Role> {
-    let bearer = request.header("authorization").and_then(|raw| {
-        let (scheme, token) = raw.split_once(' ')?;
-        scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
-    });
+    let bearer = request.header("authorization").and_then(bearer_token);
     let direct = request.header("x-watch-token").map(str::trim);
     let mut role = None;
     for candidate in [bearer, direct].into_iter().flatten() {
@@ -940,6 +937,11 @@ fn request_role(request: &Request, config: &WatchConfig) -> Option<Role> {
         });
     }
     role
+}
+
+pub(crate) fn bearer_token(raw: &str) -> Option<&str> {
+    let (scheme, token) = raw.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
 
 /// Full request dispatch on an already parsed request.

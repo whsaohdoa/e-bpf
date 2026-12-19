@@ -16,6 +16,7 @@ path = "src/main.rs"
 probe-testkit = { path = "../testkit" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
 clap = { workspace = true, features = ["derive", "help", "usage", "error-context"] }
 libc.workspace = true
