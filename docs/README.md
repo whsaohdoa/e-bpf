@@ -35,6 +35,7 @@
 - [设计草案](design/traffic-generator-plan.md) 说明使用场景、功能边界和设计取舍。
 - [实现计划](design/E11-implementation-plan.md) 列出工作项、依赖顺序和验收条件。
 - [验收报告](../verification/REPORT-e11.md) 记录 W1–W8 实现状态、GT-07/08/11/12 结果、veth 实测数据与 W7 真机未验证项。
+- [实验控制台设计](design/E11-experiment-console.md) 提议在本机图形界面中编排隔离实验、控制运行并复核证据。
 
 ## 2. 我该改哪份文档
 
