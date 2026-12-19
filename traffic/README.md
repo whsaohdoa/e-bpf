@@ -13,6 +13,21 @@ s=traffic/examples/local.toml
 "$bin" send --scenario traffic/examples/invalid.toml --dry-run  # 预期退出 2
 ```
 
+## 实验控制台
+
+控制台只绑定 IPv4 回环，使用独立的 viewer/operator Bearer 令牌，并将运行记录写入当前用户指定的私有目录。`traffic watch` 仍是只读入口。
+
+```bash
+mkdir -p "$HOME/.traffic-console"
+TRAFFIC_CONSOLE_VIEWER_TOKEN=viewer \
+TRAFFIC_CONSOLE_OPERATOR_TOKEN=operator \
+"$bin" console --listen 127.0.0.1:8787 --workspace "$HOME/.traffic-console"
+```
+
+页面支持场景预演、回环实发、暂停、恢复、改速率、停止、批次急停、历史查询、CSV verify、证据清单和 classic pcap 时间线。浏览器上传 CSV/pcap 内容时受 16 MiB 上限约束，服务端不接受路径参数。
+
+Windows 宿主无法直接访问容器端口时，可使用 `traffic console-relay --port <container-port>` 配合 `traffic/scripts/console-forward.ps1`，转发器只连接 `127.0.0.1`，不改写 Host/Origin。
+
 ## 场景与复现
 
 - TOML 必填 seed、rate_pps（1…1,000,000）与 1…256 个 profile。单发送线程，

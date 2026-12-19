@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Traffic 实验控制台</title>
+<style>
+:root { color-scheme: dark; font: 15px/1.5 system-ui,sans-serif; background:#151a22; color:#eef2fa; }
+body { margin:auto; padding:1rem; max-width:70rem; }
+header,section { background:#202937; border:1px solid #415268; border-radius:.5rem; padding:1rem; margin-bottom:1rem; }
+h1,h2,h3 { margin:.1em 0 .6em; }
+header { position:sticky; top:0; z-index:1; }
+form,.row { display:flex; flex-wrap:wrap; align-items:end; gap:.75rem; }
+label { display:grid; gap:.25rem; }
+button,input,select,textarea { font:inherit; border:1px solid #8296b3; border-radius:.25rem; padding:.35rem .55rem; }
+button { cursor:pointer; background:#345478; color:white; }
+button:disabled { cursor:default; opacity:.55; }
+button.stop { background:#8f343c; }
+:focus-visible { outline:3px solid #ffcf76; outline-offset:3px; }
+pre { max-height:22rem; white-space:pre-wrap; overflow:auto; overflow-wrap:anywhere; }
+canvas { width:100%; height:170px; background:#151a22; }
+table { border-collapse:collapse; width:100%; }
+td,th { padding:.3rem; border-bottom:1px solid #415268; text-align:left; }
+</style>
+</head>
+<body>
+<h1>Traffic 实验控制台</h1>
+<header>
+<form id="login">
+<label>令牌<input id="token" type="password" autocomplete="off" required></label>
+<button>连接</button><button id="disconnect" type="button">断开</button>
+<strong id="connection" role="status">未连接</strong>
+</form>
+<p id="current">当前无运行</p>
+<div class="row" id="controls">
+<button data-action="pause">暂停</button><button data-action="resume">恢复</button>
+<label>改速（pps）<input type="number" min="1" max="10000" id="rate" value="100"></label>
+<button data-action="set_rate">应用速率</button><button class="stop" data-action="stop">停止</button>
+</div>
+<p id="message" role="status"></p>
+</header>
+<main>
+<section>
+<h2>新建实验</h2>
+<form id="draft">
+<label>场景<select id="scenario" required></select></label>
+<label>环境<select id="environment"><option value="">离线预演</option></select></label>
+<label>发送配置<select id="preset"><option value="">当前草稿</option></select></label>
+<button type="button" id="load-preset">加载配置</button>
+<label>配置 ID<input id="preset-id" pattern="[A-Za-z0-9_-]+" maxlength="128"></label>
+<label>配置名称<input id="preset-name" maxlength="128"></label>
+<button type="button" id="save-preset" disabled>另存为新配置</button>
+<label>Seed<input id="seed" inputmode="numeric" pattern="[0-9]*"></label>
+<label>Profile 权重（JSON）<input id="weights" value="{}"></label>
+<label>速率（pps）<input id="pps" type="number" min="1" value="100"></label>
+<label>有效时长（秒）<input id="active" type="number" min="1" value="10" required></label>
+<label>墙钟（秒）<input id="wall" type="number" min="1" value="20" required></label>
+<label>尝试上限<input id="attempts" type="number" min="1" value="1000" required></label>
+<button>预演</button><button type="button" id="start" disabled>确认启动</button>
+</form>
+<p id="limits"></p><p id="preset-state" role="status"></p><p id="preset-diff" role="status"></p><p id="preview"></p>
+<table><thead><tr><th>Profile</th><th>权重</th><th>预计包数</th><th>预计占比</th></tr></thead><tbody id="forecast"></tbody></table>
+</section>
+<section>
+<h2>运行详情</h2>
+<div class="row">
+<label>图表范围（秒）<input id="chart-range" type="range" min="5" max="180" value="30"></label>
+<label><input id="follow" type="checkbox" checked>跟随最新采样</label>
+</div>
+<canvas id="chart" width="900" height="170" aria-label="目标及实测每秒包数"></canvas>
+<p>蓝色为目标速率，绿色为采样速率。pps_1s 按采样间隔计算，pps_avg 包含暂停时间。实发占比以成功发送总数为分母。</p>
+<pre id="sample" aria-live="off"></pre><p id="receipts"></p>
+</section>
+<section>
+<h2>运行记录</h2>
+<label>历史运行<select id="history"><option value="">当前运行</option></select></label>
+<pre id="history-detail"></pre>
+</section>
+</main>
+<dialog id="confirm"><form method="dialog"><p id="confirm-text"></p><button value="no" autofocus>返回</button><button value="yes" class="stop">确认停止</button></form></dialog>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const text = (id, value) => { el(id).textContent = value; };
+const number = id => Number(el(id).value);
+const freshId = () => crypto.randomUUID();
+let token = '', controller, lastId, run, preview, startRequest, writable = false, lastSeen;
+let loadedPreset = null, catalog = null;
+let samples = [], markers = [];
+let activeRunId;
+const runs = new Map();
+
+async function request(path, data, signal) {
+  const headers = { Authorization: 'Bearer ' + token };
+  const options = { headers, cache:'no-store', credentials:'omit', signal:signal || AbortSignal.timeout(4500) };
+  if (data !== undefined) {
+    options.method = 'POST';
+    headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(data);
+  }
+  const response = await fetch(path, options);
+  const result = await response.json();
+  if (!response.ok) {
+    const error = Error(result.error || String(response.status));
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+function report(error) { text('message', '操作失败 · ' + error.message); }
+function addOption(id, value, label) {
+  el(id).add(new Option(label, value));
+}
+function showPreview(value) {
+  preview = value;
+  startRequest = undefined;
+  el('start').disabled = !writable || !value?.live_eligible;
+  text('preview', value ? value.source + ' · ' + value.planned + ' 包 · 配置 ' + value.config_digest + ' · 环境修订 ' + (value.environment_revision ?? '离线') : '');
+  const rows = (value?.profiles ?? []).map(profile => {
+    const row = document.createElement('tr');
+    for (const value of [profile.name, profile.weight, profile.planned, (profile.share * 100).toFixed(1) + '%']) {
+      row.insertCell().textContent = value;
+    }
+    return row;
+  });
+  el('forecast').replaceChildren(...rows);
+}
+function draft() {
+  return {
+    scenario_id: el('scenario').value, environment_id: el('environment').value || null,
+    seed: el('seed').value || null, weights: JSON.parse(el('weights').value),
+    target_pps: number('pps') || null, active_secs:number('active'),
+    wall_secs:number('wall'), max_attempts:number('attempts')
+  };
+}
+function stableDraft(value) {
+  const copy = {...value, weights:{}};
+  for (const key of Object.keys(value.weights || {}).sort()) copy.weights[key] = value.weights[key];
+  return copy;
+}
+function draftsEqual(left, right) { return JSON.stringify(stableDraft(left)) === JSON.stringify(stableDraft(right)); }
+function renderPresetState() {
+  if (!loadedPreset) { text('preset-state', '当前草稿'); text('preset-diff', ''); return; }
+  const current = draft();
+  const changed = !draftsEqual(loadedPreset.draft, current);
+  text('preset-state', loadedPreset.name + ' · 修订 ' + loadedPreset.revision + ' · 摘要 ' + loadedPreset.config_digest + (changed ? ' · 已修改' : ''));
+  const fields = ['scenario_id','environment_id','seed','weights','target_pps','active_secs','wall_secs','max_attempts'];
+  const changes = fields.filter(field => JSON.stringify(loadedPreset.draft[field]) !== JSON.stringify(current[field]))
+    .map(field => field + ': ' + JSON.stringify(loadedPreset.draft[field]) + ' → ' + JSON.stringify(current[field]));
+  text('preset-diff', changes.length ? '差异 · ' + changes.join('；') : '无字段差异');
+}
+function fillDraft(value) {
+  el('scenario').value = value.scenario_id; el('environment').value = value.environment_id || '';
+  el('seed').value = value.seed ?? ''; el('weights').value = JSON.stringify(value.weights || {});
+  el('pps').value = value.target_pps ?? ''; el('active').value = value.active_secs;
+  el('wall').value = value.wall_secs; el('attempts').value = value.max_attempts;
+  showPreview(undefined); renderPresetState();
+}
+async function loadPreset() {
+  const id = el('preset').value;
+  if (!id) { loadedPreset = null; showPreview(undefined); renderPresetState(); return; }
+  try { loadedPreset = await request('/api/presets/' + encodeURIComponent(id)); fillDraft(loadedPreset.draft); text('message', '配置已加载，请重新点击预演。'); }
+  catch (error) { report(error); }
+}
+async function refreshCatalog(selected) {
+  catalog = await request('/api/catalog');
+  el('preset').replaceChildren(new Option('当前草稿',''));
+  for (const item of catalog.presets || []) addOption('preset', item.preset_id, item.name + ' · r' + item.revision);
+  if (selected) el('preset').value = selected;
+  el('save-preset').disabled = !writable;
+}
+async function savePreset() {
+  if (!writable) return;
+  try {
+    const result = await request('/api/presets', {preset_id:el('preset-id').value.trim(), name:el('preset-name').value.trim(), draft:draft()});
+    loadedPreset = result; await refreshCatalog(result.preset_id); showPreview(undefined); renderPresetState();
+    el('preset-id').value = ''; el('preset-name').value = ''; text('message', '配置已保存，请重新点击预演。');
+  } catch (error) { report(error); }
+}
+function renderRun() {
+  const state = run?.state ?? 'idle';
+  const row = run?.sample;
+  const rate = run?.target_pps ?? row?.run?.target_pps ?? run?.preview?.target_pps ?? '–';
+  const actual = row?.pps_1s?.toFixed(1) ?? '–';
+  text('current', run ? run.run_id + ' · ' + state + ' · 目标 ' + rate + ' pps · 实测 ' + actual + ' pps' : '当前无运行');
+  const live = state === 'running' || state === 'paused';
+  document.querySelectorAll('[data-action]').forEach(button => {
+    const action = button.dataset.action;
+    button.disabled = !writable || !live || (action === 'pause' && state !== 'running') || (action === 'resume' && state !== 'paused');
+  });
+  if (row) {
+    const profiles = (row.profiles ?? []).map(p => ({...p, 实发占比: row.sent ? (p.sent / row.sent * 100).toFixed(1) + '%' : '–'}));
+    text('sample', JSON.stringify({发送:row.sent, 接收:row.received, 错误:row.errors, pps_1s:row.pps_1s, pps_avg:row.pps_avg, profiles, threads:row.threads}, null, 2));
+  } else text('sample', '');
+  text('receipts', (run?.receipts ?? []).slice(0, 8).map(r => r.command_id + ' · ' + r.status).join(' / '));
+}
+function draw() {
+  const canvas = el('chart'), context = canvas.getContext('2d');
+  const {width,height} = canvas;
+  context.clearRect(0,0,width,height);
+  const end = el('follow').checked ? (samples.at(-1)?.t_ms ?? 0) : Number(canvas.dataset.end);
+  const span = number('chart-range') * 1000;
+  const visible = samples.filter(s => end - span <= s.t_ms && s.t_ms <= end);
+  const ymax = Math.max(1, ...visible.map(s => Math.max(s.pps_1s, s.run.target_pps)));
+  const x = time => (time - end + span) / span * width;
+  for (const [color, rate] of [['#7cb6ff',s => s.run.target_pps], ['#81e2a4',s => s.pps_1s]]) {
+    context.beginPath(); context.strokeStyle = color;
+    let prior;
+    for (const sample of visible) {
+      const px = x(sample.t_ms), py = height - 6 - rate(sample) * (height - 18) / ymax;
+      if (prior === undefined || sample.gap || sample.t_ms - prior > 1500) context.moveTo(px,py);
+      else context.lineTo(px,py);
+      prior = sample.t_ms;
+    }
+    context.stroke();
+  }
+  for (const marker of markers.filter(m => end - span <= m.time && m.time <= end)) {
+    context.fillStyle='#ffcf76';
+    context.fillRect(x(marker.time),0,1,height);
+    context.fillText(marker.label,x(marker.time)+3,13);
+  }
+}
+function selectRun(value, reset) {
+  if (!value) return;
+  if (value.run_id !== activeRunId) {
+    activeRunId=value.run_id; samples=[]; markers=[]; reset=true;
+  }
+  run=value;
+  runs.set(value.run_id,value);
+  if (reset && value.sample) {
+    samples.push({...value.sample,gap:true});
+  }
+  renderRun(); draw(); renderHistory();
+}
+function renderHistory() {
+  const current=el('history').value;
+  const options=[new Option('当前运行',''), ...Array.from(runs.values()).reverse().map(r => new Option(r.run_id+' · '+r.state,r.run_id))];
+  el('history').replaceChildren(...options);
+  if (runs.has(current)) el('history').value=current;
+  const value = runs.get(el('history').value);
+  text('history-detail', value ? JSON.stringify(value,null,2) : '');
+}
+function ingest(event, data) {
+  lastSeen = new Date();
+  if (event === 'snapshot') {
+    for (const value of data.runs) runs.set(value.run_id,value);
+    selectRun(runs.get(data.active_run_id) || data.runs[0], true);
+  } else if (event === 'control') {
+    selectRun(data, false);
+  } else if (event === 'state' && data.run_id === activeRunId) {
+    run.sample=data.state; run.active_ms=data.active_ms;
+    samples.push(data.state);
+    if (samples.length > 220) samples.shift();
+    renderRun(); draw();
+  } else if (event === 'receipt' && data.run_id === activeRunId) {
+    const r=data.receipt;
+    if (r.status === 'applied' && r.evidence?.effective_ms !== undefined) {
+      markers.push({time:r.evidence.effective_ms, label:(r.evidence.state ?? '')+' '+(r.evidence.target_pps ?? '')});
+    }
+    text('message', r.command_id+' · '+r.status);
+  }
+}
+async function listen(signal) {
+  while (!signal.aborted) {
+    try {
+      const headers = { Authorization:'Bearer '+token, Accept:'text/event-stream' };
+      if (lastId !== undefined) headers['Last-Event-ID']=lastId;
+      const response = await fetch('/events', { headers, signal, cache:'no-store', credentials:'omit' });
+      if (!response.ok) {
+        if (response.status===401 || response.status===403) return text('connection','访问被拒绝');
+        throw Error(String(response.status));
+      }
+      text('connection','已连接');
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      while (!signal.aborted) {
+        const {done,value} = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, {stream:true});
+        for (let split; (split = buffer.indexOf('\n\n')) >= 0;) {
+          const fields = buffer.slice(0,split).split('\n');
+          buffer = buffer.slice(split+2);
+          const field = name => fields.find(line => line.startsWith(name+': '))?.slice(name.length+2);
+          const kind=field('event'), data=field('data');
+          if (kind && data) {
+            lastId=field('id'); ingest(kind,JSON.parse(data));
+          }
+        }
+        if (buffer.length > 4*1024*1024) throw Error('状态帧超额');
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+    }
+    if (!signal.aborted) {
+      text('connection','重连中 · 最后状态 '+(lastSeen?.toLocaleTimeString() ?? '–'));
+      await new Promise(resolve => setTimeout(resolve,650));
+    }
+  }
+}
+function disconnect() {
+  controller?.abort();
+  token=''; lastId=undefined; writable=false;
+  showPreview(undefined); renderRun();
+  text('connection','未连接');
+}
+el('login').addEventListener('submit',async event => {
+  event.preventDefault();
+  disconnect();
+  token=el('token').value.trim(); el('token').value='';
+  try {
+    const catalog=await request('/api/catalog');
+    writable=catalog.role==='operator';
+    el('scenario').replaceChildren();
+    for (const scenario of catalog.scenarios) addOption('scenario',scenario.scenario_id,scenario.scenario_id+' · '+scenario.source);
+    el('scenario').value='local';
+    el('environment').replaceChildren(new Option('离线预演',''));
+    for (const environment of catalog.environments) addOption('environment',environment.id,environment.id+' · r'+environment.revision);
+    el('environment').value='loopback';
+    const l=catalog.limits;
+    text('limits','上限 · '+l.max_pps+' pps · '+l.max_active_secs+' 秒有效时长 · '+l.max_wall_secs+' 秒墙钟 · '+l.max_attempts+' 次尝试');
+    await refreshCatalog(); renderPresetState();
+    controller=new AbortController(); void listen(controller.signal);
+    renderRun();
+  } catch (error) { report(error); disconnect(); }
+});
+el('disconnect').onclick=disconnect;
+el('draft').addEventListener('input',() => { showPreview(undefined); renderPresetState(); });
+el('load-preset').addEventListener('click', loadPreset);
+el('save-preset').addEventListener('click', savePreset);
+el('draft').addEventListener('submit',async event => {
+  event.preventDefault();
+  try {
+    const source = draft();
+    const result = await request('/api/previews',source);
+    if (JSON.stringify(source) === JSON.stringify(draft())) {
+      writable = true;
+      showPreview(result);
+    }
+  } catch (error) { report(error); }
+});
+el('start').onclick=async () => {
+  if (!preview || !writable) return;
+  const id=preview.preview_id;
+  startRequest ||= {request_id:freshId(),preview_id:id};
+  try {
+    selectRun(await request('/api/runs',startRequest),true);
+    showPreview(undefined);
+  } catch (error) {
+    if (error.status===409 && error.message==='preview_unavailable') showPreview(undefined);
+    report(error);
+  }
+};
+async function control(action) {
+  const id=run.run_id, command_id=freshId();
+  const path='/api/runs/'+id;
+  const payload={command_id,control_revision:run.control_revision,action};
+  try {
+    let receipt;
+    try { receipt=await request(path+'/commands',payload); }
+    catch (error) {
+      if (error.status) throw error;
+      try { receipt=await request(path+'/commands/'+command_id); }
+      catch (lookup) {
+        if (lookup.status!==404) throw lookup;
+        receipt=await request(path+'/commands',payload);
+      }
+      selectRun(await request(path),false);
+    }
+    text('message',receipt.command_id+' · '+receipt.status);
+  } catch (error) { report(error); }
+}
+el('controls').addEventListener('click',event => {
+  const kind=event.target.dataset.action;
+  if (!kind || !run || !writable) return;
+  if (kind==='stop') {
+    el('confirm').returnValue='no';
+    text('confirm-text','停止 '+run.run_id+'？');
+    const runId=run.run_id;
+    el('confirm').addEventListener('close',() => {
+      if (el('confirm').returnValue==='yes' && run?.run_id===runId) void control({kind});
+    },{once:true});
+    el('confirm').showModal();
+  } else void control(kind==='set_rate' ? {kind,pps:number('rate')} : {kind});
+});
+el('chart-range').oninput=draw;
+el('follow').onchange=() => { el('chart').dataset.end=samples.at(-1)?.t_ms ?? 0; draw(); };
+el('history').onchange=renderHistory;
+renderRun();
+</script>
+</body>
+</html>

@@ -28,10 +28,33 @@ pub struct Run<'a> {
 impl Run<'_> {
     pub fn execute(
         &self,
-        mut clock: impl Clock,
+        clock: impl Clock,
         backend: &mut impl Backend,
         mut control: impl FnMut(&mut Schedule),
         mut out: impl Write,
+    ) -> io::Result<()> {
+        self.execute_until(
+            clock,
+            backend,
+            Duration::MAX,
+            |schedule, _, _| {
+                control(schedule);
+                Ok(())
+            },
+            |row, _, _| {
+                writeln!(out, "{row}")?;
+                out.flush()
+            },
+        )
+    }
+
+    pub(crate) fn execute_until(
+        &self,
+        mut clock: impl Clock,
+        backend: &mut impl Backend,
+        wall: Duration,
+        mut control: impl FnMut(&mut Schedule, Duration, u64) -> io::Result<()>,
+        mut emit: impl FnMut(serde_json::Value, u64, bool) -> io::Result<()>,
     ) -> io::Result<()> {
         let s = self.scenario;
         let mut schedule = Schedule::new(s.rate, self.secs * 1000, self.count);
@@ -42,9 +65,17 @@ impl Run<'_> {
         let mut previous = Duration::ZERO;
         let mut failure = None;
         let mut fatal = false;
+        let mut wall_hit = false;
         loop {
-            control(&mut schedule);
-            for index in 0..schedule.tick(&mut clock) {
+            let now = clock.now();
+            if now < wall {
+                control(&mut schedule, now, attempts)?;
+            }
+            for index in 0..schedule.tick_until(&mut clock, wall) {
+                if clock.now() >= wall {
+                    wall_hit = true;
+                    break;
+                }
                 // Drain within a tick too, even for small kernel receive queues.
                 if index > 0 && index % 16 == 0 {
                     match backend.drain() {
@@ -84,7 +115,8 @@ impl Run<'_> {
                 }
             }
             let now = clock.now();
-            let done = schedule.done() || fatal;
+            wall_hit |= !schedule.done() && now >= wall;
+            let done = schedule.done() || fatal || wall_hit;
             let elapsed = now.saturating_sub(previous).as_secs_f64();
             if !done && elapsed < 1.0 {
                 continue;
@@ -114,8 +146,7 @@ impl Run<'_> {
                 "attempted":attempts,"received":received,"failed":attempts-total,
                 "final":done,"stopped":schedule.stopped(),"runtime_error":failure.as_ref().map(ToString::to_string)
             });
-            writeln!(out, "{row}")?;
-            out.flush()?;
+            emit(row, schedule.active_ms(), wall_hit)?;
             if done {
                 break;
             }
