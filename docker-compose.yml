@@ -18,6 +18,8 @@
 # .env is git-ignored and holds this machine's values; .env.template is the
 # tracked, documented default set.
 
+name: ebpf
+
 services:
   aya-dev:
     build:
