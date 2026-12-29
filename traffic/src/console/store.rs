@@ -522,6 +522,7 @@ mod tests {
         let preview = service
             .preview(
                 Draft {
+                    packet_profiles: Vec::new(),
                     scenario_id: "local".into(),
                     environment_id: Some("loopback".into()),
                     seed: Some(42),
@@ -535,6 +536,7 @@ mod tests {
             )
             .unwrap();
         RunSnapshot {
+            offline_results: Vec::new(),
             version: 1,
             run_id: run_id.into(),
             preview,

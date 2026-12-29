@@ -102,7 +102,7 @@ fn authorized_start_and_control_retry() {
     write!(stream, "GET / HTTP/1.1\r\nHost: {}\r\n\r\n", console.host).unwrap();
     stream.read_to_string(&mut page).unwrap();
     assert!(page.contains("Content-Type: text/html"));
-    assert!(page.contains("实验控制台"));
+    assert!(page.contains("<title>Traffic Console</title>"));
     assert!(!page.contains("sessionStorage"));
     assert!(!page.contains("test-operator"));
     let origin = format!(
@@ -244,4 +244,112 @@ fn presets_are_persisted_and_readable_by_viewers() {
         json!({"preset_id":"preset-a","name":"Changed","draft":draft}),
     );
     assert_eq!(status, 409, "{duplicate}");
+}
+
+fn packet_draft() -> Value {
+    json!({
+        "scenario_id":"local", "environment_id":"loopback", "seed":"42",
+        "target_pps":4800, "active_secs":30, "wall_secs":60, "max_attempts":1000000,
+        "packet_profiles":[
+            {"share":60,"message":{"protocol":"dns","template":"protocol_error_response",
+                "query_name":"missing.example.test","record_type":"AAAA","destination_port":15301}},
+            {"share":40,"message":{"protocol":"udp","source_port":44529,
+                "destination_port":15302,"payload_size":32}}
+        ]
+    })
+}
+
+#[test]
+fn packet_profiles_forecast_and_validate_received_datagrams() {
+    let console = Console::open();
+    let mut draft = packet_draft();
+    let (status, preview) = console.post("/api/previews", draft.clone());
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["planned"], 144_000);
+    assert_eq!(preview["profiles"][0]["planned"], 86_400);
+    assert_eq!(preview["profiles"][1]["planned"], 57_600);
+
+    draft["packet_profiles"][1]["share"] = json!(39);
+    assert_eq!(console.post("/api/previews", draft.clone()).0, 400);
+    draft["packet_profiles"][1]["share"] = json!(40);
+    draft["packet_profiles"][1]["message"]["destination_port"] = json!(65536);
+    assert_eq!(console.post("/api/previews", draft).0, 400);
+    let mut draft = packet_draft();
+    draft["max_attempts"] = json!(10);
+    let (status, preview) = console.post("/api/previews", draft);
+    assert_eq!(status, 200, "{preview}");
+    let (status, run) = console.post(
+        "/api/runs",
+        json!({
+            "request_id":"packet-run", "preview_id":preview["preview_id"]
+        }),
+    );
+    assert_eq!(status, 200, "{run}");
+    let path = format!("/api/runs/{}", run["run_id"].as_str().unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let (_, current) = console.call("GET", &path, "viewer", "", "");
+        if current["state"] == "completed" {
+            let sample = &current["sample"];
+            assert_eq!(sample["sent"], 10);
+            assert_eq!(sample["received"], 10);
+            assert_eq!(
+                sample["profiles"][0]["validation"],
+                json!({"received":6,"rejected":0})
+            );
+            assert_eq!(
+                sample["profiles"][1]["validation"],
+                json!({"received":4,"rejected":0})
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{current}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn offline_rejection_is_saved_and_cannot_be_started() {
+    let console = Console::open();
+    let mut draft = packet_draft();
+    draft["packet_profiles"][0]["message"]["template"] = json!("offline_invalid_sample");
+    draft["packet_profiles"][0]["share"] = json!(0);
+    draft["packet_profiles"][1]["share"] = json!(0);
+    assert_eq!(console.post("/api/previews", draft.clone()).0, 400);
+    let request = json!({"request_id":"offline-fixture","draft":draft});
+    let (status, run) = console.post("/api/offline-validations", request.clone());
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["state"], "completed");
+    assert_eq!(run["sample"]["sent"], 0);
+    assert_eq!(run["sample"]["received"], 0);
+    assert_eq!(run["preview"]["live_eligible"], false);
+    let sample = &run["offline_results"][0];
+    assert_eq!(sample["received"], 1);
+    assert_eq!(sample["expected"], "Rejected");
+    assert_eq!(sample["actual"], sample["expected"]);
+    assert_eq!(run["offline_results"][1]["actual"], "Accepted");
+    assert_eq!(
+        console.post("/api/offline-validations", request).1["run_id"],
+        run["run_id"]
+    );
+    let id = run["run_id"].as_str().unwrap();
+    assert_eq!(
+        console
+            .call("GET", &format!("/api/runs/{id}"), "viewer", "", "")
+            .1,
+        run
+    );
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(
+            console
+                .workspace
+                .join("runs")
+                .join(id)
+                .join("manifest.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["offline_results"], run["offline_results"]);
+    assert!(console.call("GET", "/api/runs", "viewer", "", "").1["active_run_id"].is_null());
 }

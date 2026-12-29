@@ -45,6 +45,13 @@ struct Receipt {
     evidence: Option<Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OfflineRequest {
+    request_id: String,
+    draft: Draft,
+}
+
 struct CommandRecord {
     request: CommandRequest,
     receipt: Receipt,
@@ -62,13 +69,14 @@ struct Run {
 
 impl Run {
     fn new(snapshot: RunSnapshot) -> Self {
+        let offline = !snapshot.offline_results.is_empty();
         Self {
             snapshot,
-            state: "starting",
+            state: if offline { "completed" } else { "starting" },
             revision: 0,
-            sample: None,
+            sample: offline.then(|| json!({"sent":0,"received":0,"attempted":0,"final":true})),
             active_ms: 0,
-            reason: None,
+            reason: offline.then(|| "offline_validation".into()),
             commands: BTreeMap::new(),
         }
     }
@@ -78,6 +86,7 @@ impl Run {
             "run_id":self.snapshot.run_id, "preview":self.snapshot.preview,
             "state":self.state, "control_revision":self.revision,
             "sample":self.sample, "active_ms":self.active_ms, "reason":self.reason,
+            "offline_results":self.snapshot.offline_results,
             "final_statistics":self.sample.as_ref().is_some_and(|sample| sample["final"] == true),
             "receipts":self.commands.values().rev().take(16).map(|command| &command.receipt).collect::<Vec<_>>()
         })
@@ -205,6 +214,28 @@ impl Manager {
             .preview(draft, now_ms())
             .map(|preview| json!(preview))
             .map_err(|_| ApiError(400, "invalid_draft"))
+    }
+
+    pub fn validate_offline(&mut self, request: OfflineRequest) -> ApiResult {
+        if !valid_id(&request.request_id) {
+            return Err(ApiError(400, "invalid_id"));
+        }
+        let snapshot = self
+            .previews
+            .offline_snapshot(&request.draft, now_ms(), request.request_id)
+            .map_err(|_| ApiError(400, "invalid_offline_draft"))?;
+        let snapshot = self.store.create_run(&snapshot).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                ApiError(409, "request_id_conflict")
+            } else {
+                ApiError(507, "workspace_storage")
+            }
+        })?;
+        let id = snapshot.run_id.clone();
+        let run = self.runs.entry(id).or_insert_with(|| Run::new(snapshot));
+        let value = run.public();
+        self.events.publish("evidence", value.clone());
+        Ok(value)
     }
 
     pub fn list(&self) -> Value {
@@ -441,12 +472,9 @@ impl Manager {
         if self.store.read_preset(&id).is_ok() {
             return Err(ApiError(409, "preset_exists"));
         }
-        self.previews
-            .validate_draft(&draft)
-            .map_err(|_| ApiError(400, "invalid_draft"))?;
-        let preview = self
+        let config_digest = self
             .previews
-            .preview(draft.clone(), now_ms())
+            .preset_digest(&draft)
             .map_err(|_| ApiError(400, "invalid_draft"))?;
         let timestamp = now_ms().to_string();
         let preset = Preset {
@@ -457,7 +485,7 @@ impl Manager {
             updated_at: timestamp,
             scenario_id: draft.scenario_id.clone(),
             environment_id: draft.environment_id.clone(),
-            config_digest: preview.config_digest,
+            config_digest,
             draft,
             source: "console".into(),
         };
@@ -477,12 +505,22 @@ impl Manager {
         request: super::verification::VerificationRequest,
     ) -> ApiResult {
         let run = self.runs.get(id).ok_or(ApiError(404, "run_not_found"))?;
-        let scenario = crate::scenario::load(
-            &run.snapshot.scenario_toml,
-            crate::scenario::Prefix(24, 64),
-            true,
-        )
-        .map_err(|_| ApiError(500, "snapshot_invalid"))?;
+        if !run.snapshot.offline_results.is_empty() {
+            return Err(ApiError(409, "no_sent_traffic"));
+        }
+        let scenario = super::child::snapshot_scenario(&run.snapshot)
+            .map_err(|_| ApiError(500, "snapshot_invalid"))?;
+        let profiles = &run.snapshot.preview.profiles;
+        let destinations = profiles
+            .iter()
+            .enumerate()
+            .filter_map(|(index, profile)| {
+                profile.packet.as_ref().map(|p| p.message.ports(index).1)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if !destinations.is_empty() && destinations.len() != profiles.len() {
+            return Err(ApiError(409, "ambiguous_profile_destinations"));
+        }
         let root = std::env::temp_dir();
         let (mut record, _) = super::verification::verify_csv(
             &scenario,

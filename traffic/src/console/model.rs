@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use super::packet::{PacketProfile, SampleResult, Template};
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Limits {
     pub max_pps: u64,
@@ -40,10 +42,20 @@ pub struct Draft {
     pub seed: Option<u64>,
     #[serde(default)]
     pub weights: std::collections::BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packet_profiles: Vec<PacketProfile>,
     pub target_pps: Option<u64>,
     pub active_secs: u64,
     pub wall_secs: u64,
     pub max_attempts: u64,
+}
+
+impl Draft {
+    pub(crate) fn offline_sample(&self) -> bool {
+        self.packet_profiles
+            .iter()
+            .any(|profile| profile.message.template() == Template::OfflineInvalidSample)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -78,6 +90,8 @@ pub struct ProfileForecast {
     pub weight: u32,
     pub planned: u64,
     pub share: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet: Option<PacketProfile>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -85,6 +99,8 @@ pub struct ScenarioDescriptor {
     pub scenario_id: String,
     pub source: String,
     pub size_bytes: u64,
+    pub profile_count: Option<usize>,
+    pub target_pps: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -167,4 +183,6 @@ pub struct RunSnapshot {
     pub preview: Preview,
     pub scenario_toml: String,
     pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_results: Vec<SampleResult>,
 }

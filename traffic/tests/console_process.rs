@@ -110,6 +110,7 @@ fn snapshot(wall_secs: u64) -> (RunSnapshot, UdpSocket) {
     let preview = service
         .preview(
             Draft {
+                packet_profiles: Vec::new(),
                 scenario_id: "test".into(),
                 environment_id: Some("loopback".into()),
                 seed: None,

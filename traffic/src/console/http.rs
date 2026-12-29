@@ -201,6 +201,7 @@ impl Server {
             ("GET", ["", "api", "presets", id]) => manager.get_preset(id),
             ("GET", ["", "api", "runs"]) => Ok(manager.list()),
             ("POST", ["", "api", "previews"]) => manager.preview(parse(body)?),
+            ("POST", ["", "api", "offline-validations"]) => manager.validate_offline(parse(body)?),
             ("POST", ["", "api", "runs"]) => manager.start(parse(body)?),
             ("GET", ["", "api", "runs", id]) => manager.run(id),
             ("GET", ["", "api", "runs", id, "commands", command]) => manager.receipt(id, command),
