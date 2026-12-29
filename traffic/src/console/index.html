@@ -361,12 +361,14 @@ const profileName = index => 'Profile ' + (index + 1);
 const active = () => ['starting', 'running', 'paused', 'stopping'].includes(run?.state);
 
 function draft() {
+  const custom = customProfiles();
   return {
     scenario_id: el('scenario').value,
+    profile_source: custom ? 'custom' : 'scenario',
     environment_id: el('environment').value || null,
     seed: el('seed').value || null,
-    weights: scenarioWeights,
-    packet_profiles: customProfiles() ? profiles.map(({share,message}) => ({
+    weights: custom ? {} : scenarioWeights,
+    packet_profiles: custom ? profiles.map(({share,message}) => ({
       share:share ?? 0,
       message:templateOf(message) === offlineTemplate
         ? {...newProfile('dns', 100).message, template:offlineTemplate}

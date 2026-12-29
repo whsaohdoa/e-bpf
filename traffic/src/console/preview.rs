@@ -9,7 +9,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    model::{Draft, Limits, Preview, ProfileForecast, RunSnapshot, ScenarioDescriptor},
+    model::{
+        Draft, Limits, Preview, ProfileForecast, ProfileSource, ProfileSourceError, RunSnapshot,
+        ScenarioDescriptor,
+    },
     packet::{self, MAX_PROFILES},
 };
 
@@ -210,13 +213,13 @@ impl PreviewService {
     }
 
     pub fn preview(&mut self, draft: Draft, now_ms: u64) -> io::Result<Preview> {
-        if draft.offline_sample() {
-            return Err(invalid("Use offline validation for an offline sample."));
-        }
         self.evict_expired(now_ms);
         let sequence = self.allocate_id()?;
         let preview_id = format!("preview-{sequence:016x}");
         let (preview, scenario_toml) = self.calculate(&draft, preview_id, now_ms)?;
+        if draft.offline_sample() {
+            return Err(invalid("Use offline validation for an offline sample."));
+        }
         let max_previews = self.limits.max_previews.max(1);
         while self.cache.len() >= max_previews {
             if let Some(oldest) = self.cache.keys().next().cloned() {
@@ -297,11 +300,13 @@ impl PreviewService {
         now_ms: u64,
         request_id: String,
     ) -> io::Result<RunSnapshot> {
+        let (preview, scenario_toml) = self.calculate(draft, String::new(), now_ms)?;
         if !draft.offline_sample() {
-            return Err(invalid("Select an offline sample."));
+            return Err(
+                ProfileSourceError("offline_validation_requires_custom_offline_sample").into(),
+            );
         }
         let sequence = self.allocate_id()?;
-        let (preview, scenario_toml) = self.calculate(draft, String::new(), now_ms)?;
         Ok(RunSnapshot {
             version: 1,
             run_id: format!("run-{now_ms:013}-{sequence:016x}"),
@@ -330,6 +335,7 @@ impl PreviewService {
         &self,
         draft: &Draft,
     ) -> io::Result<(ScenarioSource, crate::scenario::Scenario, u64)> {
+        draft.validate_profile_source()?;
         if !valid_id(&draft.scenario_id) {
             return Err(invalid("invalid scenario id"));
         }
@@ -362,20 +368,16 @@ impl PreviewService {
             return Err(invalid("target_pps exceeds configured limit"));
         }
         scenario.rate = rate;
-        if draft.packet_profiles.is_empty() {
-            apply_weights(&mut scenario, &draft.weights)?;
-        } else {
-            if draft.scenario_id != "local" || !draft.weights.is_empty() {
-                return Err(invalid(
-                    "Packet profiles require the local loopback scenario.",
-                ));
+        match draft.profile_source {
+            ProfileSource::Scenario => apply_weights(&mut scenario, &draft.weights)?,
+            ProfileSource::Custom => {
+                let offline = draft.offline_sample();
+                packet::check(&draft.packet_profiles, offline)?;
+                if offline {
+                    return Ok((source, scenario, 0));
+                }
+                packet::apply(&mut scenario, &draft.packet_profiles)?;
             }
-            let offline = draft.offline_sample();
-            packet::check(&draft.packet_profiles, offline)?;
-            if offline {
-                return Ok((source, scenario, 0));
-            }
-            packet::apply(&mut scenario, &draft.packet_profiles)?;
         }
         if let Some(id) = &draft.environment_id {
             let environment = self
@@ -611,6 +613,7 @@ mod tests {
     fn draft() -> Draft {
         Draft {
             scenario_id: "local".into(),
+            profile_source: ProfileSource::Scenario,
             environment_id: Some("loopback".into()),
             seed: Some(42),
             weights: BTreeMap::new(),

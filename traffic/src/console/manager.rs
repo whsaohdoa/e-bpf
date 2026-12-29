@@ -13,13 +13,20 @@ use super::{
     batch::{Batch, BatchItem},
     child::{AckResult, Action, Event, ManagedChild, START_TIMEOUT, valid_id},
     events::Events,
-    model::{Draft, Limits, Preset, PresetSummary, RunSnapshot},
+    model::{Draft, Limits, Preset, PresetSummary, ProfileSourceError, RunSnapshot},
     preview::{Catalog, PreviewService},
     store::{RecordClass, WorkspaceStore},
 };
 
 pub(crate) struct ApiError(pub u16, pub &'static str);
 pub(crate) type ApiResult = Result<Value, ApiError>;
+
+fn draft_error(error: io::Error, fallback: &'static str) -> ApiError {
+    let source_error = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<ProfileSourceError>());
+    ApiError(400, source_error.map_or(fallback, |error| error.0))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,7 +220,7 @@ impl Manager {
         self.previews
             .preview(draft, now_ms())
             .map(|preview| json!(preview))
-            .map_err(|_| ApiError(400, "invalid_draft"))
+            .map_err(|error| draft_error(error, "invalid_draft"))
     }
 
     pub fn validate_offline(&mut self, request: OfflineRequest) -> ApiResult {
@@ -223,7 +230,7 @@ impl Manager {
         let snapshot = self
             .previews
             .offline_snapshot(&request.draft, now_ms(), request.request_id)
-            .map_err(|_| ApiError(400, "invalid_offline_draft"))?;
+            .map_err(|error| draft_error(error, "invalid_offline_draft"))?;
         let snapshot = self.store.create_run(&snapshot).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 ApiError(409, "request_id_conflict")
@@ -469,13 +476,10 @@ impl Manager {
         {
             return Err(ApiError(400, "invalid_preset_name"));
         }
-        if self.store.read_preset(&id).is_ok() {
-            return Err(ApiError(409, "preset_exists"));
-        }
         let config_digest = self
             .previews
             .preset_digest(&draft)
-            .map_err(|_| ApiError(400, "invalid_draft"))?;
+            .map_err(|error| draft_error(error, "invalid_draft"))?;
         let timestamp = now_ms().to_string();
         let preset = Preset {
             preset_id: id,

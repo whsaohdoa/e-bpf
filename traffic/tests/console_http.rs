@@ -24,9 +24,18 @@ impl Console {
             std::process::id(),
             NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed)
         ));
+        let (child, host) = Self::spawn(&workspace);
+        Self {
+            child,
+            workspace,
+            host,
+        }
+    }
+
+    fn spawn(workspace: &std::path::Path) -> (Child, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_traffic"))
             .args(["console", "--listen", "127.0.0.1:0", "--workspace"])
-            .arg(&workspace)
+            .arg(workspace)
             .env("TRAFFIC_CONSOLE_VIEWER_TOKEN", "test-viewer")
             .env("TRAFFIC_CONSOLE_OPERATOR_TOKEN", "test-operator")
             .stdout(Stdio::piped())
@@ -36,18 +45,20 @@ impl Console {
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let mut console = Self {
-            child,
-            workspace,
-            host: String::new(),
-        };
-        console.host = line
+        let host = line
             .trim()
             .strip_prefix("http://")
             .expect("console URL")
             .trim_end_matches('/')
             .into();
-        console
+        (child, host)
+    }
+
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        self.child.wait().unwrap();
+        std::fs::remove_file(self.workspace.join(".console.lock")).unwrap();
+        (self.child, self.host) = Self::spawn(&self.workspace);
     }
 
     fn connect(&self) -> TcpStream {
@@ -142,7 +153,7 @@ fn authorized_start_and_control_retry() {
     let (status, preview) = console.post(
         "/api/previews",
         json!({
-            "scenario_id":"local", "environment_id":"loopback", "seed":"9007199254740993",
+            "scenario_id":"local", "profile_source":"scenario", "environment_id":"loopback", "seed":"9007199254740993",
             "target_pps":10, "active_secs":3, "wall_secs":6, "max_attempts":50
         }),
     );
@@ -226,19 +237,51 @@ fn authorized_start_and_control_retry() {
 #[test]
 fn presets_are_persisted_and_readable_by_viewers() {
     let console = Console::open();
-    let draft = json!({"scenario_id":"local","environment_id":"loopback","seed":"42","weights":{},"target_pps":20,"active_secs":2,"wall_secs":4,"max_attempts":40});
+    let draft = json!({"scenario_id":"local","profile_source":"scenario","environment_id":"loopback","seed":"42","weights":{"dns":7},"target_pps":20,"active_secs":2,"wall_secs":4,"max_attempts":40});
     let (status, saved) = console.post(
         "/api/presets",
         json!({"preset_id":"preset-a","name":"Preset A","draft":draft.clone()}),
     );
     assert_eq!(status, 200, "{saved}");
     assert_eq!(saved["revision"], 1);
+    let path = console.workspace.join("presets/preset-a.json");
+    let persisted: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(persisted["draft"]["profile_source"], "scenario");
+    for (file, mut preset, source) in [
+        (path, persisted.clone(), "scenario"),
+        (
+            console.workspace.join("presets/preset-b.json"),
+            persisted,
+            "custom",
+        ),
+    ] {
+        if source == "custom" {
+            preset["preset_id"] = json!("preset-b");
+            preset["draft"] = packet_draft();
+        }
+        preset["draft"]
+            .as_object_mut()
+            .unwrap()
+            .remove("profile_source");
+        std::fs::write(&file, preset.to_string()).unwrap();
+    }
     let (status, catalog) = console.call("GET", "/api/catalog", "viewer", "", "");
     assert_eq!(status, 200, "{catalog}");
     assert_eq!(catalog["presets"][0]["preset_id"], "preset-a");
+    assert_eq!(catalog["presets"][1]["preset_id"], "preset-b");
     let (status, loaded) = console.call("GET", "/api/presets/preset-a", "viewer", "", "");
     assert_eq!(status, 200, "{loaded}");
-    assert_eq!(loaded["draft"]["target_pps"], 20);
+    assert_eq!(loaded["draft"], draft);
+    let (status, preview) = console.post("/api/previews", loaded["draft"].clone());
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["profiles"][0]["weight"], 7);
+    let (status, loaded) = console.call("GET", "/api/presets/preset-b", "viewer", "", "");
+    assert_eq!(status, 200, "{loaded}");
+    assert_eq!(loaded["draft"]["profile_source"], "custom");
+    let (status, preview) = console.post("/api/previews", loaded["draft"].clone());
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["profiles"][0]["planned"], 86_400);
+    assert_eq!(preview["profiles"][1]["planned"], 57_600);
     let (status, duplicate) = console.post(
         "/api/presets",
         json!({"preset_id":"preset-a","name":"Changed","draft":draft}),
@@ -248,7 +291,7 @@ fn presets_are_persisted_and_readable_by_viewers() {
 
 fn packet_draft() -> Value {
     json!({
-        "scenario_id":"local", "environment_id":"loopback", "seed":"42",
+        "scenario_id":"local", "profile_source":"custom", "environment_id":"loopback", "seed":"42",
         "target_pps":4800, "active_secs":30, "wall_secs":60, "max_attempts":1000000,
         "packet_profiles":[
             {"share":60,"message":{"protocol":"dns","template":"protocol_error_response",
@@ -257,6 +300,86 @@ fn packet_draft() -> Value {
                 "destination_port":15302,"payload_size":32}}
         ]
     })
+}
+
+#[test]
+fn draft_endpoints_reject_missing_unknown_and_conflicting_profile_sources() {
+    let console = Console::open();
+    for (field, value, error) in [
+        ("profile_source", None, "profile_source_required"),
+        (
+            "profile_source",
+            Some(json!("other")),
+            "profile_source_must_be_scenario_or_custom",
+        ),
+        (
+            "profile_source",
+            Some(Value::Null),
+            "profile_source_must_be_scenario_or_custom",
+        ),
+        (
+            "profile_source",
+            Some(json!({"custom":null})),
+            "profile_source_must_be_scenario_or_custom",
+        ),
+        (
+            "packet_profiles",
+            None,
+            "custom_profile_source_requires_packet_profiles",
+        ),
+        (
+            "packet_profiles",
+            Some(json!([])),
+            "custom_profile_source_requires_packet_profiles",
+        ),
+        (
+            "profile_source",
+            Some(json!("scenario")),
+            "scenario_profile_source_disallows_packet_profiles",
+        ),
+        (
+            "weights",
+            Some(json!({"dns":1})),
+            "custom_profile_source_disallows_weights",
+        ),
+        (
+            "scenario_id",
+            Some(json!("offline")),
+            "custom_profile_source_requires_local_scenario",
+        ),
+    ] {
+        let mut draft = packet_draft();
+        if let Some(value) = value {
+            draft[field] = value;
+        } else {
+            draft.as_object_mut().unwrap().remove(field);
+        }
+        for (path, body) in [
+            ("/api/previews", draft.clone()),
+            (
+                "/api/presets",
+                json!({"preset_id":"invalid","name":"Invalid","draft":draft}),
+            ),
+            (
+                "/api/offline-validations",
+                json!({"request_id":"invalid","draft":draft}),
+            ),
+        ] {
+            assert_eq!(
+                console.post(path, body),
+                (400, json!({"error":error})),
+                "{path}"
+            );
+        }
+    }
+    assert_eq!(
+        console.call("GET", "/api/runs", "viewer", "", "").1["runs"],
+        json!([])
+    );
+    assert_eq!(
+        console.call("GET", "/api/catalog", "viewer", "", "").1["presets"],
+        json!([])
+    );
 }
 
 #[test]
@@ -310,7 +433,20 @@ fn packet_profiles_forecast_and_validate_received_datagrams() {
 
 #[test]
 fn offline_rejection_is_saved_and_cannot_be_started() {
-    let console = Console::open();
+    let mut console = Console::open();
+    let mut scenario = packet_draft();
+    scenario["profile_source"] = json!("scenario");
+    scenario["packet_profiles"] = json!([]);
+    assert_eq!(
+        console.post(
+            "/api/offline-validations",
+            json!({"request_id":"scenario","draft":scenario})
+        ),
+        (
+            400,
+            json!({"error":"offline_validation_requires_custom_offline_sample"})
+        ),
+    );
     let mut draft = packet_draft();
     draft["packet_profiles"][0]["message"]["template"] = json!("offline_invalid_sample");
     draft["packet_profiles"][0]["share"] = json!(0);
@@ -327,6 +463,10 @@ fn offline_rejection_is_saved_and_cannot_be_started() {
     assert_eq!(sample["received"], 1);
     assert_eq!(sample["expected"], "Rejected");
     assert_eq!(sample["actual"], sample["expected"]);
+    assert_eq!(
+        sample["reason"],
+        "The DNS header ends before the required fields."
+    );
     assert_eq!(run["offline_results"][1]["actual"], "Accepted");
     assert_eq!(
         console.post("/api/offline-validations", request).1["run_id"],
@@ -351,5 +491,10 @@ fn offline_rejection_is_saved_and_cannot_be_started() {
     )
     .unwrap();
     assert_eq!(manifest["offline_results"], run["offline_results"]);
+    console.restart();
+    let (status, history) = console.call("GET", &format!("/api/runs/{id}"), "viewer", "", "");
+    assert_eq!(status, 200, "{history}");
+    assert_eq!(history["offline_results"], run["offline_results"]);
+    assert_eq!(history["sample"]["sent"], 0);
     assert!(console.call("GET", "/api/runs", "viewer", "", "").1["active_run_id"].is_null());
 }
