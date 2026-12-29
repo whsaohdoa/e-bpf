@@ -55,6 +55,7 @@
 
 ### Docs
 
+- 收录 Traffic Console Figma 工程基线及多协议配置、离线样本校验和运行详情原型，见[原型验收](docs/design/traffic-console/README.md#原型验收)（本 PR）。
 - 新增 E11 实验控制台设计与分阶段实现计划，明确受管实验边界和验收路径（#71）。
 - 登记 E11 开发期造流器 ADR-0018 提议与 GT-01…12 验收矩阵，见 verification/TEST-PLAN.md §5.8（#53）。
 - 正式采纳 ADR-0018 开发期造流与离线对账决策（#55）。
