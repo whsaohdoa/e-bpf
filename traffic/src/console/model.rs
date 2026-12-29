@@ -1,4 +1,8 @@
+use std::{fmt, io};
+
 use serde::{Deserialize, Serialize};
+
+use super::packet::{PacketProfile, SampleResult, Template};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Limits {
@@ -35,15 +39,83 @@ impl Default for Limits {
 #[serde(deny_unknown_fields)]
 pub struct Draft {
     pub scenario_id: String,
+    pub profile_source: ProfileSource,
     pub environment_id: Option<String>,
     #[serde(default, with = "optional_decimal")]
     pub seed: Option<u64>,
     #[serde(default)]
     pub weights: std::collections::BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packet_profiles: Vec<PacketProfile>,
     pub target_pps: Option<u64>,
     pub active_secs: u64,
     pub wall_secs: u64,
     pub max_attempts: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum ProfileSource {
+    Scenario,
+    Custom,
+}
+
+impl TryFrom<String> for ProfileSource {
+    type Error = &'static str;
+
+    fn try_from(source: String) -> Result<Self, Self::Error> {
+        match source.as_str() {
+            "scenario" => Ok(Self::Scenario),
+            "custom" => Ok(Self::Custom),
+            _ => Err("profile_source_must_be_scenario_or_custom"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ProfileSourceError(pub(crate) &'static str);
+
+impl fmt::Display for ProfileSourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ProfileSourceError {}
+
+impl From<ProfileSourceError> for io::Error {
+    fn from(error: ProfileSourceError) -> Self {
+        Self::new(io::ErrorKind::InvalidInput, error)
+    }
+}
+
+impl Draft {
+    pub(crate) fn validate_profile_source(&self) -> Result<(), ProfileSourceError> {
+        let error = match self.profile_source {
+            ProfileSource::Scenario if !self.packet_profiles.is_empty() => {
+                "scenario_profile_source_disallows_packet_profiles"
+            }
+            ProfileSource::Custom if self.packet_profiles.is_empty() => {
+                "custom_profile_source_requires_packet_profiles"
+            }
+            ProfileSource::Custom if !self.weights.is_empty() => {
+                "custom_profile_source_disallows_weights"
+            }
+            ProfileSource::Custom if self.scenario_id != "local" => {
+                "custom_profile_source_requires_local_scenario"
+            }
+            _ => return Ok(()),
+        };
+        Err(ProfileSourceError(error))
+    }
+
+    pub(crate) fn offline_sample(&self) -> bool {
+        self.profile_source == ProfileSource::Custom
+            && self
+                .packet_profiles
+                .iter()
+                .any(|profile| profile.message.template() == Template::OfflineInvalidSample)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -78,6 +150,8 @@ pub struct ProfileForecast {
     pub weight: u32,
     pub planned: u64,
     pub share: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet: Option<PacketProfile>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -85,6 +159,8 @@ pub struct ScenarioDescriptor {
     pub scenario_id: String,
     pub source: String,
     pub size_bytes: u64,
+    pub profile_count: Option<usize>,
+    pub target_pps: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -167,4 +243,6 @@ pub struct RunSnapshot {
     pub preview: Preview,
     pub scenario_toml: String,
     pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline_results: Vec<SampleResult>,
 }

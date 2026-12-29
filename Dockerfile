@@ -114,6 +114,7 @@ RUN printf '%s\n' \
         pkg-config \
         libssl-dev \
         git \
+        openssh-client \
         curl \
         clang-${LLVM_VERSION} \
         llvm-${LLVM_VERSION} \
@@ -155,7 +156,8 @@ RUN case "$(dpkg --print-architecture)" in \
         -o /tmp/rustup-init \
     && chmod +x /tmp/rustup-init \
     && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain stable \
-    && rustup toolchain install nightly --profile minimal --component rust-src \
+    && rustup component add --toolchain stable rustfmt clippy \
+    && rustup toolchain install nightly --profile minimal --component rust-src --component rustfmt --component clippy \
     && rustup default stable \
     && rm -f /tmp/rustup-init
 

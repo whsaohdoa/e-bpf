@@ -1,5 +1,12 @@
 # 变更记录
 
+## 多协议配置与结果查看原型
+
+- 为 Overview 的草稿摘要加上 `Edit configuration`，并串联配置、添加 Profile 和预览。
+- 新增 DNS 与 UDP 配置示例、字段错误、协议错误响应及离线异常样本校验。用独立提示展示预期拒绝和预览成功。
+- 连通 `Recent runs` 与 `Run detail`。把是否收到、校验结果及是否符合预期分列展示。
+- 通过 Figma MCP 核对三条新路径及既有运行控制连线。入口和预期结果见[原型验收](../README.md#原型验收)。
+
 ## 2026-12-29 · Figma 工程基线
 
 文件从 `Untitled` 更名为 `Traffic Console`，保留在团队项目 `Team folder`。版本可在正式文件的版本历史中定位。[Traffic Console Figma 文件](https://www.figma.com/design/5Bv9P6vn0N3KGbAoCPhk1w/Traffic-Console)

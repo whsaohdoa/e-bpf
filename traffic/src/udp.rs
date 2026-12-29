@@ -7,9 +7,10 @@ use std::{
 };
 
 use crate::{
+    console::{model::ProfileForecast, packet::Message},
     frame::Tuple,
     model::{Flow, Ports},
-    stats::{Backend, Run},
+    stats::{Backend, ProfileValidation, Run},
 };
 
 pub(crate) struct Local<'a> {
@@ -17,6 +18,12 @@ pub(crate) struct Local<'a> {
     sinks: HashMap<SocketAddr, UdpSocket>,
     flows: Vec<&'a Flow>,
     seed: u64,
+    validation: Option<ValidationReceiver<'a>>,
+}
+
+struct ValidationReceiver<'a> {
+    by_pair: HashMap<(SocketAddr, SocketAddr), usize>,
+    messages: Vec<(&'a Message, ProfileValidation)>,
 }
 fn bind(addresses: BTreeSet<SocketAddr>) -> io::Result<HashMap<SocketAddr, UdpSocket>> {
     addresses
@@ -61,7 +68,28 @@ impl<'a> Local<'a> {
             sources: bind(sources)?,
             sinks: bind(sinks)?,
             seed: run.scenario.seed,
+            validation: None,
         })
+    }
+
+    pub(crate) fn with_validation(mut self, profiles: &'a [ProfileForecast]) -> Self {
+        if profiles.iter().all(|profile| profile.packet.is_some()) {
+            let mut by_pair = HashMap::new();
+            let mut messages = Vec::new();
+            for (index, (flow, profile)) in self.flows.iter().zip(profiles).enumerate() {
+                let message = &profile.packet.as_ref().expect("packet profile").message;
+                by_pair.insert(
+                    (
+                        SocketAddr::new(flow.ip.src.0, flow.ports.sport.0),
+                        SocketAddr::new(flow.ip.dst.0, flow.ports.dport.0),
+                    ),
+                    index,
+                );
+                messages.push((message, ProfileValidation::default()));
+            }
+            self.validation = Some(ValidationReceiver { by_pair, messages });
+        }
+        self
     }
 }
 impl Backend for Local<'_> {
@@ -74,7 +102,11 @@ impl Backend for Local<'_> {
             .sources
             .get(&SocketAddr::new(t.src, t.sport))
             .ok_or_else(|| io::Error::other("no local sender"))?;
-        let data = self.flows[id].payload.bytes(n, self.seed);
+        let data = if let Some(validation) = &self.validation {
+            validation.messages[id].0.bytes(n, self.seed)
+        } else {
+            self.flows[id].payload.bytes(n, self.seed)
+        };
         if socket.send_to(&data, addr)? != data.len() {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -83,10 +115,20 @@ impl Backend for Local<'_> {
     fn drain(&mut self) -> io::Result<u64> {
         let mut received = 0;
         let mut bytes = [0; 1500];
-        for socket in self.sinks.values() {
+        for (destination, socket) in &self.sinks {
             for _ in 0..1024 {
                 match socket.recv_from(&mut bytes) {
-                    Ok((_, peer)) if self.sources.contains_key(&peer) => received += 1,
+                    Ok((size, peer)) if self.sources.contains_key(&peer) => {
+                        if let Some(validation) = &mut self.validation {
+                            let Some(&id) = validation.by_pair.get(&(peer, *destination)) else {
+                                continue;
+                            };
+                            let (message, counts) = &mut validation.messages[id];
+                            counts.received += 1;
+                            counts.rejected += u64::from(message.validate(&bytes[..size]).is_err());
+                        }
+                        received += 1;
+                    }
                     Ok(_) => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e),
@@ -94,6 +136,12 @@ impl Backend for Local<'_> {
             }
         }
         Ok(received)
+    }
+
+    fn profile_validation(&self, id: usize) -> Option<ProfileValidation> {
+        self.validation
+            .as_ref()
+            .map(|validation| validation.messages[id].1)
     }
 }
 pub fn send(run: Run<'_>, stdin: bool, out: impl Write) -> io::Result<()> {

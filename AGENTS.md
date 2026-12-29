@@ -74,6 +74,12 @@ cargo xtask soak --minutes N             # 占位，未实现
 - **panic handler**：`probe-ebpf` 的 `#[cfg(all(not(test), target_arch = "bpf"))]` 不能删（否则宿主 `cargo check` 报 E0152，见 `CONTRIBUTING.md`）。
 - **对象嵌入**：`probe/build.rs` 嵌套构建 `probe-ebpf` 并嵌入二进制；改 `probe-common`/`probe-ebpf` 必须重新 `cargo build`；覆盖率用 `PROBE_EBPF_PREBUILT` 逃生口，指向 `cargo xtask bpf` 的契约产物 `target/bpfel-unknown-none/debug/probe`（`target/*/build/probe-*/out/probe` 只是 build script 的副作用，不是契约路径，不要依赖它）。
 
+### 4.1 页面先设计再实现
+
+- 仓库内每个新增页面，以及实质改变现有页面布局或交互流程的改动，都必须先完成可评审的 Figma 设计稿，再开始实现。已有画板覆盖本次需求时可直接沿用。
+- 所有页面统一遵循[仓库级界面风格基准](docs/design/ui-style-guide.md)。设计和实现都应优先复用已有组件与样式约定。
+- 交付时附对应 Figma 画板链接。实现页面后用浏览器核对关键布局和状态，并在 PR 说明与设计稿的差异。
+
 ## 5. 可展示页面的国际化
 
 - 所有面向用户的页面、控制台和本地 SPA 都提供英语 `en` 与简体中文 `zh-CN` 的基本支持，并按可扩展多语言的方式实现。

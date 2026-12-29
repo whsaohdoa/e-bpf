@@ -19,6 +19,7 @@
 | `docs/Control-Agent-API-v2.md` | agent ↔ 控制面线协议、配置文档、错误码 | 契约的唯一来源 | proto 字段/语义变更 | 不与 `agent/proto/control.proto` 双向漂移 |
 | `CONTRIBUTING.md` | 构建、容器、测试分层、门禁、e2e | 命令的唯一来源 | 命令、门禁、环境变更 | 不写架构与状态 |
 | [AGENTS.md](../AGENTS.md) | 通用约束与文档索引（§1–§7）、Codex 运行时约定（§8） | agent/新人的入口与红线 | 约束变化 | 不复制命令细节、不写 git 事实 |
+| [界面风格基准](design/ui-style-guide.md) | 仓库内所有页面 | 共用视觉规范、组件样式与 Figma 参考 | 共用风格变化 | 各页面功能契约留在对应设计文档 |
 | `README.md` | 外部用法、架构、ABI/map/CSV、产品级限制 | 产品面的唯一来源 | 行为、ABI、CSV 变更 | 不写内部计划与进度 |
 | `control-center/README.md` | 控制面边界、部署、数据库、已有/还没有 | 控制面现状的权威（“不假装完成”） | 控制面行为变化 | 不写 Rust 侧状态、不写计划排期 |
 | `control-center/docs/plan-control-plane-impl.md` | M0–M4 切片、T0.1–T4.2、勘误 | 控制面实施计划与验收门 | 任务口径、门禁命令变更 | 不加状态列、不写当前里程碑 |

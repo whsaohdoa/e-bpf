@@ -42,6 +42,7 @@
 
 ### Changed
 
+- Traffic Console 支持编辑 DNS 与 UDP Profile、按占比预览包数、校验本地离线样本并在运行详情中查看逐 Profile 证据。草稿必须显式指定 `profile_source` 为 `scenario` 或 `custom`。`scenario` 可指定场景权重，`custom` 必须提供至少一个自定义 Profile 且权重为空。离线异常样本须来自 `custom`。旧预设在读取时补齐来源，见[控制台 HTTP 验收测试](traffic/tests/console_http.rs)（#76）。
 - `control-center/scripts/e10-check.sh` / `e10-faildump.sh` 与 `.github/workflows/e10.yml` 更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`（同步 `out/ci/chain/`、`CHAIN_FRAMES_DIR` / `CHAIN_EVIDENCE_ROOT`、artifact `chain-evidence-*`、并发组 `chain-*`）；`chain-check.sh` 新增 step 7 查询 API 对账（summary/windows/samples/timeseries/topn + 3 个负向，PG 作 oracle）并由 L3 覆盖（本 PR）。
 - 评审规则从“需要 GitHub approve”降为“≥1 条实质评审 + 自检清单逐条勾”，`reviewDecision` 允许为空（本 PR，理由见 `docs/PROCESS.md` §4）。
 - PR 大小门定为 `additions ≤ 400` 且 `changedFiles ≤ 20`，超出需写拆分理由（本 PR，依据 #3/#5/#6 的体量）。
@@ -59,6 +60,9 @@
 
 - 将所有可展示页面的国际化基线固定为英语与简体中文基本支持，并保留新增语言的资源注册扩展路径。（#77）
 
+- 新增适用于仓库所有页面的 UI 风格基准，并要求页面实现前先完成 Figma 设计（#74）。
+
+- 收录 Traffic Console Figma 工程基线及多协议配置、离线样本校验和运行详情原型，见[原型验收](docs/design/traffic-console/README.md#原型验收)（#75）。
 - 新增 E11 实验控制台设计与分阶段实现计划，明确受管实验边界和验收路径（#71）。
 - 登记 E11 开发期造流器 ADR-0018 提议与 GT-01…12 验收矩阵，见 verification/TEST-PLAN.md §5.8（#53）。
 - 正式采纳 ADR-0018 开发期造流与离线对账决策（#55）。
