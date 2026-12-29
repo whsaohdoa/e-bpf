@@ -286,7 +286,7 @@ L2 共 26 条，含 P-01..P-18、3 条渲染与 schema 守卫、2 条配置与 f
 | E-06 | `small-maps` 特性构建（AGG=1024）+ 1100 个不同 key | `agg_overflow>0`、已接受 key 的 count 守恒、无丢包 | A13 新增 |
 | E-07 | 双端并发 `--append`（veth 两端各一 probe） | 一份 CSV 两种 iface、行数守恒、无交错损坏 | A8 |
 | E-08 | 规则拦截（E6-a PR2）：bootstrap `generation=0` attach 后 `apply_config(gen=1, 1 条 priority=1/ACTION_BLOCK/dst_ports=[8080])`；`case_e08_rule_block`（`probe/tests/e2e.rs`），`cargo xtask e2e --case e08` | (a) 发往 8080 的帧在接收端 0 包；(b) 聚合 CSV 出现 `action=block, rule_id=1, count=N` 行；(c) 未命中流量仍 `action=pass, rule_id=0`；(d) `STATS[CONFIG_MISSING]` 不增长 | A10 |
-| E-09 | `case_e09_rule_hot_update`，独立 veth 同一 UDP 流，调用 `apply_config` 使 generation 从 1 到 2 | 未 tick 时 apply 已写旧窗 partial 与样本，新窗完整，block/1 → pass/0 各 10 包，旧行不变，配置缺失与迟到均为 0，退出无重复 | A10 |
+| E-09 | `case_e09_rule_hot_update`，独立 veth 同一 UDP 流，持续发包并调用 `apply_config` 做 generation 1→2→3；包含 generation 1 的幂等重试与 generation 1→3 同槽冲突 | 失败重试先回读 `CONFIG` 再确认实际代号；同槽更新不写 `RULES`；两次切换各自 flush 旧行/样本，三代聚合为 block/1→pass/0→block/1，`packets_total`、样本数、配置异常与迟到计数对账，无重复 | A10 |
 
 ### 5.5 L4 长稳 / 性能 / 抖动（5 条，nightly）
 

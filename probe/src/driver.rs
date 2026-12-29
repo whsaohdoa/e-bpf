@@ -221,6 +221,21 @@ impl Probe {
             "{} rules exceed the limit of {MAX_RULES}",
             rules.len()
         );
+        ensure!(
+            requested.version == CONFIG_VERSION,
+            "apply_config needs CONFIG version {CONFIG_VERSION}, got {}",
+            requested.version
+        );
+        ensure!(
+            requested.window_ns > 0,
+            "apply_config needs a non-zero window_ns"
+        );
+
+        // Read the single publication point before touching RULES.  This makes
+        // the slot check race-free with respect to this handle and lets a retry
+        // distinguish a failure before CONFIG from a CONFIG write whose
+        // read-back failed.
+        let active = read_config(&mut self.ebpf)?;
 
         let mut table = RuleTable {
             generation: requested.config_generation,
@@ -228,6 +243,40 @@ impl Probe {
             rules: [RuleEntry::default(); RULE_CAP],
         };
         table.rules[..rules.len()].copy_from_slice(rules);
+
+        if active.config_generation == requested.config_generation {
+            let published = read_rules(&mut self.ebpf, requested.config_generation & 1)?;
+            ensure!(
+                same_config(&active, &requested),
+                "CONFIG already publishes generation {} with different fields",
+                requested.config_generation
+            );
+            ensure!(
+                same_table(&published, &table),
+                "CONFIG already publishes generation {} but RULES differs",
+                requested.config_generation
+            );
+            // A previous call may have written CONFIG and failed while reading
+            // it back.  Adopt the observed configuration before flushing any
+            // packets that arrived after that publication.
+            self.session.set_config(active);
+            self.session.flush_pending()?;
+            return Ok(active);
+        }
+
+        ensure!(
+            is_new_generation(active.config_generation, requested.config_generation),
+            "requested generation {} is older than active {}",
+            requested.config_generation,
+            active.config_generation
+        );
+        ensure!(
+            active.config_generation == 0
+                || (active.config_generation & 1) != (requested.config_generation & 1),
+            "RULES slot {} is still active for generation {}",
+            requested.config_generation & 1,
+            active.config_generation
+        );
 
         configure_rules(&mut self.ebpf, &table)?;
         self.session.flush_pending()?;
@@ -310,27 +359,16 @@ impl TimeSource for FrozenNow {
 fn configure(ebpf: &mut Ebpf, requested: &ProbeConfig) -> Result<ProbeConfig> {
     // Borrow the map instead of taking it: the program is loaded after this
     // point and needs every map to still be owned by `ebpf`.
-    let map = ebpf.map_mut("CONFIG").context("map 'CONFIG' not found")?;
-    let mut config: Array<&mut MapData, ProbeConfig> =
-        Array::try_from(map).context("open array CONFIG")?;
-    config.set(0, requested, 0).context("write CONFIG map")?;
-    let readback = config.get(&0, 0).context("read back CONFIG map")?;
+    {
+        let map = ebpf.map_mut("CONFIG").context("map 'CONFIG' not found")?;
+        let mut config: Array<&mut MapData, ProbeConfig> =
+            Array::try_from(map).context("open array CONFIG")?;
+        config.set(0, requested, 0).context("write CONFIG map")?;
+    }
+    let readback = read_config(ebpf)?;
 
     ensure!(
-        readback.version == CONFIG_VERSION,
-        "CONFIG read-back has version={} but the data path requires {CONFIG_VERSION}",
-        readback.version
-    );
-    ensure!(
-        readback.window_ns > 0,
-        "CONFIG read-back has window_ns=0: the data path would fall back to the kernel default"
-    );
-    ensure!(
-        readback.window_ns == requested.window_ns
-            && readback.grace_ns == requested.grace_ns
-            && readback.ipv4_prefix_len == requested.ipv4_prefix_len
-            && readback.ipv6_prefix_len == requested.ipv6_prefix_len
-            && readback.config_generation == requested.config_generation,
+        same_config(&readback, requested),
         "CONFIG read-back ({readback:?}) differs from the requested config ({requested:?})"
     );
 
@@ -344,6 +382,54 @@ fn configure(ebpf: &mut Ebpf, requested: &ProbeConfig) -> Result<ProbeConfig> {
         readback.default_action
     );
     Ok(readback)
+}
+
+/// Reads the publication point and rejects values that would make userspace
+/// disagree with the data path's fallback semantics.
+fn read_config(ebpf: &mut Ebpf) -> Result<ProbeConfig> {
+    let map = ebpf.map_mut("CONFIG").context("map 'CONFIG' not found")?;
+    let config: Array<&mut MapData, ProbeConfig> =
+        Array::try_from(map).context("open array CONFIG")?;
+    let readback = config.get(&0, 0).context("read CONFIG map")?;
+    ensure!(
+        readback.version == CONFIG_VERSION,
+        "CONFIG read-back has version={} but the data path requires {CONFIG_VERSION}",
+        readback.version
+    );
+    ensure!(
+        readback.window_ns > 0,
+        "CONFIG read-back has window_ns=0: the data path would fall back to the kernel default"
+    );
+    Ok(readback)
+}
+
+fn same_config(left: &ProbeConfig, right: &ProbeConfig) -> bool {
+    left.version == right.version
+        && left.config_generation == right.config_generation
+        && left.window_ns == right.window_ns
+        && left.grace_ns == right.grace_ns
+        && left.ipv4_prefix_len == right.ipv4_prefix_len
+        && left.ipv6_prefix_len == right.ipv6_prefix_len
+        && left.default_action == right.default_action
+        && left.pad == right.pad
+}
+
+fn is_new_generation(active: u32, requested: u32) -> bool {
+    if active == 0 || active == u32::MAX {
+        requested == 1
+    } else {
+        requested > active
+    }
+}
+
+fn same_table(left: &RuleTable, right: &RuleTable) -> bool {
+    left.generation == right.generation && left.count == right.count && left.rules == right.rules
+}
+
+fn read_rules(ebpf: &mut Ebpf, slot: u32) -> Result<RuleTable> {
+    let map = ebpf.map_mut("RULES").context("map 'RULES' not found")?;
+    let rules: Array<&mut MapData, RuleTable> = Array::try_from(map).context("open array RULES")?;
+    rules.get(&slot, 0).context("read RULES map")
 }
 
 /// Writes one double-buffered rule table and reads it back field by field.
@@ -542,5 +628,44 @@ mod tests {
     #[test]
     fn frozen_now_reports_the_given_timestamp() {
         assert_eq!(FrozenNow(42).mono_ns().unwrap(), 42);
+    }
+
+    #[test]
+    fn generation_successor_skips_zero_and_wraps_to_one() {
+        assert!(is_new_generation(0, 1));
+        assert!(is_new_generation(1, 2));
+        assert!(is_new_generation(u32::MAX, 1));
+    }
+
+    #[test]
+    fn same_slot_is_active_at_wrap_and_must_be_rejected() {
+        let active = u32::MAX;
+        let requested = 1;
+        assert_eq!(active & 1, requested & 1);
+        assert_ne!(active, 0);
+        assert!(is_new_generation(active, requested));
+        assert!(!is_new_generation(7, 3));
+        assert!(is_new_generation(1, 3));
+    }
+
+    #[test]
+    fn same_config_and_table_are_idempotent_for_a_readback_retry() {
+        let config = ProbeConfig {
+            version: CONFIG_VERSION,
+            config_generation: 7,
+            window_ns: 1_000,
+            grace_ns: 500,
+            ipv4_prefix_len: 24,
+            ipv6_prefix_len: 64,
+            default_action: 0,
+            pad: [0; 5],
+        };
+        assert!(same_config(&config, &config));
+        let table = RuleTable {
+            generation: 7,
+            count: 0,
+            rules: [RuleEntry::default(); RULE_CAP],
+        };
+        assert!(same_table(&table, &table));
     }
 }

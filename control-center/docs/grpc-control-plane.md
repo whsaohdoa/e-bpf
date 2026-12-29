@@ -606,7 +606,9 @@ publish(groupId, ConfigDocument doc, String publishedBy):
 | rule_index | 必须 == 下标+1 | `config.invalid_document` |
 | rule_id | `^[a-z0-9][a-z0-9._-]{0,31}$`，文档内唯一 | `config.invalid_document` |
 | priority | 1–1000，文档内唯一 | `config.invalid_document` |
-| dst_ports | 每项 1–65535，空 = 不限 | `config.invalid_document` |
+| match.family / match.protocol | 只能是契约中的 ANY/IPv4/IPv6 与 ANY/ICMP/TCP/UDP/ICMPV6 | `config.invalid_document` |
+| src_prefix / dst_addr | `src_prefix` 是合法 CIDR；`dst_addr` 是不带 `/` 的单地址。显式地址族彼此一致，并与非 ANY 的 family 一致 | `config.invalid_document` |
+| dst_ports | 最多 8 项，每项 1–65535，空 = 不限；ICMP/ICMPV6 不得携带端口 | `config.invalid_document` |
 
 **测试向量是控制面的义务**（契约 §6.4）：`ProtoVectorTest` 必须断言
 

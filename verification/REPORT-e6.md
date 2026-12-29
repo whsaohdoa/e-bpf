@@ -85,3 +85,11 @@ MODE=new PROBE_NEW="$PWD/target/release/probe" PPS=100000 DUR=5 PAYLOAD=64 RUN_T
 ```
 
 运行期间另开终端用 `bpftool net show dev perf0` 获取程序 ID，`bpftool prog show id <id>` 与 `bpftool map show id <map_id>` 核对资源。现场数据在 `target/e2e/` 和指定的 `PERF_DIR` 中，不入库。回退字节序修复会恢复旧哈希，使小端平台上的业务 A/B 复算再次失败。
+
+## 6. 本轮 E6-a 发布加固复验
+
+驱动在写 `RULES` 前回读 `CONFIG`，用当前生效的 `config_generation` 判断目标槽。首次发布只接受代号 1，旧代号拒绝，同槽更新在写表前拒绝，`u32::MAX → 1` 的回绕也因目标槽仍由旧代号激活而拒绝。若一次调用已经写成功 `CONFIG` 但回读失败，重试先回读 `CONFIG`，再比较目标 `RuleTable` 和全部 `ProbeConfig` 字段。两者一致时按幂等成功接管实际代号，否则不写活动槽。写 `RULES` 或 `CONFIG` 前失败都保留原代号，Agent 下一次轮询可用同一代号重试。
+
+E-09 扩展后在 aya-dev 真机通过。generation 1 的同代号重试成功且未改写活动槽，generation 1→3 的同槽发布失败并保持 generation 1，随后 generation 1→2→3 连续切换成功。持续 UDP 流共 30 个包，聚合与样本各 3 行，判决顺序为 `block/1`、`pass/0`、`block/1`，`config_missing`、`agg_overflow`、`sample_failed`、畸形和迟到计数均为 0。
+
+快速复用槽位时，XDP 报文先读取 `CONFIG.config_generation`，按 `generation & 1` 取槽，再检查 `RuleTable.generation` 相等后才执行首命中规则比较。用户态始终先写完整表并回读，再翻转 `CONFIG`，因此在途报文只能看到翻转前的完整表或翻转后的完整表，不会读取用户态写入一半的规则。E-09 覆盖了顺序切换、同槽拒绝、幂等重试、实际收包、聚合和样本对账，未注入内核 map 写成功后人为制造的回读 I/O 故障。
