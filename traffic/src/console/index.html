@@ -188,7 +188,6 @@ pre { max-height: 16rem; margin: .5rem 0 0; overflow: auto; white-space: pre-wra
           <div class="fields divider">
             <label><span>Environment</span><select id="environment"><option value="loopback">loopback</option></select></label>
             <label><span>Packet limit</span><input id="attempts" type="number" min="1" value="1000000"></label>
-            <label id="legacy-weights" hidden><span>Scenario weights (JSON)</span><input id="weights" value="{}"></label>
           </div>
           <p id="limits"></p><p id="preset-state"></p><p id="preset-diff"></p>
           <div class="row divider">
@@ -270,7 +269,7 @@ const pageMeta = {
   pcap:['PCAP replay', 'Inspect a saved capture.']
 };
 let token = '', controller, lastId, run, activeRunId, preview, lastSeen;
-let writable = false, isolated = false, catalog, loadedPreset, legacy = false;
+let writable = false, isolated = false, catalog, loadedPreset;
 let session = 0, draftRevision = 0, pendingPreview, startRequest, offlineRequest, starting = false;
 let page = 'overview', selectedRun, samples = [], markers = [];
 const runs = new Map();
@@ -280,7 +279,7 @@ function newProfile(protocol, share, index = 0) {
     ? {protocol, template:'standard_message', query_name:'echo.example.test', record_type:'A', destination_port:5300 + index}
     : {protocol, source_port:40000 + Math.max(0, index - 1), destination_port:8080 + Math.max(0, index - 1), payload_size:32}};
 }
-let profiles = [newProfile('dns', 100)];
+let profiles = [newProfile('dns', 100)], scenarioWeights = {};
 
 function node(tag, value, css) {
   const element = document.createElement(tag);
@@ -352,7 +351,8 @@ async function request(path, data, signal) {
 function report(error) { text('message', 'Operation failed · ' + error.message.replaceAll('_', ' ')); }
 
 const scenarioName = id => id === 'local' ? 'local-loopback' : id === 'offline' ? 'offline-fixtures' : id;
-const customProfiles = () => el('scenario').value === 'local' && !legacy;
+const isLocalScenario = () => el('scenario').value === 'local';
+const customProfiles = () => isLocalScenario() && profiles.length > 0;
 const templateOf = message => message.template ?? 'standard_message';
 const isOffline = () => customProfiles() && profiles.some(p => templateOf(p.message) === offlineTemplate);
 const presetName = () => loadedPreset?.name ?? 'Current draft';
@@ -365,7 +365,7 @@ function draft() {
     scenario_id: el('scenario').value,
     environment_id: el('environment').value || null,
     seed: el('seed').value || null,
-    weights: customProfiles() ? {} : JSON.parse(el('weights').value),
+    weights: scenarioWeights,
     packet_profiles: customProfiles() ? profiles.map(({share,message}) => ({
       share:share ?? 0,
       message:templateOf(message) === offlineTemplate
@@ -381,30 +381,21 @@ function draft() {
 function renderPresetState() {
   if (!loadedPreset) { text('preset-state', ''); text('preset-diff', ''); return; }
   text('preset-state', loadedPreset.name + ' · Revision ' + loadedPreset.revision + ' · ' + loadedPreset.config_digest);
-  try {
-    const current = draft();
-    const saved = {packet_profiles:[], ...loadedPreset.draft};
-    const changed = Object.keys(current).filter(key => {
-      const left = saved[key], right = current[key];
-      if (key === 'weights') return Object.keys({...left, ...right}).some(name => left[name] !== right[name]);
-      return JSON.stringify(left) !== JSON.stringify(right);
-    });
-    text('preset-diff', changed.length ? 'Modified fields · ' + changed.join(', ').replaceAll('_',' ') : 'Saved settings match this draft.');
-  } catch {
-    text('preset-diff', 'Check scenario weights.');
-  }
+  const current = draft();
+  const saved = {packet_profiles:[], weights:{}, ...loadedPreset.draft};
+  const changed = Object.keys(current).filter(key => JSON.stringify(saved[key]) !== JSON.stringify(current[key]));
+  text('preset-diff', changed.length ? 'Modified fields · ' + changed.join(', ').replaceAll('_',' ') : 'Saved settings match this draft.');
 }
 function fillDraft(value) {
   el('scenario').value = value.scenario_id;
   el('environment').value = value.environment_id ?? '';
   el('seed').value = value.seed ?? '';
-  el('weights').value = JSON.stringify(value.weights ?? {});
+  scenarioWeights = value.weights ?? {};
   el('pps').value = value.target_pps ?? '';
   el('active').value = value.active_secs;
   el('wall').value = value.wall_secs;
   el('attempts').value = value.max_attempts;
-  legacy = !value.packet_profiles?.length;
-  profiles = legacy ? [newProfile('dns', 100)] : structuredClone(value.packet_profiles);
+  profiles = structuredClone(value.packet_profiles ?? []);
   renderProfiles();
   draftChanged();
 }
@@ -413,9 +404,21 @@ function renderPresetOptions(selected) {
     ...catalog.presets.map(item => new Option(item.name + ' · r' + item.revision, item.preset_id)));
   el('preset').value = selected;
 }
+function useLocalProfileDefaults() {
+  if (isLocalScenario() && profiles.length === 0) {
+    profiles = [newProfile('dns', 100)];
+    scenarioWeights = {};
+  }
+}
 async function loadPreset() {
   const id = el('preset').value, epoch = session, revision = draftRevision;
-  if (!id) { loadedPreset = null; draftChanged(); return; }
+  if (!id) {
+    loadedPreset = null;
+    useLocalProfileDefaults();
+    renderProfiles();
+    draftChanged();
+    return;
+  }
   try {
     const saved = await request('/api/presets/' + encodeURIComponent(id));
     if (session !== epoch || el('preset').value !== id) return;
@@ -484,16 +487,10 @@ function renderProfiles(openIndex) {
   const host = el('profiles');
   const open = Array.from(host.children, item => item.open);
   host.replaceChildren();
-  el('legacy-weights').hidden = customProfiles();
   el('add-profile').hidden = !customProfiles();
   el('add-profile').disabled = profiles.length >= (catalog?.max_packet_profiles ?? 16);
   if (!customProfiles()) {
     host.append(node('p', 'This draft uses packet profiles supplied by the scenario.'));
-    if (el('scenario').value === 'local') host.append(button('Use editable profiles', () => {
-      legacy = false;
-      renderProfiles(0);
-      draftChanged();
-    }));
     return;
   }
   profiles.forEach((profile, index) => {
@@ -579,12 +576,6 @@ function validateFields() {
       pairs.add(pair);
     });
     if (!isOffline() && shareTotal() !== 100) errors.set('share-total', 'Traffic shares must add up to 100%.');
-  } else {
-    try {
-      const weights = draft().weights;
-      if (!weights || typeof weights !== 'object' || Array.isArray(weights)
-        || Object.values(weights).some(weight => !Number.isInteger(weight) || weight < 1 || weight > 4294967295)) throw Error();
-    } catch { errors.set('weights', 'Enter a JSON object with positive integer weights.'); }
   }
   for (const control of el('draft').querySelectorAll('input, select')) {
     const message = errors.get(control.id) ?? '';
@@ -1040,8 +1031,8 @@ el('draft').addEventListener('input', event => {
   draftChanged();
 });
 el('scenario').onchange = () => {
-  legacy = false;
-  el('weights').value = '{}';
+  scenarioWeights = {};
+  useLocalProfileDefaults();
   el('environment').value = el('scenario').value === 'offline' ? '' : 'loopback';
   renderProfiles();
   draftChanged();
