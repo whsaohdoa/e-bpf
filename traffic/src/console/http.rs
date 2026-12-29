@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     manager::{ApiError, ApiResult, Manager},
@@ -200,7 +200,12 @@ impl Server {
             ("GET", ["", "api", "catalog"]) => manager.catalog(role),
             ("GET", ["", "api", "presets", id]) => manager.get_preset(id),
             ("GET", ["", "api", "runs"]) => Ok(manager.list()),
-            ("POST", ["", "api", "previews"]) => manager.preview(parse(body)?),
+            ("POST", ["", "api", "previews"]) => {
+                manager.preview(parse_draft_request(body, |value| value)?)
+            }
+            ("POST", ["", "api", "offline-validations"]) => {
+                manager.validate_offline(parse_draft_request(body, |value| &value["draft"])?)
+            }
             ("POST", ["", "api", "runs"]) => manager.start(parse(body)?),
             ("GET", ["", "api", "runs", id]) => manager.run(id),
             ("GET", ["", "api", "runs", id, "commands", command]) => manager.receipt(id, command),
@@ -223,7 +228,7 @@ impl Server {
                     value["preset_id"].as_str().unwrap_or_default().into(),
                     value["name"].as_str().unwrap_or_default().into(),
                     serde_json::from_value(value["draft"].clone())
-                        .map_err(|_| ApiError(400, "invalid_draft"))?,
+                        .map_err(|_| draft_json_error(&value["draft"], "invalid_draft"))?,
                 )
             }
             ("POST", ["", "api", "runs", id, "verifications"]) => {
@@ -269,14 +274,30 @@ impl Server {
 }
 
 fn page(out: &mut impl Write) -> io::Result<()> {
-    let page = include_str!("index.html");
+    let (head, body) = include_str!("index.html")
+        .split_once("</head>")
+        .expect("console page must have a head");
+    let locales = concat!(
+        "<script>\nconst consoleLocales = {\n",
+        "'en': ['English', ",
+        include_str!("locales/en.json"),
+        "],\n",
+        "'zh-CN': ['简体中文', ",
+        include_str!("locales/zh-CN.json"),
+        "]\n};\n",
+        include_str!("locales/i18n.js"),
+        "</script>\n"
+    );
     write!(
         out,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {}\r\n\r\n",
-        page.len(),
+        head.len() + locales.len() + "</head>".len() + body.len(),
         crate::web::CSP
     )?;
-    out.write_all(page.as_bytes())
+    for part in [head, locales, "</head>", body] {
+        out.write_all(part.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn single<'a>(request: &'a Request, name: &'a str) -> Result<Option<&'a str>, ApiError> {
@@ -348,6 +369,27 @@ fn read_body(reader: &mut BufReader<&mut TcpStream>, length: usize) -> Result<Ve
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
     serde_json::from_slice(body).map_err(|_| ApiError(400, "invalid_json"))
+}
+
+fn parse_draft_request<T: DeserializeOwned>(
+    body: &[u8],
+    draft: impl FnOnce(&Value) -> &Value,
+) -> Result<T, ApiError> {
+    parse(body).map_err(|error| match serde_json::from_slice::<Value>(body) {
+        Ok(value) => draft_json_error(draft(&value), error.1),
+        Err(_) => error,
+    })
+}
+
+fn draft_json_error(draft: &Value, fallback: &'static str) -> ApiError {
+    let error = match draft.as_object().map(|fields| fields.get("profile_source")) {
+        Some(None) => "profile_source_required",
+        Some(Some(source)) if !matches!(source.as_str(), Some("scenario" | "custom")) => {
+            "profile_source_must_be_scenario_or_custom"
+        }
+        _ => fallback,
+    };
+    ApiError(400, error)
 }
 
 fn json_response(out: &mut impl Write, result: ApiResult) -> io::Result<()> {

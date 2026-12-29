@@ -28,6 +28,10 @@ TRAFFIC_CONSOLE_OPERATOR_TOKEN=operator \
 
 Windows 宿主无法直接访问容器端口时，可使用 `traffic console-relay --port <container-port>` 配合 `traffic/scripts/console-forward.ps1`，转发器只连接 `127.0.0.1`，不改写 Host/Origin。
 
+控制台支持英语和简体中文。首次打开时按浏览器首选语言顺序匹配语言与文字体系，未匹配时使用英语。页面右上角的语言选择按浏览器来源保存。语言资源内嵌在本地页面中，缺失的译文逐键使用英语。
+
+新增语言时，以 [英语资源](src/console/locales/en.json) 为模板在 `src/console/locales/` 添加语言文件，并在 [HTTP 页面注册表](src/console/http.rs) 登记 BCP 47 标签、自称和资源路径。沿用语义键和 `{参数名}`。需要复数的译文按目标语言规则填写，并提供 `other`。`cargo test -p traffic --test console_http` 会检查该目录下各语言资源的键和参数。
+
 ## 场景与复现
 
 - TOML 必填 seed、rate_pps（1…1,000,000）与 1…256 个 profile。单发送线程，
