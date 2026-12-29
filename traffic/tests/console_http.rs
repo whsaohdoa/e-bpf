@@ -1,7 +1,9 @@
 use std::{
+    collections::BTreeSet,
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
@@ -106,6 +108,80 @@ impl Drop for Console {
 }
 
 #[test]
+fn console_translations_have_matching_keys_and_parameters() {
+    const ENGLISH: &str = include_str!("../src/console/locales/en.json");
+
+    fn parameters(text: &str) -> BTreeSet<&str> {
+        text.split('{')
+            .skip(1)
+            .map(|part| {
+                let (parameter, _) = part
+                    .split_once('}')
+                    .expect("unclosed translation parameter");
+                assert!(!parameter.is_empty());
+                assert!(
+                    parameter
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                );
+                parameter
+            })
+            .collect()
+    }
+
+    fn forms(message: &Value) -> Vec<&str> {
+        match message {
+            Value::String(text) => vec![text],
+            Value::Object(forms) => {
+                assert!(forms.contains_key("other"), "missing default plural form");
+                forms.values().map(|form| form.as_str().unwrap()).collect()
+            }
+            _ => panic!("invalid translation value"),
+        }
+    }
+
+    let english: Value = serde_json::from_str(ENGLISH).unwrap();
+    let english = english.as_object().unwrap();
+    let locales = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/console/locales");
+    for entry in fs::read_dir(locales).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let resource = fs::read_to_string(&path).unwrap();
+        let locale = path.file_stem().unwrap().to_str().unwrap();
+        assert!(
+            !resource.to_ascii_lowercase().contains("</script"),
+            "{locale}"
+        );
+        let translations: Value = serde_json::from_str(&resource).unwrap();
+        let translations = translations.as_object().unwrap();
+        assert_eq!(
+            english.keys().collect::<BTreeSet<_>>(),
+            translations.keys().collect(),
+            "{locale}"
+        );
+        for (key, source) in english {
+            let translation = &translations[key];
+            assert_eq!(
+                source.is_object(),
+                translation.is_object(),
+                "{locale}: {key}"
+            );
+            let expected = parameters(
+                source
+                    .as_str()
+                    .unwrap_or_else(|| source["other"].as_str().unwrap()),
+            );
+            for text in forms(translation) {
+                assert!(!text.trim().is_empty(), "{locale}: {key}");
+                assert_eq!(parameters(text), expected, "{locale}: {key}");
+            }
+        }
+    }
+}
+
+#[test]
 fn authorized_start_and_control_retry() {
     let console = Console::open();
     let mut page = String::new();
@@ -114,6 +190,12 @@ fn authorized_start_and_control_retry() {
     stream.read_to_string(&mut page).unwrap();
     assert!(page.contains("Content-Type: text/html"));
     assert!(page.contains("<title>Traffic Console</title>"));
+    assert!(page.contains("'en': ['English',"));
+    assert!(page.contains("'zh-CN': ['简体中文',"));
+    assert!(page.contains("离线样本预览"));
+    assert!(page.contains("connect-src 'self'"));
+    let (headers, body) = page.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
     assert!(!page.contains("sessionStorage"));
     assert!(!page.contains("test-operator"));
     let origin = format!(

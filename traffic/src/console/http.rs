@@ -274,14 +274,30 @@ impl Server {
 }
 
 fn page(out: &mut impl Write) -> io::Result<()> {
-    let page = include_str!("index.html");
+    let (head, body) = include_str!("index.html")
+        .split_once("</head>")
+        .expect("console page must have a head");
+    let locales = concat!(
+        "<script>\nconst consoleLocales = {\n",
+        "'en': ['English', ",
+        include_str!("locales/en.json"),
+        "],\n",
+        "'zh-CN': ['简体中文', ",
+        include_str!("locales/zh-CN.json"),
+        "]\n};\n",
+        include_str!("locales/i18n.js"),
+        "</script>\n"
+    );
     write!(
         out,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {}\r\n\r\n",
-        page.len(),
+        head.len() + locales.len() + "</head>".len() + body.len(),
         crate::web::CSP
     )?;
-    out.write_all(page.as_bytes())
+    for part in [head, locales, "</head>", body] {
+        out.write_all(part.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn single<'a>(request: &'a Request, name: &'a str) -> Result<Option<&'a str>, ApiError> {

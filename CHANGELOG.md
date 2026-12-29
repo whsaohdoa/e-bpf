@@ -14,6 +14,8 @@
 
 ### Added
 
+- Traffic Console 支持英语与简体中文，自动匹配浏览器语言并记住手动选择。切换语言时保留草稿、预览及所选运行，语言资源随本地控制台交付。（#77）
+
 - 新增开发工具 traffic 与离线帧字节验证，见 traffic/src/frame.rs 的 GT-05（#54）。
 - 新增 traffic 确定性地址、端口分布与负载模型，见 traffic/src/model.rs（#56）。
 - 新增 TOML 场景装载与校验、聚合标签投影示例，见 traffic/src/scenario.rs（#57）。
@@ -55,6 +57,8 @@
 - Git Bash 下 `k3d-up.sh` 的 `/readyz` 探针误报“kube API 不可达”：MSYS 把参数改写成 Windows 路径（`/Apps/Git/readyz`）导致 apiserver 404；改为命令级 `MSYS2_ARG_CONV_EXCL='--raw='` 豁免（#34）。
 
 ### Docs
+
+- 将所有可展示页面的国际化基线固定为英语与简体中文基本支持，并保留新增语言的资源注册扩展路径。（#77）
 
 - 新增适用于仓库所有页面的 UI 风格基准，并要求页面实现前先完成 Figma 设计（#74）。
 

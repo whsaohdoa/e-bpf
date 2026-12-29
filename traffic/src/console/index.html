@@ -115,25 +115,26 @@ pre { max-height: 16rem; margin: .5rem 0 0; overflow: auto; white-space: pre-wra
 </head>
 <body>
 <aside class="sidebar">
-  <div><div class="brand">TRAFFIC / CONSOLE</div><span class="eyebrow">Local lab</span></div>
-  <nav aria-label="Traffic Console">
-    <button type="button" data-page="overview" aria-current="page">Overview</button>
-    <button type="button" data-page="experiment">New experiment</button>
-    <button type="button" data-page="runs">Runs &amp; evidence</button>
-    <button type="button" data-page="pcap">PCAP replay</button>
+  <div><div class="brand" data-i18n="brand.name">TRAFFIC / CONSOLE</div><span class="eyebrow" data-i18n="brand.localLab">Local lab</span></div>
+  <nav aria-label="Traffic Console" data-i18n-aria-label="page.overview.title">
+    <button type="button" data-page="overview" aria-current="page" data-i18n="page.overview.nav">Overview</button>
+    <button type="button" data-page="experiment" data-i18n="page.experiment.title">New experiment</button>
+    <button type="button" data-page="runs" data-i18n="page.runs.title">Runs &amp; evidence</button>
+    <button type="button" data-page="pcap" data-i18n="page.pcap.title">PCAP replay</button>
   </nav>
-  <p class="workspace"><span class="eyebrow">Workspace</span><br>traffic / dev</p>
+  <p class="workspace"><span class="eyebrow" data-i18n="brand.workspace">Workspace</span><br><span data-i18n="brand.workspaceValue">traffic / dev</span></p>
 </aside>
 <main>
   <header>
     <div><h1 id="page-title">Traffic Console</h1><p id="page-subtitle">Experiment control · local loopback</p></div>
     <div class="row">
+      <label><span data-i18n="language.label">Language</span><select id="language"></select></label>
       <form class="row" id="login">
-        <label><span>Access token</span><input id="token" aria-label="Access token" type="password" autocomplete="off" required></label>
-        <button class="primary">Connect</button>
+        <label><span data-i18n="connection.token">Access token</span><input id="token" aria-label="Access token" data-i18n-aria-label="connection.token" type="password" autocomplete="off" required></label>
+        <button class="primary" data-i18n="connection.connect">Connect</button>
       </form>
-      <span class="pill" id="connection" role="status">Disconnected</span>
-      <button class="link" id="disconnect" type="button" hidden>Disconnect</button>
+      <span class="pill" id="connection" role="status" data-i18n="connection.disconnected">Disconnected</span>
+      <button class="link" id="disconnect" type="button" hidden data-i18n="connection.disconnect">Disconnect</button>
     </div>
   </header>
   <p id="message" class="message" role="status"></p>
@@ -141,138 +142,161 @@ pre { max-height: 16rem; margin: .5rem 0 0; overflow: auto; white-space: pre-wra
     <div class="metrics" id="live-metrics"></div>
     <div class="columns throughput">
       <section class="card">
-        <h2>Throughput (pps)</h2>
-        <canvas id="chart" width="1000" height="214" aria-label="Target and measured packets per second"></canvas>
+        <h2 data-i18n="live.throughput">Throughput (pps)</h2>
+        <canvas id="chart" width="1000" height="214" aria-label="Target and measured packets per second" data-i18n-aria-label="live.chartLabel"></canvas>
         <div class="row chart-controls">
-          <span class="target">Target</span><span class="measured">Measured</span>
-          <label><span>Window (s)</span><input id="chart-range" type="range" min="5" max="180" value="30"></label>
-          <label><input id="follow" type="checkbox" checked>Follow latest</label>
+          <span class="target" data-i18n="live.target">Target</span><span class="measured" data-i18n="live.measured">Measured</span>
+          <label><span data-i18n="live.window">Window (s)</span><input id="chart-range" type="range" min="5" max="180" value="30"></label>
+          <label><input id="follow" type="checkbox" checked><span data-i18n="live.follow">Follow latest</span></label>
         </div>
       </section>
       <section class="card">
-        <h2>Live run controls</h2>
-        <div class="row"><span class="pill" id="run-status"></span><p id="current">No run yet</p></div>
+        <h2 data-i18n="live.controls">Live run controls</h2>
+        <div class="row"><span class="pill" id="run-status"></span><p id="current" data-i18n="live.empty">No run yet</p></div>
         <div class="row divider" id="controls">
-          <button data-action="pause">Pause</button><button data-action="resume" hidden>Resume</button>
-          <button class="stop" data-action="stop">Stop</button>
-          <label><span>Configured rate (pps)</span><input type="number" min="1" max="10000" id="rate" value="4800"></label>
-          <button data-action="set_rate">Apply rate</button>
+          <button data-action="pause" data-i18n="command.pause">Pause</button><button data-action="resume" hidden data-i18n="command.resume">Resume</button>
+          <button class="stop" data-action="stop" data-i18n="command.stop">Stop</button>
+          <label><span data-i18n="live.configuredRate">Configured rate (pps)</span><input type="number" min="1" max="10000" id="rate" value="4800"></label>
+          <button data-action="set_rate" data-i18n="command.set_rate">Apply rate</button>
         </div>
         <p id="receipts"></p>
       </section>
     </div>
     <div class="columns">
       <section class="card">
-        <h2>New experiment</h2>
+        <h2 data-i18n="page.experiment.title">New experiment</h2>
         <dl class="fields" id="overview-settings"></dl>
-        <div class="row divider"><p id="overview-draft"></p><button id="edit-config">Edit configuration</button>
-          <button id="overview-preview">Preview</button><button class="primary" id="overview-start" disabled>Start run</button></div>
+        <div class="row divider"><p id="overview-draft"></p><button id="edit-config" data-i18n="draft.edit">Edit configuration</button>
+          <button id="overview-preview" data-i18n="draft.preview">Preview</button><button class="primary" id="overview-start" disabled data-i18n="draft.start">Start run</button></div>
       </section>
-      <section class="card"><div class="spread"><h2>Recent runs</h2><button class="link" id="view-runs">View all</button></div><div class="stack" id="recent"></div></section>
+      <section class="card"><div class="spread"><h2 data-i18n="history.recent">Recent runs</h2><button class="link" id="view-runs" data-i18n="history.viewAll">View all</button></div><div class="stack" id="recent"></div></section>
     </div>
   </div>
   <div class="columns" id="experiment" hidden>
     <form class="stack" id="draft" novalidate>
       <section class="card">
-        <h2>Run settings</h2>
+        <h2 data-i18n="draft.settings">Run settings</h2>
         <div class="fields">
-          <label><span>Scenario</span><select id="scenario"><option value="local">local-loopback</option></select></label>
-          <label><span>Send preset</span><select id="preset"><option value="">Current draft</option></select></label>
-          <label><span>Seed</span><input id="seed" inputmode="numeric" value="42"></label>
-          <label><span>Target rate (pps)</span><input id="pps" type="number" min="1" value="4800"></label>
-          <label><span>Active time (s)</span><input id="active" type="number" min="1" value="30"></label>
-          <label><span>Wall limit (s)</span><input id="wall" type="number" min="1" value="60"></label>
+          <label><span data-i18n="field.scenario">Scenario</span><select id="scenario"><option value="local" data-i18n="scenario.local">local-loopback</option></select></label>
+          <label><span data-i18n="field.preset">Send preset</span><select id="preset"><option value="" data-i18n="preset.current">Current draft</option></select></label>
+          <label><span data-i18n="field.seed">Seed</span><input id="seed" inputmode="numeric" value="42"></label>
+          <label><span data-i18n="field.ratePps">Target rate (pps)</span><input id="pps" type="number" min="1" value="4800"></label>
+          <label><span data-i18n="field.activeSeconds">Active time (s)</span><input id="active" type="number" min="1" value="30"></label>
+          <label><span data-i18n="field.wallSeconds">Wall limit (s)</span><input id="wall" type="number" min="1" value="60"></label>
         </div>
         <details class="divider">
-          <summary>Run limits and presets</summary>
+          <summary data-i18n="draft.limitsAndPresets">Run limits and presets</summary>
           <div class="fields divider">
-            <label><span>Environment</span><select id="environment"><option value="loopback">loopback</option></select></label>
-            <label><span>Packet limit</span><input id="attempts" type="number" min="1" value="1000000"></label>
+            <label><span data-i18n="field.environment">Environment</span><select id="environment"><option value="loopback" data-i18n="environment.loopback">loopback</option></select></label>
+            <label><span data-i18n="field.packetLimit">Packet limit</span><input id="attempts" type="number" min="1" value="1000000"></label>
           </div>
           <p id="limits"></p><p id="preset-state"></p><p id="preset-diff"></p>
           <div class="row divider">
-            <label><span>Preset ID</span><input id="preset-id" maxlength="128"></label>
-            <label><span>Preset name</span><input id="preset-name" maxlength="128"></label>
-            <button type="button" id="save-preset" disabled>Save as new preset</button>
+            <label><span data-i18n="preset.id">Preset ID</span><input id="preset-id" maxlength="128"></label>
+            <label><span data-i18n="preset.name">Preset name</span><input id="preset-name" maxlength="128"></label>
+            <button type="button" id="save-preset" disabled data-i18n="preset.save">Save as new preset</button>
           </div>
         </details>
       </section>
       <section class="card">
-        <div class="spread"><h2>Packet profiles</h2><button type="button" id="add-profile">Add profile</button></div>
+        <div class="spread"><h2 data-i18n="field.profiles">Packet profiles</h2><button type="button" id="add-profile" data-i18n="profile.add">Add profile</button></div>
         <div id="profiles"></div><div class="row" id="share-total" hidden></div>
       </section>
     </form>
     <div class="stack">
       <section class="card">
-        <h2>Draft summary</h2>
+        <h2 data-i18n="draft.summary">Draft summary</h2>
         <dl class="kv" id="draft-summary"></dl>
         <div class="row divider" id="draft-actions">
-          <button id="preview-action" type="submit" form="draft">Preview</button>
-          <button id="start" class="primary" disabled>Start run</button>
+          <button id="preview-action" type="submit" form="draft" data-i18n="draft.preview">Preview</button>
+          <button id="start" class="primary" disabled data-i18n="draft.start">Start run</button>
         </div>
       </section>
       <section class="card" id="validation">
-        <h2>Validation</h2>
+        <h2 data-i18n="validation.title">Validation</h2>
         <span class="pill" id="validation-status" role="status"></span><p id="validation-note"></p>
       </section>
       <section class="card" id="preview-panel" hidden>
         <div class="spread"><h2 id="preview-title"></h2><span class="pill" id="preview-status" role="status"></span></div>
         <div id="preview-content"></div>
-        <div class="spread divider"><button id="back-config">Back to configuration</button><button class="primary" id="preview-start" disabled>Start run</button></div>
+        <div class="spread divider"><button id="back-config" data-i18n="draft.back">Back to configuration</button><button class="primary" id="preview-start" disabled data-i18n="draft.start">Start run</button></div>
       </section>
     </div>
   </div>
   <div class="stack" id="runs" hidden>
     <section class="card">
-      <h2>Recent runs</h2>
-      <div class="table-wrap"><table><thead><tr><th>Run</th><th>Scenario</th><th>Mode</th><th>Status</th></tr></thead><tbody id="history"></tbody></table></div>
+      <h2 data-i18n="history.recent">Recent runs</h2>
+      <div class="table-wrap"><table><thead><tr><th data-i18n="history.run">Run</th><th data-i18n="field.scenario">Scenario</th><th data-i18n="history.mode">Mode</th><th data-i18n="history.status">Status</th></tr></thead><tbody id="history"></tbody></table></div>
     </section>
   </div>
   <div class="stack" id="detail" hidden>
-    <div class="row"><button id="back-runs">‹ Back to runs</button><span class="pill" id="detail-status"></span></div>
+    <div class="row"><button id="back-runs" data-i18n="history.back">‹ Back to runs</button><span class="pill" id="detail-status"></span></div>
     <div class="metrics" id="detail-metrics"></div>
     <section class="card">
-      <h2>Results by profile</h2><p id="detail-note"></p>
-      <div class="table-wrap divider"><table><thead><tr><th>Protocol</th><th>Profile</th><th>Received</th><th>Validation result</th><th>Expectation met</th></tr></thead><tbody id="results"></tbody></table></div>
-      <details class="divider"><summary>Run statistics and receipts</summary><pre id="detail-raw"></pre></details>
+      <h2 data-i18n="history.results">Results by profile</h2><p id="detail-note"></p>
+      <div class="table-wrap divider"><table><thead><tr><th data-i18n="profile.protocol">Protocol</th><th data-i18n="profile.label">Profile</th><th data-i18n="result.received">Received</th><th data-i18n="result.validation">Validation result</th><th data-i18n="result.expectation">Expectation met</th></tr></thead><tbody id="results"></tbody></table></div>
+      <details class="divider"><summary data-i18n="history.raw">Run statistics and receipts</summary><pre id="detail-raw"></pre></details>
     </section>
   </div>
   <div id="pcap" hidden>
     <section class="card">
-      <h2>Preview a classic PCAP</h2><p>Inspect a local capture of up to 16 KiB.</p>
-      <form class="row divider" id="pcap-form"><label><span>Capture file</span><input type="file" id="capture" accept=".pcap" required></label><button>Preview capture</button></form>
+      <h2 data-i18n="pcap.preview">Preview a classic PCAP</h2><p data-i18n="pcap.intro">Inspect a local capture of up to 16 KiB.</p>
+      <form class="row divider" id="pcap-form"><label><span data-i18n="pcap.file">Capture file</span><input type="file" id="capture" accept=".pcap" required></label><button data-i18n="pcap.submit">Preview capture</button></form>
       <pre id="pcap-result"></pre>
     </section>
   </div>
 </main>
-<dialog id="confirm"><form method="dialog" class="row"><p id="confirm-text"></p><button value="no" autofocus>Cancel</button><button value="yes" class="stop">Stop run</button></form></dialog>
+<dialog id="confirm"><form method="dialog" class="row"><p id="confirm-text"></p><button value="no" autofocus data-i18n="common.cancel">Cancel</button><button value="yes" class="stop" data-i18n="live.stopRun">Stop run</button></form></dialog>
 <script>
 'use strict';
 const el = id => document.getElementById(id);
 const text = (id, value) => { el(id).textContent = value; };
 const number = id => Number(el(id).value);
 const freshId = () => crypto.randomUUID();
-const fmt = value => value == null ? '—' : value.toLocaleString('en-US');
-const yesNo = value => value ? 'Yes' : 'No';
-const templateNames = {
-  standard_message:'Standard message',
-  protocol_error_response:'Protocol error response',
-  offline_invalid_sample:'Offline invalid sample'
-};
+const {t, number:fmt, percent} = i18n;
+const unavailable = () => t('common.unavailable');
+const yesNo = value => t(value ? 'common.yes' : 'common.no');
+const withCount = (key, count) => t(key, {count:fmt(count)}, count);
+const templates = ['standard_message', 'protocol_error_response', 'offline_invalid_sample'];
 const offlineTemplate = 'offline_invalid_sample';
-const stateNames = {running:'Live', paused:'Paused', stopped:'Stopped', completed:'Complete'};
-const pageMeta = {
-  overview:['Traffic Console', 'Experiment control · local loopback'],
-  experiment:['New experiment', 'Configure a local loopback experiment.'],
-  runs:['Runs & evidence', 'Review recorded runs and validation results.'],
-  detail:['Run detail', ''],
-  pcap:['PCAP replay', 'Inspect a saved capture.']
-};
-let token = '', controller, lastId, run, activeRunId, preview, lastSeen;
+const pages = ['overview', 'experiment', 'runs', 'detail', 'pcap'];
+let token = '', controller, lastId, run, activeRunId, preview, offlinePreview, lastSeen;
 let writable = false, isolated = false, catalog, loadedPreset;
-let session = 0, draftRevision = 0, pendingPreview, startRequest, offlineRequest, starting = false;
+let session = 0, draftRevision = 0, pendingPreview, startRequest, offlineRequest, starting = false, previewFailed = false;
 let page = 'overview', selectedRun, samples = [], markers = [];
 const runs = new Map();
+const messages = new Map();
+
+function renderMessages() {
+  for (const [id, render] of messages) text(id, render());
+}
+function setMessage(id, render) {
+  if (render) messages.set(id, render);
+  else messages.delete(id);
+  text(id, render ? render() : '');
+}
+function connection(key, tone) {
+  el('connection').dataset.tone = tone ?? '';
+  setMessage('connection', () => t(key, {
+    role:t('role.' + catalog?.role),
+    time:i18n.time(lastSeen)
+  }));
+}
+function localizedOption(key, value, params) {
+  return i18n.bind(new Option('', value), key, params);
+}
+function translatedCode(namespace, code, fallback) {
+  const key = namespace + '.' + code;
+  const label = t(key);
+  return label === key ? fallback : label;
+}
+const rateLabel = rate => t('unit.pps', {rate:fmt(rate)});
+const secondsLabel = seconds => t('unit.seconds', {seconds:fmt(seconds)});
+const draftFieldKeys = {
+  scenario_id:'field.scenario', profile_source:'field.profileSource', environment_id:'field.environment',
+  seed:'field.seed', weights:'field.weights', packet_profiles:'field.profiles', target_pps:'field.rate',
+  active_secs:'field.active', wall_secs:'field.wall', max_attempts:'field.packetLimit'
+};
 
 function newProfile(protocol, share, index = 0) {
   return {share, message: protocol === 'dns'
@@ -320,13 +344,13 @@ function button(label, callback) {
 }
 function showPage(value) {
   page = value;
-  for (const id of Object.keys(pageMeta)) el(id).hidden = id !== page;
+  for (const id of pages) el(id).hidden = id !== page;
   document.querySelectorAll('[data-page]').forEach(item => {
     if (item.dataset.page === (page === 'detail' ? 'runs' : page)) item.setAttribute('aria-current','page');
     else item.removeAttribute('aria-current');
   });
-  text('page-title', pageMeta[page][0]);
-  text('page-subtitle', pageMeta[page][1]);
+  text('page-title', t('page.' + page + '.title'));
+  text('page-subtitle', page === 'detail' ? '' : t('page.' + page + '.subtitle'));
   if (page === 'detail') renderDetail();
   if (page === 'overview') draw();
 }
@@ -342,22 +366,29 @@ async function request(path, data, signal) {
   const response = await fetch(path, options);
   const result = await response.json();
   if (!response.ok) {
-    const error = Error(result.error || String(response.status));
+    const error = Error(String(response.status));
+    error.code = result.error;
     error.status = response.status;
     throw error;
   }
   return result;
 }
-function report(error) { text('message', 'Operation failed · ' + error.message.replaceAll('_', ' ')); }
+function report(error) {
+  setMessage('message', () => translatedCode('api', error.code,
+    t(error.status ? 'api.unknown' : 'api.unreachable', {status:fmt(error.status)})));
+}
 
-const scenarioName = id => id === 'local' ? 'local-loopback' : id === 'offline' ? 'offline-fixtures' : id;
+const scenarioName = id => translatedCode('scenario', id, id);
 const isLocalScenario = () => el('scenario').value === 'local';
 const customProfiles = () => isLocalScenario() && profiles.length > 0;
 const templateOf = message => message.template ?? 'standard_message';
 const isOffline = () => customProfiles() && profiles.some(p => templateOf(p.message) === offlineTemplate);
-const presetName = () => loadedPreset?.name ?? 'Current draft';
+const presetName = () => loadedPreset?.name ?? t('preset.current');
 const shareTotal = () => profiles.reduce((sum, p) => sum + (p.share ?? 0), 0);
-const profileName = index => 'Profile ' + (index + 1);
+const profileName = index => t('profile.numbered', {index:fmt(index + 1)});
+const forecastName = (profile, index) => profile.packet ? profileName(index) : profile.name;
+const templateName = template => translatedCode('template', template, t('common.unknown'));
+const outcomeLabel = outcome => translatedCode('result', outcome, t('common.unknown'));
 const active = () => ['starting', 'running', 'paused', 'stopping'].includes(run?.state);
 
 function draft() {
@@ -382,11 +413,14 @@ function draft() {
 }
 function renderPresetState() {
   if (!loadedPreset) { text('preset-state', ''); text('preset-diff', ''); return; }
-  text('preset-state', loadedPreset.name + ' · Revision ' + loadedPreset.revision + ' · ' + loadedPreset.config_digest);
+  text('preset-state', t('preset.summary', {name:loadedPreset.name, revision:fmt(loadedPreset.revision),
+    digest:loadedPreset.config_digest, date:i18n.dateTime(loadedPreset.updated_at)}));
   const current = draft();
   const saved = {packet_profiles:[], weights:{}, ...loadedPreset.draft};
   const changed = Object.keys(current).filter(key => JSON.stringify(saved[key]) !== JSON.stringify(current[key]));
-  text('preset-diff', changed.length ? 'Modified fields · ' + changed.join(', ').replaceAll('_',' ') : 'Saved settings match this draft.');
+  text('preset-diff', changed.length ? t('preset.modified', {
+    fields:i18n.list(changed.map(field => t(draftFieldKeys[field])))
+  }) : t('preset.matches'));
 }
 function fillDraft(value) {
   el('scenario').value = value.scenario_id;
@@ -402,8 +436,9 @@ function fillDraft(value) {
   draftChanged();
 }
 function renderPresetOptions(selected) {
-  el('preset').replaceChildren(new Option('Current draft', ''),
-    ...catalog.presets.map(item => new Option(item.name + ' · r' + item.revision, item.preset_id)));
+  el('preset').replaceChildren(localizedOption('preset.current', ''),
+    ...catalog.presets.map(item => localizedOption('preset.option', item.preset_id,
+      () => ({name:item.name, revision:fmt(item.revision)}))));
   el('preset').value = selected;
 }
 function useLocalProfileDefaults() {
@@ -431,7 +466,7 @@ async function loadPreset() {
     fillDraft(saved.draft);
     loadedPreset = saved;
     syncDraft();
-    text('message', 'Preset loaded. Preview this draft before starting.');
+    setMessage('message', () => t('preset.loaded'));
   } catch (error) {
     if (epoch !== session) return;
     el('preset').value = loadedPreset?.preset_id ?? '';
@@ -452,7 +487,7 @@ async function savePreset() {
     syncDraft();
     el('preset-id').value = '';
     el('preset-name').value = '';
-    text('message', 'Preset saved.');
+    setMessage('message', () => t('preset.saved'));
   } catch (error) { if (epoch === session) report(error); }
 }
 
@@ -460,7 +495,7 @@ function profileField(index, key, title, value, options, update) {
   const label = node('label');
   const control = node(options ? 'select' : 'input');
   if (options) {
-    for (const [name, caption] of options) control.add(new Option(caption, name));
+    for (const option of options) control.add(option);
   } else if (typeof value === 'number' || value === null) {
     control.type = 'number';
   }
@@ -474,15 +509,16 @@ function profileField(index, key, title, value, options, update) {
   });
   const error = node('small', '', 'field-error');
   error.id = control.id + '-error';
-  label.append(node('span', title), control, error);
+  label.append(i18n.bind(node('span'), title), control, error);
   return label;
 }
-function readOnlyField(title, value) {
+function readOnlyField(title, value, valueKey) {
   const label = node('label');
   const input = node('input');
   input.value = value;
   input.readOnly = true;
-  label.append(node('span', title), input);
+  if (valueKey) input.dataset.i18nValue = valueKey;
+  label.append(i18n.bind(node('span'), title), input);
   return label;
 }
 function renderProfiles(openIndex) {
@@ -492,7 +528,7 @@ function renderProfiles(openIndex) {
   el('add-profile').hidden = !customProfiles();
   el('add-profile').disabled = profiles.length >= (catalog?.max_packet_profiles ?? 16);
   if (!customProfiles()) {
-    host.append(node('p', 'This draft uses packet profiles supplied by the scenario.'));
+    host.append(i18n.bind(node('p'), 'profile.scenarioSupplied'));
     return;
   }
   profiles.forEach((profile, index) => {
@@ -501,43 +537,50 @@ function renderProfiles(openIndex) {
     const card = node('details', null, 'profile');
     card.open = openIndex === undefined ? (open[index] ?? index === 0) : openIndex === index;
     const heading = node('summary');
-    heading.append(node('strong', profileName(index)), node('span'));
+    heading.append(i18n.bind(node('strong'), 'profile.numbered', () => ({index:fmt(index + 1)})), node('span'));
     heading.lastChild.id = 'profile-caption-' + index;
     card.append(heading);
     const body = node('div', null, 'profile-body');
     const identity = node('div', null, 'fields identity' + (profiles.length > 1 ? ' with-share' : ''));
-    identity.append(profileField(index, 'protocol', 'Protocol', message.protocol, [['dns','DNS'],['udp','UDP']], protocol => {
+    identity.append(profileField(index, 'protocol', 'profile.protocol', message.protocol,
+      [new Option('DNS','dns'), new Option('UDP','udp')], protocol => {
       profiles[index] = newProfile(protocol, profile.share, index);
       renderProfiles();
       el('profile-' + index + '-protocol').focus();
     }));
-    const templates = Object.entries(templateNames).filter(([key]) => dns || key === 'standard_message');
-    identity.append(profileField(index, 'template', 'Message template', template, templates, value => {
+    const templateOptions = templates.filter(key => dns || key === 'standard_message')
+      .map(key => localizedOption('template.' + key, key));
+    identity.append(profileField(index, 'template', 'profile.template', template, templateOptions, value => {
       if (dns) message.template = value;
       renderProfiles();
       el('profile-' + index + '-template').focus();
     }));
-    if (profiles.length > 1) identity.append(profileField(index, 'share', 'Traffic share (%)', profile.share, null, value => { profile.share = value; }));
+    if (profiles.length > 1) identity.append(profileField(index, 'share', 'profile.trafficShare', profile.share, null, value => { profile.share = value; }));
     body.append(identity);
     const fields = node('div', null, 'fields' + (offline ? ' identity' : ''));
     const field = (key, title, options) => profileField(index, key, title, message[key], options, value => { message[key] = value; });
     if (offline) {
-      fields.append(readOnlyField('Sample type', 'Truncated DNS header'), readOnlyField('Expected validation result', 'Rejected'));
+      fields.append(readOnlyField('result.sampleType', t('result.truncatedDns'), 'result.truncatedDns'),
+        readOnlyField('result.expectedValidation', outcomeLabel('Rejected'), 'result.Rejected'));
     } else if (dns) {
-      fields.append(field('query_name','Query name'), field('record_type','Record type', [['A','A'],['AAAA','AAAA']]), field('destination_port','Destination port'));
+      fields.append(field('query_name','profile.queryName'),
+        field('record_type','profile.recordType', [new Option('A','A'), new Option('AAAA','AAAA')]),
+        field('destination_port','profile.destinationPort'));
     } else {
-      fields.append(field('source_port','Source port'), field('destination_port','Destination port'), field('payload_size','Payload size (bytes)'));
+      fields.append(field('source_port','profile.sourcePort'), field('destination_port','profile.destinationPort'),
+        field('payload_size','profile.payloadSize'));
     }
     body.append(fields);
-    if (offline) body.append(node('p', 'The validator runs locally. This sample sends no packets.'));
-    else if (template === 'protocol_error_response') body.append(node('p', 'Response code · NXDOMAIN (3) · Name does not exist'));
-    if (profiles.length > 1) body.append(button('Remove ' + profileName(index), () => {
+    if (offline) body.append(i18n.bind(node('p'), 'profile.offlineNote'));
+    else if (template === 'protocol_error_response') body.append(i18n.bind(node('p'), 'profile.nxdomain',
+      () => ({code:fmt(3)})));
+    if (profiles.length > 1) body.append(i18n.bind(button('', () => {
       profiles.splice(index, 1);
       if (profiles.length === 1) profiles[0].share = 100;
       renderProfiles(Math.min(index, profiles.length - 1));
       draftChanged();
       host.children[Math.min(index, profiles.length - 1)].querySelector('summary').focus();
-    }));
+    }), 'profile.remove', () => ({index:fmt(index + 1)})));
     card.append(body);
     host.append(card);
   });
@@ -551,33 +594,36 @@ function validName(name) {
 function validateFields() {
   const errors = new Map();
   const limits = catalog?.limits ?? {max_pps:10000, max_active_secs:120, max_wall_secs:180, max_attempts:1000000};
-  const check = (id, value, min, max, unit = '') => {
-    if (!Number.isInteger(value) || value < min || value > max) errors.set(id, 'Enter ' + min + '–' + fmt(max) + unit + '.');
+  const check = (id, value, min, max, unit = 'number') => {
+    if (!Number.isInteger(value) || value < min || value > max) {
+      const format = unit === 'percent' ? value => percent(value / 100) : fmt;
+      errors.set(id, t('validation.range.' + unit, {min:format(min), max:format(max)}));
+    }
   };
   const seed = el('seed').value;
-  if (seed && (!/^[0-9]+$/.test(seed) || BigInt(seed) > 18446744073709551615n)) errors.set('seed', 'Enter an unsigned 64-bit integer.');
-  if (el('pps').value !== '' || el('pps').validity.badInput) check('pps', el('pps').valueAsNumber, 1, limits.max_pps, ' pps');
-  check('active', number('active'), 1, limits.max_active_secs, ' s');
-  check('wall', number('wall'), Math.max(1, number('active')), limits.max_wall_secs, ' s');
+  if (seed && (!/^[0-9]+$/.test(seed) || BigInt(seed) > 18446744073709551615n)) errors.set('seed', t('validation.seed'));
+  if (el('pps').value !== '' || el('pps').validity.badInput) check('pps', el('pps').valueAsNumber, 1, limits.max_pps, 'pps');
+  check('active', number('active'), 1, limits.max_active_secs, 'seconds');
+  check('wall', number('wall'), Math.max(1, number('active')), limits.max_wall_secs, 'seconds');
   check('attempts', number('attempts'), 1, limits.max_attempts);
   if (customProfiles()) {
     const pairs = new Set();
     profiles.forEach(({share,message}, index) => {
       const start = 'profile-' + index + '-';
-      if (!isOffline()) check(start + 'share', share, 1, 100, '%');
+      if (!isOffline()) check(start + 'share', share, 1, 100, 'percent');
       if (templateOf(message) === offlineTemplate) return;
       const dns = message.protocol === 'dns';
-      if (dns && !validName(message.query_name)) errors.set(start + 'query_name', 'Enter a valid DNS query name.');
+      if (dns && !validName(message.query_name)) errors.set(start + 'query_name', t('validation.queryName'));
       if (!dns) {
         check(start + 'source_port', message.source_port, 1, 65535);
-        check(start + 'payload_size', message.payload_size, 0, 1472, ' bytes');
+        check(start + 'payload_size', message.payload_size, 0, 1472, 'bytes');
       }
       check(start + 'destination_port', message.destination_port, 1, 65535);
       const pair = (dns ? 41000 + index : message.source_port) + '/' + message.destination_port;
-      if (!isOffline() && pairs.has(pair)) errors.set(start + 'destination_port', 'This port pair is already used by another profile.');
+      if (!isOffline() && pairs.has(pair)) errors.set(start + 'destination_port', t('validation.duplicatePorts'));
       pairs.add(pair);
     });
-    if (!isOffline() && shareTotal() !== 100) errors.set('share-total', 'Traffic shares must add up to 100%.');
+    if (!isOffline() && shareTotal() !== 100) errors.set('share-total', t('validation.shareTotal'));
   }
   for (const control of el('draft').querySelectorAll('input, select')) {
     const message = errors.get(control.id) ?? '';
@@ -588,12 +634,12 @@ function validateFields() {
   }
   const count = errors.size;
   const templateError = customProfiles() && profiles.some(p => templateOf(p.message) === 'protocol_error_response');
-  status(el('validation-status'), count ? count + ' field error' + (count === 1 ? '' : 's') : isOffline() ? 'Expected rejection' : 'Ready to preview',
-    count ? 'bad' : isOffline() ? 'warn' : '');
+  status(el('validation-status'), count ? withCount('validation.fieldErrors', count) : t(previewFailed ? 'validation.failed'
+    : isOffline() ? 'result.expectedRejection' : 'validation.ready'),
+    count || previewFailed ? 'bad' : isOffline() ? 'warn' : '');
   text('validation-note', count ? errors.values().next().value
-    : isOffline() ? 'The truncated DNS header should be rejected. Validate the sample to compare outcomes.'
-    : templateError ? 'NXDOMAIN is a valid DNS response. The packet can be included in a run.'
-    : 'Required fields are valid. Preview to review the packet estimate.');
+    : t(previewFailed ? 'validation.failedNote' : isOffline() ? 'validation.offlineNote'
+      : templateError ? 'validation.nxdomainNote' : 'validation.readyNote'));
   return !count;
 }
 
@@ -604,26 +650,32 @@ function syncDraft() {
   const count = customProfiles() ? profiles.length : preview?.profiles.length ?? scenario?.profile_count;
   const rate = el('pps').value === '' ? scenario?.target_pps : number('pps');
   const planned = preview?.planned ?? (rate ? Math.min(rate * number('active'), number('attempts')) : null);
-  const estimate = offline ? '0 · offline only' : fmt(planned);
-  const profileCount = count == null ? 'Scenario-defined' : count + (count === 1 ? ' profile' : ' profiles');
-  pairs(el('draft-summary'), [['Send preset',presetName()], ['Packet profiles',profileCount], ['Estimated packets',estimate]]);
+  const estimate = offline ? t('draft.offlineEstimate', {count:fmt(0)}) : fmt(planned);
+  const profileCount = count == null ? t('draft.scenarioDefined') : withCount('draft.profileCount', count);
+  pairs(el('draft-summary'), [[t('field.preset'),presetName()], [t('field.profiles'),profileCount], [t('draft.estimatedPackets'),estimate]]);
   el('overview-settings').replaceChildren(...[
-    ['Scenario',scenarioName(el('scenario').value)], ['Send preset',presetName()], ['Seed',el('seed').value || 'Scenario default'],
-    ['Target rate',rate ? fmt(rate) + ' pps' : 'Scenario default'], ['Active time',number('active') + ' sec'], ['Wall limit',number('wall') + ' sec']
+    ['field.scenario',scenarioName(el('scenario').value)], ['field.preset',presetName()],
+    ['field.seed',el('seed').value || t('draft.scenarioDefault')],
+    ['field.rate',rate ? rateLabel(rate) : t('draft.scenarioDefault')],
+    ['field.active',secondsLabel(number('active'))], ['field.wall',secondsLabel(number('wall'))]
   ].map(([label,value]) => readOnlyField(label, value)));
-  text('overview-draft', presetName() + ' · ' + profileCount + ' · ' + estimate + (offline ? '' : ' packets'));
+  text('overview-draft', t('draft.overview', {preset:presetName(), profiles:profileCount,
+    estimate:offline ? estimate : t('draft.packetCount', {count:estimate})}));
   el('share-total').hidden = !customProfiles() || profiles.length === 1 || offline;
-  el('share-total').replaceChildren(node('span','Traffic share total'),
-    pill(shareTotal() + '% allocated', shareTotal() === 100 ? 'good' : 'bad'),
-    node('p', 'Shares must add up to 100%.'));
+  el('share-total').replaceChildren(node('span',t('profile.shareTotal')),
+    pill(t('profile.allocated', {share:percent(shareTotal() / 100)}), shareTotal() === 100 ? 'good' : 'bad'),
+    node('p', t('validation.shareTotal')));
   if (customProfiles()) profiles.forEach(({message,share}, i) => {
-    text('profile-caption-' + i, message.protocol.toUpperCase() + ' · ' + templateNames[templateOf(message)] + (profiles.length > 1 ? ' · ' + (share ?? '—') + '%' : ''));
+    text('profile-caption-' + i, t(profiles.length > 1 ? 'profile.sharedCaption' : 'profile.caption', {
+      protocol:message.protocol.toUpperCase(), template:templateName(templateOf(message)),
+      share:percent(share == null ? null : share / 100)
+    }));
   });
   renderPresetState();
   const blocked = !writable || !valid || pendingPreview != null;
   for (const id of ['preview-action','overview-preview']) {
     el(id).disabled = blocked;
-    text(id, offline ? 'Validate offline' : 'Preview');
+    text(id, t(offline ? 'draft.validateOffline' : 'draft.preview'));
   }
   el('preview-action').classList.toggle('primary', offline);
   el('save-preset').disabled = !writable || !valid;
@@ -637,12 +689,18 @@ function updateStart() {
 function draftChanged() {
   draftRevision++;
   pendingPreview = startRequest = offlineRequest = undefined;
-  text('message', '');
+  setMessage('message');
   showPreview();
 }
 function showPreview(value, offlineRun) {
   preview = value;
-  const result = preview || offlineRun;
+  offlinePreview = offlineRun;
+  previewFailed = false;
+  renderPreview();
+}
+function renderPreview() {
+  const value = preview, offlineRun = offlinePreview;
+  const result = value || offlineRun;
   el('preview-panel').hidden = !result;
   el('validation').hidden = el('draft-actions').hidden = !!result;
   el('preview-start').hidden = !value?.live_eligible;
@@ -650,36 +708,40 @@ function showPreview(value, offlineRun) {
   content.replaceChildren();
   if (offlineRun) {
     const match = offlineRun.offline_results.every(item => item.actual === item.expected);
-    text('preview-title', 'Offline sample preview');
-    status(el('preview-status'), match ? 'Expected rejection' : 'Unexpected result', match ? 'warn' : 'bad');
+    text('preview-title', t('preview.offlineTitle'));
+    status(el('preview-status'), t(match ? 'result.expectedRejection' : 'result.unexpected'), match ? 'warn' : 'bad');
     for (const sample of offlineRun.offline_results) {
-      const profile = offlineRun.preview.profiles.find(item => item.name === sample.profile);
+      const index = offlineRun.preview.profiles.findIndex(item => item.name === sample.profile);
+      const profile = offlineRun.preview.profiles[index];
       const fields = node('dl', null, 'kv divider');
-      pairs(fields, [['Sample type', sampleLabel(profile)], ['Expected result', sample.expected],
-        ['Actual validation result', sample.actual], ['Expectation met', pill(yesNo(sample.actual === sample.expected), sample.actual === sample.expected ? 'good' : 'bad')]]);
-      if (offlineRun.offline_results.length > 1) content.append(node('h3', sample.profile));
+      const matched = sample.actual === sample.expected;
+      pairs(fields, [[t('result.sampleType'), sampleLabel(profile)], [t('result.expected'), outcomeLabel(sample.expected)],
+        [t('result.actual'), outcomeLabel(sample.actual)], [t('result.expectation'), pill(yesNo(matched), matched ? 'good' : 'bad')]]);
+      if (offlineRun.offline_results.length > 1) content.append(node('h3', profile ? forecastName(profile, index) : sample.profile));
       content.append(fields);
-      if (sample.reason) content.append(node('p', sample.reason));
+      if (sample.reason) content.append(node('p', reasonLabel(sample.reason)));
     }
-    content.append(node('p', fmt(offlineRun.sample.sent) + ' packets sent.'));
+    content.append(node('p', withCount('result.packetsSent', offlineRun.sample.sent)));
   } else if (value) {
-    text('preview-title', 'Run preview');
-    status(el('preview-status'), 'Preview passed', 'good');
-    content.append(node('p', fmt(value.planned) + ' packets · ' + fmt(value.target_pps) + ' pps × ' + value.active_secs + ' sec'));
-    for (const profile of value.profiles) {
+    text('preview-title', t('preview.title'));
+    status(el('preview-status'), t('preview.passed'), 'good');
+    content.append(node('p', t('preview.estimate', {packets:fmt(value.planned), rate:fmt(value.target_pps), seconds:fmt(value.active_secs)})));
+    value.profiles.forEach((profile, index) => {
       const card = node('div', null, 'profile preview-profile');
       const top = node('div', null, 'spread');
-      top.append(node('h3', profile.name), pill(profile.packet?.message.protocol.toUpperCase() ?? (value.live_eligible ? 'UDP' : 'Scenario')));
+      top.append(node('h3', forecastName(profile, index)),
+        pill(profile.packet?.message.protocol.toUpperCase() ?? (value.live_eligible ? 'UDP' : t('field.scenario'))));
       const columns = node('div', null, 'fields');
-      for (const [label, detail] of [['Template',sampleLabel(profile)], ['Share',fmt(profile.share * 100) + '%'], ['Est. packets',fmt(profile.planned)]]) {
+      for (const [label, detail] of [[t('preview.template'),sampleLabel(profile)],
+        [t('preview.share'),percent(profile.share)], [t('preview.packets'),fmt(profile.planned)]]) {
         const cell = node('div', detail);
         cell.prepend(node('small', label, 'eyebrow'));
         columns.append(cell);
       }
       card.append(top, columns);
       content.append(card);
-    }
-    if (!value.live_eligible) content.append(node('p', 'Offline preview · select a loopback environment to start a run.'));
+    });
+    if (!value.live_eligible) content.append(node('p', t('preview.offlineEnvironment')));
   }
   syncDraft();
 }
@@ -688,6 +750,7 @@ async function submitPreview() {
   const epoch = session, revision = draftRevision, offline = isOffline();
   const identity = Symbol();
   pendingPreview = identity;
+  previewFailed = false;
   syncDraft();
   try {
     const source = draft();
@@ -702,8 +765,8 @@ async function submitPreview() {
   } catch (error) {
     if (epoch !== session || revision !== draftRevision) return;
     report(error);
-    status(el('validation-status'), 'Validation failed', 'bad');
-    text('validation-note', 'Check the draft settings and the registered environment.');
+    previewFailed = true;
+    validateFields();
   } finally {
     if (pendingPreview === identity) {
       pendingPreview = undefined;
@@ -713,29 +776,32 @@ async function submitPreview() {
 }
 
 function stateLabel(state) {
-  return stateNames[state] ?? (state ? state[0].toUpperCase() + state.slice(1) : 'Stopped');
+  return translatedCode('state', state ?? 'stopped', t('common.unknown'));
 }
+const commandLabel = kind => translatedCode('command', kind, t('common.unknown'));
+const receiptLabel = status => translatedCode('receipt', status, t('common.unknown'));
 function stateTone(state) {
   return state === 'running' ? 'good' : state === 'paused' ? 'warn' : state === 'failed' ? 'bad' : '';
 }
 function duration(value) {
-  if (value == null) return '—';
+  if (value == null) return unavailable();
   const seconds = Math.floor(value / 1000);
-  return [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
+  return t('unit.duration', {minutes:i18n.durationPart(Math.floor(seconds / 60)), seconds:i18n.durationPart(seconds % 60)});
 }
 function liveMetrics(value) {
   const sample = value?.sample, rate = sample?.run?.target_pps ?? value?.preview?.target_pps;
   return [
-    metric('Target rate', fmt(rate), 'pps · configured'),
-    metric('Packets sent', fmt(sample?.sent), 'of ' + fmt(value?.preview?.planned) + ' planned'),
-    metric('Local receipts', fmt(sample?.received), sample?.sent ? (sample.received / sample.sent * 100).toFixed(1) + '% of sent' : 'Received datagrams'),
-    metric('Active time', duration(value?.active_ms), 'Wall time ' + duration(sample?.t_ms))
+    metric(t('field.rate'), fmt(rate), t('live.configuredPps')),
+    metric(t('live.sent'), fmt(sample?.sent), t('live.planned', {count:fmt(value?.preview?.planned)})),
+    metric(t('live.receipts'), fmt(sample?.received), sample?.sent
+      ? t('live.receivedRatio', {percent:i18n.receivedPercent(sample.received / sample.sent)}) : t('live.datagrams')),
+    metric(t('field.active'), duration(value?.active_ms), t('live.wallTime', {time:duration(sample?.t_ms)}))
   ];
 }
 function renderRun() {
   const state = run?.state;
   status(el('run-status'), stateLabel(state), stateTone(state));
-  text('current', run?.run_id ?? 'No run yet');
+  text('current', run?.run_id ?? t('live.empty'));
   document.querySelectorAll('[data-action]').forEach(action => {
     const kind = action.dataset.action;
     if (kind === 'pause') action.hidden = state === 'paused';
@@ -748,7 +814,9 @@ function renderRun() {
     el('rate').dataset.configured = configured;
   }
   el('live-metrics').replaceChildren(...liveMetrics(run));
-  text('receipts', (run?.receipts ?? []).slice(0, 2).map(r => r.request?.action?.kind ?? r.status).join(' · '));
+  const receipts = (run?.receipts ?? []).slice(0, 2)
+    .map(r => r.request?.action?.kind ? commandLabel(r.request.action.kind) : receiptLabel(r.status));
+  text('receipts', i18n.list(receipts));
   updateStart();
 }
 function draw() {
@@ -776,7 +844,7 @@ function draw() {
   context.textAlign = 'center';
   for (let tick = 0; tick <= 3; tick++) {
     const offset = Math.round(span / 1000 * (1 - tick / 3));
-    context.fillText((offset ? '−' : '') + offset + ' s', x(end - offset * 1000), height - 6);
+    context.fillText(secondsLabel(-offset || 0), x(end - offset * 1000), height - 6);
   }
   const bar = Math.max(2, (right - left) * 720 / span);
   context.fillStyle = '#46ad8a';
@@ -800,7 +868,7 @@ function draw() {
   for (const marker of markers.filter(m => end - span <= m.time && m.time <= end)) {
     context.fillStyle = '#ffcf76';
     context.fillRect(x(marker.time),top,1,bottom-top);
-    context.fillText(marker.label,x(marker.time),top+10);
+    context.fillText(stateLabel(marker.state),x(marker.time),top+10);
   }
 }
 function selectRun(value, reset) {
@@ -821,9 +889,18 @@ function selectRun(value, reset) {
 function recentRuns() {
   return Array.from(runs.values()).sort((a,b) => b.run_id.localeCompare(a.run_id)).slice(0, 100);
 }
-const sampleLabel = profile => templateOf(profile?.packet?.message ?? {}) === offlineTemplate
-  ? 'Truncated DNS header' : templateNames[profile?.packet?.message.template] ?? (profile?.packet ? 'Standard message' : 'Scenario profile');
-const runMode = value => value.offline_results?.length ? 'Offline validation' : fmt(value.preview.target_pps) + ' pps';
+const sampleLabel = profile => profile?.packet ? (templateOf(profile.packet.message) === offlineTemplate
+  ? t('result.truncatedDns') : templateName(templateOf(profile.packet.message))) : t('profile.scenario');
+const runMode = value => value.offline_results?.length ? t('history.offlineMode') : rateLabel(value.preview.target_pps);
+// Existing evidence stores validator reasons as text. Keep those records readable.
+const reasonKeys = new Map([
+  ['The DNS header ends before the required fields.', 'result.reason.truncatedDns'],
+  ['DNS flags or section counts do not match the template.', 'result.reason.dnsFlags'],
+  ['The DNS question name is incomplete or differs from the profile.', 'result.reason.dnsName'],
+  ['The DNS question must end with the configured record type and IN class.', 'result.reason.dnsType'],
+  ['The UDP payload length does not match the profile.', 'result.reason.udpLength']
+]);
+const reasonLabel = reason => reasonKeys.has(reason) ? t(reasonKeys.get(reason)) : reason;
 
 async function openRun(id) {
   selectedRun = id;
@@ -841,14 +918,14 @@ function renderHistory() {
   el('history').replaceChildren(...(values.length ? values.map(value => tableRow([
     button(value.run_id, () => { void openRun(value.run_id); }),
     scenarioName(value.preview.scenario_id), runMode(value), pill(stateLabel(value.state), stateTone(value.state))
-  ])) : [tableRow(['No runs recorded', '—', '—', '—'])]));
+  ])) : [tableRow([t('history.empty'), unavailable(), unavailable(), unavailable()])]));
   el('recent').replaceChildren(...(values.length ? values.slice(0,3).map(value => {
     const line = node('div');
     const title = node('div',null,'row');
     title.append(button(value.run_id, () => { void openRun(value.run_id); }), pill(stateLabel(value.state), stateTone(value.state)));
-    line.append(title, node('p', scenarioName(value.preview.scenario_id) + ' · ' + runMode(value)));
+    line.append(title, node('p', t('history.recentDescription', {scenario:scenarioName(value.preview.scenario_id), mode:runMode(value)})));
     return line;
-  }) : [node('p','No runs recorded')]));
+  }) : [node('p',t('history.empty'))]));
   if (page === 'detail') renderDetail();
 }
 function renderDetail() {
@@ -859,34 +936,39 @@ function renderDetail() {
   const rejected = results.filter(item => item.actual === 'Rejected').length;
   const matched = results.filter(item => item.actual === item.expected).length;
   const received = results.reduce((sum, item) => sum + item.received, 0);
-  text('page-subtitle', [value.run_id, scenarioName(value.preview.scenario_id), runMode(value)].join(' · '));
+  text('page-subtitle', t('history.detailDescription', {run:value.run_id, scenario:scenarioName(value.preview.scenario_id),
+    mode:runMode(value), date:i18n.dateTime(value.preview.created_at_ms)}));
   status(el('detail-status'), stateLabel(value.state), stateTone(value.state));
   el('detail-metrics').replaceChildren(...(offline ? [
-    metric('Samples', fmt(results.length), fmt(value.sample.sent) + ' packets sent'),
-    metric('Received', fmt(received), 'Delivered to the validator'),
-    metric('Accepted', fmt(results.length - rejected), fmt(rejected) + ' rejected'),
-    metric('Expectations met', matched + ' / ' + results.length, matched === results.length ? 'All results matched' : 'Unexpected results')
+    metric(t('result.samples'), fmt(results.length), withCount('result.packetsSent', value.sample.sent)),
+    metric(t('result.received'), fmt(received), t('result.delivered')),
+    metric(outcomeLabel('Accepted'), fmt(results.length - rejected), t('result.rejectedCount', {count:fmt(rejected)})),
+    metric(t('result.expectations'), t('result.ratio', {matched:fmt(matched), total:fmt(results.length)}),
+      t(matched === results.length ? 'result.allMatched' : 'result.unexpected'))
   ] : liveMetrics(value)));
-  text('detail-note', offline ? 'Received counts samples delivered to the local validator.' : 'Received counts datagrams delivered to the local receiver.');
-  el('results').replaceChildren(...value.preview.profiles.map(profile => {
+  text('detail-note', t(offline ? 'history.offlineNote' : 'history.liveNote'));
+  el('results').replaceChildren(...value.preview.profiles.map((profile, index) => {
     const offlineSample = results.find(item => item.profile === profile.name);
     const validation = value.sample?.profiles?.find(item => item.name === profile.name)?.validation;
     const count = offlineSample?.received ?? validation?.received;
     const failed = validation && validation.received > 0 && validation.rejected > 0;
-    let actual = offlineSample?.actual ?? '—';
+    let actual = offlineSample?.actual;
+    let label;
     if (count && validation) {
-      actual = failed ? (validation.rejected === count ? 'Rejected'
-        : fmt(count - validation.rejected) + ' accepted · ' + fmt(validation.rejected) + ' rejected') : 'Accepted';
+      actual = failed ? 'Rejected' : 'Accepted';
+      if (failed && validation.rejected !== count) {
+        label = t('result.mixed', {accepted:fmt(count - validation.rejected), rejected:fmt(validation.rejected)});
+      }
     }
     const match = offlineSample ? offlineSample.expected === offlineSample.actual : count ? !failed : null;
-    const name = node('div', profile.name);
+    const name = node('div', forecastName(profile, index));
     name.append(node('small',sampleLabel(profile)));
-    if (offlineSample?.reason) name.append(node('small', offlineSample.reason));
-    const protocol = profile.packet?.message.protocol.toUpperCase() ?? (value.preview.live_eligible ? 'UDP' : '—');
+    if (offlineSample?.reason) name.append(node('small', reasonLabel(offlineSample.reason)));
+    const protocol = profile.packet?.message.protocol.toUpperCase() ?? (value.preview.live_eligible ? 'UDP' : unavailable());
     return tableRow([
       pill(protocol), name, fmt(count),
-      pill(actual, actual === 'Accepted' ? 'good' : actual === '—' ? '' : 'warn'),
-      pill(match == null ? '—' : match && offlineSample?.expected === 'Rejected' ? 'Yes · expected rejection' : yesNo(match),
+      pill(label ?? (actual ? outcomeLabel(actual) : unavailable()), actual === 'Accepted' ? 'good' : actual ? 'warn' : ''),
+      pill(match == null ? unavailable() : match && offlineSample?.expected === 'Rejected' ? t('result.yesExpectedRejection') : yesNo(match),
         match == null ? '' : match ? 'good' : 'bad')
     ]);
   }));
@@ -917,9 +999,9 @@ function ingest(event, data) {
   } else if (event === 'receipt' && data.run_id === activeRunId) {
     const receipt = data.receipt;
     if (receipt.status === 'applied' && receipt.evidence?.effective_ms !== undefined) {
-      markers.push({time:receipt.evidence.effective_ms, label:stateLabel(receipt.evidence.state)});
+      markers.push({time:receipt.evidence.effective_ms, state:receipt.evidence.state});
     }
-    text('message', receipt.command_id + ' · ' + receipt.status);
+    setMessage('message', () => t('receipt.event', {id:receipt.command_id, status:receiptLabel(receipt.status)}));
   }
 }
 async function listen(signal) {
@@ -929,10 +1011,10 @@ async function listen(signal) {
       if (lastId !== undefined) headers['Last-Event-ID']=lastId;
       const response = await fetch('/events', { headers, signal, cache:'no-store', credentials:'omit' });
       if (!response.ok) {
-        if (response.status===401 || response.status===403) return status(el('connection'), 'Access denied', 'bad');
+        if (response.status===401 || response.status===403) return connection('connection.denied', 'bad');
         throw Error(String(response.status));
       }
-      status(el('connection'), 'Connected · ' + catalog.role, 'good');
+      connection('connection.connected', 'good');
       const reader = response.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
@@ -955,7 +1037,7 @@ async function listen(signal) {
       if (signal.aborted) return;
     }
     if (!signal.aborted) {
-      status(el('connection'), 'Reconnecting · ' + (lastSeen?.toLocaleTimeString() ?? '—'), 'warn');
+      connection('connection.reconnecting', 'warn');
       await new Promise(resolve => setTimeout(resolve,650));
     }
   }
@@ -971,7 +1053,7 @@ function disconnect() {
   runs.clear();
   el('login').hidden = false;
   el('disconnect').hidden = true;
-  status(el('connection'), 'Disconnected');
+  connection('connection.disconnected');
   draftChanged();
   renderRun();
   renderHistory();
@@ -991,19 +1073,20 @@ el('login').addEventListener('submit', async event => {
     catalog = value;
     writable = catalog.role === 'operator';
     const scenario = el('scenario').value, environment = el('environment').value;
-    el('scenario').replaceChildren(...catalog.scenarios.map(item => new Option(scenarioName(item.scenario_id),item.scenario_id)));
+    el('scenario').replaceChildren(...catalog.scenarios.map(({scenario_id:id}) =>
+      ['local','offline'].includes(id) ? localizedOption('scenario.' + id, id) : new Option(id, id)));
     if (catalog.scenarios.some(item => item.scenario_id === scenario)) el('scenario').value = scenario;
-    el('environment').replaceChildren(new Option('Offline preview',''),
-      ...catalog.environments.map(item => new Option(item.id,item.id)));
+    el('environment').replaceChildren(localizedOption('environment.offline', ''),
+      ...catalog.environments.map(({id}) => id === 'loopback' ? localizedOption('environment.loopback', id) : new Option(id, id)));
     el('environment').value = environment;
     renderPresetOptions(loadedPreset?.preset_id ?? '');
     const limits = catalog.limits;
     el('rate').max = limits.max_pps;
-    text('limits', ['Limits',fmt(limits.max_pps) + ' pps',limits.max_active_secs + ' s active',
-      limits.max_wall_secs + ' s wall time',fmt(limits.max_attempts) + ' packets'].join(' · '));
+    setMessage('limits', () => t('draft.limits', {rate:fmt(limits.max_pps),
+      active:fmt(limits.max_active_secs), wall:fmt(limits.max_wall_secs), packets:fmt(limits.max_attempts)}));
     el('login').hidden = true;
     el('disconnect').hidden = false;
-    status(el('connection'), 'Connected · ' + catalog.role, 'good');
+    connection('connection.connected', 'good');
     renderProfiles();
     syncDraft();
     controller = new AbortController();
@@ -1017,7 +1100,7 @@ el('login').addEventListener('submit', async event => {
 });
 el('disconnect').onclick = disconnect;
 document.querySelectorAll('[data-page]').forEach(item => {
-  item.onclick = () => { text('message',''); showPage(item.dataset.page); };
+  item.onclick = () => { setMessage('message'); showPage(item.dataset.page); };
 });
 el('edit-config').onclick = () => showPage('experiment');
 el('view-runs').onclick = el('back-runs').onclick = () => showPage('runs');
@@ -1064,7 +1147,7 @@ async function startRun() {
     showPage('overview');
   } catch (error) {
     if (epoch !== session) return;
-    if (error.status === 409 && error.message === 'preview_unavailable' && preview === source) showPreview();
+    if (error.status === 409 && error.code === 'preview_unavailable' && preview === source) showPreview();
     report(error);
   } finally {
     if (epoch === session) { starting = false; updateStart(); }
@@ -1089,7 +1172,9 @@ async function control(action) {
       const value = await request(path);
       if (epoch === session) selectRun(value, false);
     }
-    if (epoch === session) text('message', action.kind.replaceAll('_', ' ') + ' · ' + receipt.status);
+    if (epoch === session) setMessage('message', () => t('receipt.command', {
+      command:commandLabel(action.kind), status:receiptLabel(receipt.status)
+    }));
   } catch (error) { if (epoch === session) report(error); }
 }
 el('controls').addEventListener('click', event => {
@@ -1097,8 +1182,8 @@ el('controls').addEventListener('click', event => {
   if (!kind || !run || !writable) return;
   if (kind === 'stop') {
     el('confirm').returnValue = 'no';
-    text('confirm-text', 'Stop ' + run.run_id + '?');
     const runId = run.run_id;
+    setMessage('confirm-text', () => t('live.confirmStop', {run:runId}));
     el('confirm').addEventListener('close', () => {
       if (el('confirm').returnValue === 'yes' && run?.run_id === runId) void control({kind});
     }, {once:true});
@@ -1109,19 +1194,33 @@ el('chart-range').oninput = draw;
 el('follow').onchange = () => { el('chart').dataset.end = samples.at(-1)?.t_ms ?? 0; draw(); };
 el('pcap-form').addEventListener('submit', async event => {
   event.preventDefault();
-  if (!writable) return text('pcap-result', 'Connect as an operator to preview a capture.');
+  if (!writable) return setMessage('pcap-result', () => t('pcap.operator'));
   const file = el('capture').files[0];
-  if (file.size > 16383) return text('pcap-result','Choose a classic PCAP smaller than 16 KiB.');
+  if (file.size > 16383) return setMessage('pcap-result', () => t('pcap.tooLarge'));
   try {
     const result = await request('/api/pcap/preview', {bytes:Array.from(new Uint8Array(await file.arrayBuffer()))});
-    text('pcap-result', result.records.length + ' records · ' + result.format);
+    setMessage('pcap-result', () => t('pcap.result', {records:withCount('pcap.records', result.records.length),
+      format:translatedCode('pcap.format', result.format, result.format)}));
   } catch (error) { report(error); }
 });
+function renderLanguage() {
+  document.title = t('page.overview.title');
+  el('language').value = i18n.locale;
+  i18n.apply();
+  renderMessages();
+  renderPreview();
+  renderRun();
+  renderHistory();
+  if (page !== 'detail') showPage(page);
+  else text('page-title', t('page.detail.title'));
+}
+el('language').replaceChildren(...i18n.languageOptions());
+el('language').onchange = () => {
+  i18n.setLanguage(el('language').value, true);
+  renderLanguage();
+};
 renderProfiles();
-syncDraft();
-renderRun();
-renderHistory();
-draw();
+renderLanguage();
 </script>
 </body>
 </html>

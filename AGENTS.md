@@ -80,7 +80,16 @@ cargo xtask soak --minutes N             # 占位，未实现
 - 所有页面统一遵循[仓库级界面风格基准](docs/design/ui-style-guide.md)。设计和实现都应优先复用已有组件与样式约定。
 - 交付时附对应 Figma 画板链接。实现页面后用浏览器核对关键布局和状态，并在 PR 说明与设计稿的差异。
 
-## 5. 不要做
+## 5. 可展示页面的国际化
+
+- 所有面向用户的页面、控制台和本地 SPA 都提供英语 `en` 与简体中文 `zh-CN` 的基本支持，并按可扩展多语言的方式实现。
+- 可展示文本使用稳定的语义键和具名参数。页面标题、导航、按钮、校验、错误、空状态、历史详情、`aria-label` 等辅助技术文本都走统一翻译入口，不能在渲染逻辑中散落不可翻译的完整句子。
+- 日期、时间、数字、百分比和复数使用 `Intl` 格式化。新增语言只添加资源并在语言注册表登记，不修改请求字段、枚举值、API 错误码或存储格式。
+- 首次访问按浏览器语言和文字体系匹配，无法匹配时回退英语。缺失译文逐键回退英语。语言选择持久化，切换时同步更新 `<html lang>`，并保留当前草稿、预览和所选运行。
+- 资源文件必须保持键集合和具名参数一致。页面改动至少补资源一致性测试，并在浏览器检查英语、简体中文、偏好持久化、逐键回退和切换后的状态保留。
+- 新增语言时以英语资源为模板，在对应页面的语言资源目录添加文件，在注册表登记 BCP 47 标签和显示名称，并更新资源一致性验证。
+
+## 6. 不要做
 
 - 不要在 Windows 宿主直接 `cargo build/test`（无工具链，且 BPF 构建需要 Linux）。
 - 不要跑 `sudo cargo test`：特权只属于 e2e/attach。
@@ -90,7 +99,7 @@ cargo xtask soak --minutes N             # 占位，未实现
 - 不要删除 `probe-backup-*.bundle`、`.git`、`verification/run_perf.sh`。
 - 不要在 `control-center/` 里假定宿主 JDK 可用（宿主是 17，项目要 21），也不要在宿主调 `make`（没有）。
 
-## 6. control-center（第二个子系统）
+## 7. control-center（第二个子系统）
 
 - 入口文档：`control-center/README.md`（四个镜像的边界、拓扑端口、compose/k3d、Liquibase 双库、
   审计表 append-only、“已经有的 / 还没有的”清单）。**先读它再动手**，那里的“还没有的”是刻意声明的范围，不是 TODO 遗漏。
@@ -99,7 +108,7 @@ cargo xtask soak --minutes N             # 占位，未实现
   Rust 侧的 `ci.yml` 不会因为改这里而跑。
 - 与 Rust 侧的关系：k3d 侧 agent 通道已由 E8 接线（`cc-agents` 命名空间 + 两个 TLS secret + 单向 netpol，验收脚本 `control-center/scripts/k3d-agent-check.sh`）；E8-5 起样本真机上报端到端已验证（`chain-check.sh` 的 `report_sample` 字段对账 + `truncated` 场景，见 `verification/REPORT-e8.md`），特权 agent 容器见 ADR-0013 / E10；`probe` 二进制本身仍只写本地 CSV，上报由 `probe-agent` 承担。
 
-## 7. 文档索引
+## 8. 文档索引
 
 | 想知道 | 读 |
 |---|---|
@@ -117,7 +126,7 @@ cargo xtask soak --minutes N             # 占位，未实现
 
 工作区外层的 `AGENTS.md` 只是指向本文件的指针；内容以本文件为准。文档只保留单一来源，不要在工作区外层或其它目录复制一份。
 
-## 8. Codex 运行时约定
+## 9. Codex 运行时约定
 
 从外层工作区启动时，先读本文件。以下路径均以仓库根为准。Codex 不加载 dsh 的 `AGENTS.local.md`。
 
