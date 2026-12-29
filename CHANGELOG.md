@@ -40,7 +40,7 @@
 
 ### Changed
 
-- Traffic Console 支持编辑 DNS 与 UDP Profile、按占比预览包数、校验本地离线样本并在运行详情中查看逐 Profile 证据，见[控制台 HTTP 验收测试](traffic/tests/console_http.rs)（本 PR）。
+- Traffic Console 支持编辑 DNS 与 UDP Profile、按占比预览包数、校验本地离线样本并在运行详情中查看逐 Profile 证据，见[控制台 HTTP 验收测试](traffic/tests/console_http.rs)（#76）。
 - `control-center/scripts/e10-check.sh` / `e10-faildump.sh` 与 `.github/workflows/e10.yml` 更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`（同步 `out/ci/chain/`、`CHAIN_FRAMES_DIR` / `CHAIN_EVIDENCE_ROOT`、artifact `chain-evidence-*`、并发组 `chain-*`）；`chain-check.sh` 新增 step 7 查询 API 对账（summary/windows/samples/timeseries/topn + 3 个负向，PG 作 oracle）并由 L3 覆盖（本 PR）。
 - 评审规则从“需要 GitHub approve”降为“≥1 条实质评审 + 自检清单逐条勾”，`reviewDecision` 允许为空（本 PR，理由见 `docs/PROCESS.md` §4）。
 - PR 大小门定为 `additions ≤ 400` 且 `changedFiles ≤ 20`，超出需写拆分理由（本 PR，依据 #3/#5/#6 的体量）。
