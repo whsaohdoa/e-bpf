@@ -122,6 +122,26 @@ class ConfigDocumentValidatorTest {
                 "config.invalid_document", "dst_ports");
     }
 
+    @Test
+    void rejectsDstAddressCidrsAndFamilyConflicts() {
+        assertRejected(VALID_DOCUMENT.replace("dst_addr: \"10.0.2.5\"", "dst_addr: \"10.0.2.0/24\""),
+                "config.invalid_document", "single address");
+        assertRejected(VALID_DOCUMENT.replace("dst_addr: \"10.0.2.5\"", "dst_addr: \"fd00:99::1\""),
+                "config.invalid_document", "address family");
+        assertRejected(VALID_DOCUMENT.replace("FAMILY_IPV4", "FAMILY_ANY")
+                        .replace("dst_addr: \"10.0.2.5\"", "dst_addr: \"fd00:99::1\""),
+                "config.invalid_document", "conflicting address families");
+    }
+
+    @Test
+    void rejectsIcmpDestinationPortsAndTooManyPorts() {
+        assertRejected(VALID_DOCUMENT.replace("L4_PROTOCOL_TCP", "L4_PROTOCOL_ICMP"),
+                "config.invalid_document", "ICMP");
+        String ports = VALID_DOCUMENT.replace("dst_ports: 8080",
+                "dst_ports: 1\n                dst_ports: 2\n                dst_ports: 3\n                dst_ports: 4\n                dst_ports: 5\n                dst_ports: 6\n                dst_ports: 7\n                dst_ports: 8\n                dst_ports: 9");
+        assertRejected(ports, "config.invalid_document", "at most 8");
+    }
+
     private static void assertRejected(String textproto, String errorCode, String detailContains) {
         AgentRpcException failure = null;
         try {

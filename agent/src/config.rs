@@ -298,19 +298,49 @@ fn check_match(index: usize, rule: &pb::Rule) -> Result<(), Rejection> {
             rule_match.protocol
         )));
     }
-    if let Some(text) = rule_match.src_prefix.as_deref() {
-        parse_cidr(text).map_err(|err| {
+    let src = if let Some(text) = rule_match.src_prefix.as_deref() {
+        Some(parse_cidr(text).map_err(|err| {
             invalid(format!(
                 "rules[{index}] src_prefix {text:?} is invalid: {err}"
             ))
-        })?;
-    }
-    if let Some(text) = rule_match.dst_addr.as_deref() {
-        parse_cidr(text).map_err(|err| {
+        })?)
+    } else {
+        None
+    };
+    let dst = if let Some(text) = rule_match.dst_addr.as_deref() {
+        if text.contains('/') {
+            return Err(invalid(format!(
+                "rules[{index}] dst_addr {text:?} must be a single address, not a CIDR"
+            )));
+        }
+        Some(parse_cidr(text).map_err(|err| {
             invalid(format!(
                 "rules[{index}] dst_addr {text:?} is invalid: {err}"
             ))
-        })?;
+        })?)
+    } else {
+        None
+    };
+    let family = match pb::Family::try_from(rule_match.family) {
+        Ok(pb::Family::Ipv4) => Some(FAMILY_IPV4),
+        Ok(pb::Family::Ipv6) => Some(FAMILY_IPV6),
+        Ok(pb::Family::Any) => None,
+        Err(_) => unreachable!("family was checked above"),
+    };
+    if let Some(expected) = family
+        && (src.is_some_and(|value| value.family != expected)
+            || dst.is_some_and(|value| value.family != expected))
+    {
+        return Err(invalid(format!(
+            "rules[{index}] match.family {expected} conflicts with an address family"
+        )));
+    }
+    if let (Some(src), Some(dst)) = (src, dst)
+        && src.family != dst.family
+    {
+        return Err(invalid(format!(
+            "rules[{index}] src_prefix and dst_addr have conflicting address families"
+        )));
     }
     if rule_match.dst_ports.len() > MAX_RULE_PORTS {
         return Err(invalid(format!(
@@ -325,6 +355,15 @@ fn check_match(index: usize, rule: &pb::Rule) -> Result<(), Rejection> {
                 "rules[{index}] dst_ports contains {port} outside 1..=65535"
             )));
         }
+    }
+    if matches!(
+        pb::L4Protocol::try_from(rule_match.protocol),
+        Ok(pb::L4Protocol::Icmp | pb::L4Protocol::Icmpv6)
+    ) && !rule_match.dst_ports.is_empty()
+    {
+        return Err(invalid(format!(
+            "rules[{index}] ICMP protocols cannot be combined with dst_ports"
+        )));
     }
 
     Ok(())
@@ -913,6 +952,7 @@ mod tests {
         let rule_match = document.rules[0].r#match.as_mut().expect("match");
         rule_match.family = pb::Family::Any as i32;
         rule_match.protocol = pb::L4Protocol::Icmpv6 as i32;
+        rule_match.dst_ports.clear();
         assert_eq!(assert_accepted(&document).rule_count, 1);
     }
 
@@ -1039,7 +1079,12 @@ mod tests {
         ] {
             let mut document = base_document();
             document.rules = vec![rule(1)];
-            document.rules[0].r#match.as_mut().expect("match").family = family as i32;
+            let rule_match = document.rules[0].r#match.as_mut().expect("match");
+            rule_match.family = family as i32;
+            if family == pb::Family::Ipv6 {
+                rule_match.src_prefix = Some("fd00:99::/64".to_owned());
+                rule_match.dst_addr = Some("fd00:99::1".to_owned());
+            }
             assert_eq!(assert_accepted(&document).rules[0].family, expected);
         }
         for (protocol, expected) in [
@@ -1051,7 +1096,11 @@ mod tests {
         ] {
             let mut document = base_document();
             document.rules = vec![rule(1)];
-            document.rules[0].r#match.as_mut().expect("match").protocol = protocol as i32;
+            let rule_match = document.rules[0].r#match.as_mut().expect("match");
+            rule_match.protocol = protocol as i32;
+            if matches!(protocol, pb::L4Protocol::Icmp | pb::L4Protocol::Icmpv6) {
+                rule_match.dst_ports.clear();
+            }
             assert_eq!(assert_accepted(&document).rules[0].protocol, expected);
         }
         for (action, expected) in [
@@ -1095,6 +1144,47 @@ mod tests {
     }
 
     #[test]
+    fn dst_addr_is_a_single_literal_and_address_families_must_agree() {
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        let rule_match = document.rules[0].r#match.as_mut().expect("match");
+        rule_match.dst_addr = Some("10.0.2.0/24".to_owned());
+        let rejection = assert_invalid(&document);
+        assert!(rejection.detail.contains("single address"), "{rejection}");
+
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        let rule_match = document.rules[0].r#match.as_mut().expect("match");
+        rule_match.family = pb::Family::Ipv4 as i32;
+        rule_match.dst_addr = Some("fd00:99::1".to_owned());
+        let rejection = assert_invalid(&document);
+        assert!(rejection.detail.contains("address family"), "{rejection}");
+
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        let rule_match = document.rules[0].r#match.as_mut().expect("match");
+        rule_match.src_prefix = Some("10.0.1.0/24".to_owned());
+        rule_match.dst_addr = Some("fd00:99::1".to_owned());
+        rule_match.family = pb::Family::Any as i32;
+        let rejection = assert_invalid(&document);
+        assert!(
+            rejection.detail.contains("conflicting address families"),
+            "{rejection}"
+        );
+    }
+
+    #[test]
+    fn icmp_rules_cannot_carry_destination_ports() {
+        let mut document = base_document();
+        document.rules = vec![rule(1)];
+        let rule_match = document.rules[0].r#match.as_mut().expect("match");
+        rule_match.protocol = pb::L4Protocol::Icmp as i32;
+        rule_match.dst_ports = vec![53];
+        let rejection = assert_invalid(&document);
+        assert!(rejection.detail.contains("ICMP") && rejection.detail.contains("dst_ports"));
+    }
+
+    #[test]
     fn host_bits_are_masked_in_the_source_prefix() {
         let mut document = base_document();
         document.rules = vec![rule(1)];
@@ -1115,6 +1205,9 @@ mod tests {
             .as_mut()
             .expect("match")
             .src_prefix = Some("fd00:99::beef/64".to_owned());
+        let rule_match = document.rules[0].r#match.as_mut().expect("match");
+        rule_match.family = pb::Family::Ipv6 as i32;
+        rule_match.dst_addr = Some("fd00:99::1".to_owned());
         let entry = assert_accepted(&document).rules[0];
         assert_eq!(entry.src_family, FAMILY_IPV6);
         assert_eq!(entry.src_prefix_len, 64);

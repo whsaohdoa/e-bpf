@@ -749,7 +749,7 @@ enum Direction {
 | `priority` | 1–1000，文档内唯一；小者先匹配 |
 | `enabled` | `false` 的规则**仍占下标**（保证 `key_hash` 里的序号稳定），执行时跳过 |
 | `match.family` / `match.protocol` | 见 §4.2 枚举 |
-| `match.src_prefix` / `match.dst_addr` | CIDR / 单地址文本；不设 = 不限 |
+| `match.src_prefix` / `match.dst_addr` | `src_prefix` 是 CIDR，`dst_addr` 是不带 `/` 的单地址文本；不设 = 不限。两者显式地址族必须一致，并且必须与 `match.family`（非 ANY 时）一致 |
 | `match.dst_ports` | 最多 8 个（`MAX_RULE_PORTS`），每个 1–65535；空 = 不限；超过 8 个拒绝：`config.invalid_document` |
 | `action` | `PASS` / `BLOCK` |
 
@@ -757,6 +757,7 @@ enum Direction {
 
 1. **`DEFAULT_ACTION_PASS = 0` 在 proto3 里被省略**，所以文档 A 的 12 字节里**没有** `default_action` 字段。缺这个字段 = pass，不是「非法」。`DROP` 的编码值为 1，E6-a agent 按 §6.3 拒绝该配置。默认策略变更归 E6-b。
 2. `grace_ms <= window_ms` 与「`priority` 唯一」proto 表达不了，靠代码校验。
+3. `ICMP`/`ICMPV6` 的数据面目的端口恒为 0，带 `dst_ports` 的组合直接拒绝，避免发布永远无法命中的规则。
 
 ### 6.3 能力协商（防「ack applied 但没落地」）
 

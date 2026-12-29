@@ -765,6 +765,19 @@ fn case_e09_rule_hot_update() {
         .expect("e09: publish generation 1");
     assert_eq!(first.config_generation, 1);
     assert_eq!(probe.config().config_generation, 1);
+    // A retry after a CONFIG write/read-back interruption must first observe
+    // the published generation.  The driver treats this same pair as an
+    // idempotent success and does not rewrite the active RULES slot.
+    let retry = probe
+        .apply_config(probe_config(1, window_ns), &[rule(PASS_PORT)])
+        .expect("e09: retry generation 1");
+    assert_eq!(retry.config_generation, 1);
+
+    // Generation 3 maps to the same slot as the active generation 1.  The
+    // driver must reject it before writing RULES, leaving generation 1 live.
+    let conflict = probe.apply_config(probe_config(3, window_ns), &[rule(PASS_PORT)]);
+    assert!(conflict.is_err(), "e09: same-slot update must fail");
+    assert_eq!(probe.config().config_generation, 1);
 
     // The same fixture changes from blocked to unmatched. No IP address or
     // socket is needed on this pair, even when E-08 runs concurrently.
@@ -772,7 +785,6 @@ fn case_e09_rule_hot_update() {
     let frame = env.frame("ipv4_udp.bin");
     let path = env.aggregates_csv();
     wait_window_start(window_ns);
-    let start = net::monotonic_ns() / window_ns;
     assert_eq!(sender.send_repeat(&frame, BURST).unwrap(), BURST);
     wait_for("e09: generation 1 burst in STATS", || {
         (probe.kernel_counters().packets_total >= BURST as u64).then_some(())
@@ -792,9 +804,26 @@ fn case_e09_rule_hot_update() {
     assert_eq!(old[0].count, BURST as u64);
     assert_eq!(env.samples().len(), 1, "e09: old sample flushed at apply");
 
-    wait_for("e09: fresh generation 2 window", || {
+    // Keep the same flow going through a second successful switch.  Generation
+    // 3 now targets the slot vacated by generation 1, so it is safe to publish.
+    let second_packets = probe.kernel_counters().packets_total;
+    assert_eq!(sender.send_repeat(&frame, BURST).unwrap(), BURST);
+    wait_for("e09: generation 2 burst in STATS", || {
+        (probe.kernel_counters().packets_total >= second_packets + BURST as u64).then_some(())
+    });
+    probe.drain();
+    let third = probe
+        .apply_config(probe_config(3, window_ns), &[rule(PASS_PORT)])
+        .expect("e09: publish generation 3");
+    assert_eq!(third.config_generation, 3);
+    assert_eq!(probe.config().config_generation, 3);
+    let published = env.aggs();
+    assert_eq!(published.len(), 2, "e09: two old rows at second switch");
+    let generation3_start = net::monotonic_ns() / window_ns;
+
+    wait_for("e09: fresh generation 3 window", || {
         let now = net::monotonic_ns();
-        (now / window_ns > start && now % window_ns < window_ns / 10).then_some(())
+        (now / window_ns > generation3_start && now % window_ns < window_ns / 10).then_some(())
     });
     assert_eq!(sender.send_repeat(&frame, BURST).unwrap(), BURST);
     let rows = wait_aggs_pumping(
@@ -804,14 +833,24 @@ fn case_e09_rule_hot_update() {
                 .tick(net::monotonic_ns())
                 .expect("e09: tick generation 2")
         },
-        |rows| total_count(rows) >= (2 * BURST) as u64,
+        |rows| total_count(rows) >= (3 * BURST) as u64,
     );
-    assert_eq!(rows.len(), 2, "e09: one row per generation: {rows:?}");
+    assert_eq!(rows.len(), 3, "e09: one row per generation: {rows:?}");
     assert_eq!(rows[0], old[0], "e09: old row changed");
-    assert!(rows[1].window_start_ms >= rows[0].window_end_ms, "{rows:?}");
-    assert!(rows[1].window_complete);
+    // A fast slot reuse can publish twice inside one time window.  The rows
+    // still remain distinct by action/rule and are flushed in publication
+    // order, so requiring a new window boundary here would miss that case.
+    assert!(
+        rows[1].window_start_ms >= rows[0].window_start_ms,
+        "{rows:?}"
+    );
+    assert_eq!(rows[1], published[1], "e09: second row changed");
+    assert!(!rows[1].window_complete);
     assert_eq!((rows[1].action.as_str(), rows[1].rule_id), ("pass", 0));
     assert_eq!(rows[1].count, BURST as u64);
+    assert!(rows[2].window_complete);
+    assert_eq!((rows[2].action.as_str(), rows[2].rule_id), ("block", 1));
+    assert_eq!(rows[2].count, BURST as u64);
     for row in &rows {
         assert_eq!((row.dst_port, row.protocol), (PASS_PORT, 17));
         assert!(!row.degraded && !row.sample_dropped, "{row:?}");
@@ -825,7 +864,7 @@ fn case_e09_rule_hot_update() {
     assert_eq!(summary.late_dropped, 0);
     assert_eq!(
         (summary.stats.agg_records, summary.stats.sample_rows),
-        (2, 2)
+        (3, 3)
     );
     assert_eq!(env.aggs(), rows);
     probe.detach();
