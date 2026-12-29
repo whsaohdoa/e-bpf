@@ -1,0 +1,8 @@
+.env
+.env.*
+*.fig
+*.log
+*.tmp
+/.tmp/
+/.cache/
+/exports/raw/
