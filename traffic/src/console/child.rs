@@ -10,7 +10,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::model::{Limits, RunSnapshot};
+use super::{
+    model::{Limits, RunSnapshot},
+    packet,
+};
 use crate::{
     scenario::{self, Prefix, Scenario},
     schedule::Schedule,
@@ -239,6 +242,15 @@ pub(crate) fn snapshot_scenario(snapshot: &RunSnapshot) -> io::Result<Scenario> 
     scenario.seed = preview.seed;
     scenario.rate = preview.target_pps;
     scenario.threads = 1;
+    let packets = preview
+        .profiles
+        .iter()
+        .filter_map(|profile| profile.packet.clone())
+        .collect::<Vec<_>>();
+    if !packets.is_empty() {
+        packet::check(&packets, false)?;
+        packet::apply(&mut scenario, &packets)?;
+    }
     if scenario.profiles.len() != preview.profiles.len() {
         return Err(invalid("snapshot profiles do not match"));
     }
@@ -310,7 +322,7 @@ pub fn sender() -> io::Result<()> {
         fail_fast: true,
         threads: 1,
     };
-    let mut backend = Local::open(&run)?;
+    let mut backend = Local::open(&run)?.with_validation(&p.profiles);
     let out = RefCell::new(io::stdout().lock());
     write_frame(
         &mut *out.borrow_mut(),

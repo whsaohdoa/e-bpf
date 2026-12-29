@@ -8,7 +8,13 @@ use std::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::model::{Draft, Limits, Preview, ProfileForecast, RunSnapshot, ScenarioDescriptor};
+use super::{
+    model::{
+        Draft, Limits, Preview, ProfileForecast, ProfileSource, ProfileSourceError, RunSnapshot,
+        ScenarioDescriptor,
+    },
+    packet::{self, MAX_PROFILES},
+};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Environment {
@@ -33,6 +39,25 @@ impl Environment {
 struct ScenarioSource {
     toml: String,
     origin: String,
+}
+
+impl ScenarioSource {
+    fn descriptor(&self, id: &str) -> ScenarioDescriptor {
+        #[derive(serde::Deserialize)]
+        struct Defaults {
+            rate_pps: u64,
+            profile: Vec<serde::de::IgnoredAny>,
+        }
+
+        let defaults = toml::from_str::<Defaults>(&self.toml).ok();
+        ScenarioDescriptor {
+            scenario_id: id.to_owned(),
+            source: self.origin.clone(),
+            size_bytes: self.toml.len() as u64,
+            profile_count: defaults.as_ref().map(|value| value.profile.len()),
+            target_pps: defaults.map(|value| value.rate_pps),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -78,14 +103,7 @@ impl Catalog {
     pub fn scenarios(&self, max_bytes: u64) -> io::Result<Vec<ScenarioDescriptor>> {
         let mut scenarios = BTreeMap::new();
         for (id, source) in &self.scenarios {
-            scenarios.insert(
-                id.clone(),
-                ScenarioDescriptor {
-                    scenario_id: id.clone(),
-                    source: source.origin.clone(),
-                    size_bytes: source.toml.len() as u64,
-                },
-            );
+            scenarios.insert(id.clone(), source.descriptor(id));
         }
         if let Some(root) = &self.registered_root {
             let root = fs::canonicalize(root)?;
@@ -107,14 +125,7 @@ impl Catalog {
                 let Ok(source) = self.scenario_source(id, max_bytes) else {
                     continue;
                 };
-                scenarios.insert(
-                    id.to_owned(),
-                    ScenarioDescriptor {
-                        scenario_id: id.to_owned(),
-                        source: source.origin,
-                        size_bytes: source.toml.len() as u64,
-                    },
-                );
+                scenarios.insert(id.to_owned(), source.descriptor(id));
             }
         }
         Ok(scenarios.into_values().collect())
@@ -206,6 +217,9 @@ impl PreviewService {
         let sequence = self.allocate_id()?;
         let preview_id = format!("preview-{sequence:016x}");
         let (preview, scenario_toml) = self.calculate(&draft, preview_id, now_ms)?;
+        if draft.offline_sample() {
+            return Err(invalid("Use offline validation for an offline sample."));
+        }
         let max_previews = self.limits.max_previews.max(1);
         while self.cache.len() >= max_previews {
             if let Some(oldest) = self.cache.keys().next().cloned() {
@@ -265,6 +279,7 @@ impl PreviewService {
             preview: cached.preview,
             scenario_toml,
             idempotency_key,
+            offline_results: Vec::new(),
         };
         self.cache.remove(preview_id);
         Ok(snapshot)
@@ -274,11 +289,45 @@ impl PreviewService {
         self.normalized_draft(draft).map(|_| ())
     }
 
+    pub(crate) fn preset_digest(&self, draft: &Draft) -> io::Result<String> {
+        self.calculate(draft, String::new(), 0)
+            .map(|(preview, _)| preview.config_digest)
+    }
+
+    pub(crate) fn offline_snapshot(
+        &mut self,
+        draft: &Draft,
+        now_ms: u64,
+        request_id: String,
+    ) -> io::Result<RunSnapshot> {
+        let (preview, scenario_toml) = self.calculate(draft, String::new(), now_ms)?;
+        if !draft.offline_sample() {
+            return Err(
+                ProfileSourceError("offline_validation_requires_custom_offline_sample").into(),
+            );
+        }
+        let sequence = self.allocate_id()?;
+        Ok(RunSnapshot {
+            version: 1,
+            run_id: format!("run-{now_ms:013}-{sequence:016x}"),
+            preview,
+            scenario_toml,
+            idempotency_key: request_id,
+            offline_results: draft
+                .packet_profiles
+                .iter()
+                .enumerate()
+                .map(|(index, profile)| profile.message.validate_sample(index))
+                .collect(),
+        })
+    }
+
     pub(crate) fn catalog_json(&self) -> io::Result<serde_json::Value> {
         Ok(serde_json::json!({
             "scenarios": self.catalog.scenarios(self.limits.max_scenario_bytes)?,
             "environments": self.catalog.environments(),
             "limits": self.limits,
+            "max_packet_profiles": MAX_PROFILES,
         }))
     }
 
@@ -286,6 +335,7 @@ impl PreviewService {
         &self,
         draft: &Draft,
     ) -> io::Result<(ScenarioSource, crate::scenario::Scenario, u64)> {
+        draft.validate_profile_source()?;
         if !valid_id(&draft.scenario_id) {
             return Err(invalid("invalid scenario id"));
         }
@@ -318,12 +368,22 @@ impl PreviewService {
             return Err(invalid("target_pps exceeds configured limit"));
         }
         scenario.rate = rate;
-        apply_weights(&mut scenario, &draft.weights)?;
-        if let Some(environment_id) = &draft.environment_id {
+        match draft.profile_source {
+            ProfileSource::Scenario => apply_weights(&mut scenario, &draft.weights)?,
+            ProfileSource::Custom => {
+                let offline = draft.offline_sample();
+                packet::check(&draft.packet_profiles, offline)?;
+                if offline {
+                    return Ok((source, scenario, 0));
+                }
+                packet::apply(&mut scenario, &draft.packet_profiles)?;
+            }
+        }
+        if let Some(id) = &draft.environment_id {
             let environment = self
                 .catalog
                 .environments
-                .get(environment_id)
+                .get(id)
                 .ok_or_else(|| invalid("unknown environment id"))?;
             validate_live_scenario(&scenario, environment)?;
         }
@@ -348,16 +408,31 @@ impl PreviewService {
         let environment = draft
             .environment_id
             .as_ref()
+            .filter(|_| planned != 0)
             .and_then(|id| self.catalog.environments.get(id));
         let environment_revision = environment.map(|environment| environment.revision);
-        let live_eligible = match environment {
-            Some(environment) => {
-                validate_live_scenario(&scenario, environment)?;
-                true
+        let live_eligible = environment.is_some();
+        let profiles = if planned == 0 {
+            draft
+                .packet_profiles
+                .iter()
+                .enumerate()
+                .map(|(index, packet)| ProfileForecast {
+                    name: packet::profile_name(index),
+                    weight: packet.share,
+                    planned: 0,
+                    share: f64::from(packet.share) / 100.0,
+                    packet: Some(packet.clone()),
+                })
+                .collect()
+        } else {
+            let mut profiles = forecast(&scenario, planned);
+            for (profile, packet) in profiles.iter_mut().zip(&draft.packet_profiles) {
+                profile.share = f64::from(packet.share) / 100.0;
+                profile.packet = Some(packet.clone());
             }
-            None => false,
+            profiles
         };
-        let profiles = forecast(&scenario, planned);
         let fingerprint = Fingerprint {
             scenario_id: &draft.scenario_id,
             source: &source.origin,
@@ -383,7 +458,7 @@ impl PreviewService {
                 scenario_digest,
                 source: source.origin,
                 scenario_id: draft.scenario_id.clone(),
-                environment_id: draft.environment_id.clone(),
+                environment_id: draft.environment_id.clone().filter(|_| planned != 0),
                 environment_revision,
                 seed: scenario.seed,
                 limits_revision: self.limits_revision,
@@ -522,6 +597,7 @@ fn forecast(scenario: &crate::scenario::Scenario, planned: u64) -> Vec<ProfileFo
             weight: profile.weight,
             planned: count,
             share: count as f64 / planned as f64,
+            packet: None,
         })
         .collect()
 }
@@ -537,9 +613,11 @@ mod tests {
     fn draft() -> Draft {
         Draft {
             scenario_id: "local".into(),
+            profile_source: ProfileSource::Scenario,
             environment_id: Some("loopback".into()),
             seed: Some(42),
             weights: BTreeMap::new(),
+            packet_profiles: Vec::new(),
             target_pps: Some(1_000),
             active_secs: 1,
             wall_secs: 10,

@@ -5,6 +5,7 @@ pub mod export;
 pub mod http;
 mod manager;
 pub mod model;
+pub(crate) mod packet;
 pub mod pcap_index;
 pub mod preview;
 pub mod store;

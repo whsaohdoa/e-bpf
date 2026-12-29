@@ -8,7 +8,7 @@ use std::{
 
 use serde_json::{Value, json};
 use traffic::console::{
-    model::{Draft, Limits, RunSnapshot},
+    model::{Draft, Limits, ProfileSource, RunSnapshot},
     preview::{Catalog, PreviewService},
 };
 
@@ -110,6 +110,8 @@ fn snapshot(wall_secs: u64) -> (RunSnapshot, UdpSocket) {
     let preview = service
         .preview(
             Draft {
+                profile_source: ProfileSource::Scenario,
+                packet_profiles: Vec::new(),
                 scenario_id: "test".into(),
                 environment_id: Some("loopback".into()),
                 seed: None,

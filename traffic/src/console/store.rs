@@ -8,7 +8,7 @@ use std::{
 
 use sha2::Digest;
 
-use super::model::{Limits, Preset, RunSnapshot};
+use super::model::{Limits, Preset, ProfileSource, RunSnapshot};
 
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
@@ -280,8 +280,7 @@ impl WorkspaceStore {
             let Some(id) = id.strip_suffix(".json").filter(|id| valid_component(id)) else {
                 continue;
             };
-            let raw = fs::read(entry.path())?;
-            let preset: Preset = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+            let preset = self.read_preset(id)?;
             if preset.preset_id != id {
                 return Err(invalid("preset id does not match its file name"));
             }
@@ -296,7 +295,31 @@ impl WorkspaceStore {
             return Err(invalid("preset id is invalid"));
         }
         let raw = fs::read(self.root.join("presets").join(format!("{preset_id}.json")))?;
-        serde_json::from_slice(&raw).map_err(io::Error::other)
+        match serde_json::from_slice(&raw) {
+            Ok(preset) => Ok(preset),
+            Err(error) => {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&raw).map_err(io::Error::other)?;
+                let Some(draft) = value
+                    .get_mut("draft")
+                    .and_then(|draft| draft.as_object_mut())
+                else {
+                    return Err(io::Error::other(error));
+                };
+                if draft.contains_key("profile_source") {
+                    return Err(io::Error::other(error));
+                }
+                let source = match draft
+                    .get("packet_profiles")
+                    .and_then(|profiles| profiles.as_array())
+                {
+                    Some(profiles) if !profiles.is_empty() => ProfileSource::Custom,
+                    _ => ProfileSource::Scenario,
+                };
+                draft.insert("profile_source".into(), serde_json::to_value(source)?);
+                serde_json::from_value(value).map_err(io::Error::other)
+            }
+        }
     }
 
     pub(crate) fn create_preset(&self, preset: &Preset) -> io::Result<()> {
@@ -522,6 +545,8 @@ mod tests {
         let preview = service
             .preview(
                 Draft {
+                    profile_source: ProfileSource::Scenario,
+                    packet_profiles: Vec::new(),
                     scenario_id: "local".into(),
                     environment_id: Some("loopback".into()),
                     seed: Some(42),
@@ -535,6 +560,7 @@ mod tests {
             )
             .unwrap();
         RunSnapshot {
+            offline_results: Vec::new(),
             version: 1,
             run_id: run_id.into(),
             preview,

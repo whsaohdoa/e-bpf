@@ -12,9 +12,18 @@ use crate::{
     schedule::{Clock, Schedule},
 };
 
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct ProfileValidation {
+    pub received: u64,
+    pub rejected: u64,
+}
+
 pub trait Backend {
     fn send(&mut self, id: usize, packet: Tuple, ordinal: u64) -> io::Result<()>;
     fn drain(&mut self) -> io::Result<u64>;
+    fn profile_validation(&self, _id: usize) -> Option<ProfileValidation> {
+        None
+    }
 }
 pub struct Run<'a> {
     pub scenario: &'a Scenario,
@@ -128,10 +137,16 @@ impl Run<'_> {
                     0.0
                 }
             };
-            let profiles:Vec<_>=s.profiles.iter().enumerate().map(|(i,p)|json!({
-                "name":p.name,"sent":sent[i],"pps_1s":pps(sent[i]-last[i]),"weight":p.weight,
-                "tuple_hash":format!("{:016x}",seq.hashes[i])
-            })).collect();
+            let profiles: Vec<_> = s.profiles.iter().enumerate().map(|(i, p)| {
+                let mut profile = json!({
+                    "name":p.name,"sent":sent[i],"pps_1s":pps(sent[i]-last[i]),"weight":p.weight,
+                    "tuple_hash":format!("{:016x}",seq.hashes[i])
+                });
+                if let Some(validation) = backend.profile_validation(i) {
+                    profile["validation"] = json!(validation);
+                }
+                profile
+            }).collect();
             let total = sent.iter().sum::<u64>();
             let row = json!({
                 "t_ms":now.as_millis() as u64,
