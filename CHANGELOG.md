@@ -14,6 +14,8 @@
 
 ### Added
 
+- 控制中心校验 E6-c 分片配置并显示 Agent 分片能力，覆盖混合版本下发、ACK 与历史窗口对账。见 [E6 验收报告](verification/REPORT-e6.md#9-e6-c-控制中心发布与混合版本验收)。（#85）
+
 - 控制中心增加 S2-7 只读流量页，支持历史规则归因、窗口和样本下钻、Agent 配置回执及中英文切换。见 [S2-7 验收报告](verification/REPORT-s2-7-traffic.md)。（#84）
 
 - 控制中心可查询 Agent 的配置生效状态并按历史窗口归因规则命中，附真实 Agent 与 PostgreSQL 的端到端对账。见[内部查询 API](control-center/docs/query-api.md)。（#83）
