@@ -487,7 +487,7 @@ impl Settings {
             ipv4_prefix_len: BOOTSTRAP_IPV4_PREFIX_LEN,
             ipv6_prefix_len: BOOTSTRAP_IPV6_PREFIX_LEN,
             default_action: ACTION_PASS,
-            pad: [0; 5],
+            ..ProbeConfig::default()
         }
     }
 }

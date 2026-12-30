@@ -106,7 +106,7 @@ pub struct L3Info {
     pub src_port: u16,
     /// Destination port in network order for existing rules and observations.
     pub dst_port: u16,
-    /// IPv4 protocol / IPv6 base-header Next Header.
+    /// IPv4 protocol / IPv6 base Next Header or parsed fragment L4 protocol.
     pub protocol: u8,
     /// [`FAMILY_IPV4`] or [`FAMILY_IPV6`].
     pub family: u8,
@@ -350,13 +350,14 @@ fn parse_ipv4(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, Parse
         FRAG_NONE
     };
     let l4_offset = l3_offset + header_len;
-    let ((src_port, dst_port), l4) = if frag == FRAG_NON_FIRST {
-        ((0, 0), L4Info::unavailable(protocol))
+    let l4 = match frag {
+        FRAG_NON_FIRST => L4Info::unavailable(protocol),
+        _ => parse_l4(p, l4_offset, ip_end, protocol),
+    };
+    let (src_port, dst_port) = if frag == FRAG_NONE {
+        read_ports(p, l4_offset, protocol).unwrap_or_default()
     } else {
-        (
-            read_ports(p, l4_offset, protocol).unwrap_or_default(),
-            parse_l4(p, l4_offset, ip_end, protocol),
-        )
+        (l4.src_port, l4.dst_port)
     };
 
     let mut src = [0u8; 16];
@@ -433,10 +434,14 @@ fn parse_ipv6(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, Parse
                 };
                 let offset_flags = u16::from_be_bytes([header[2], header[3]]);
                 frag_off = (offset_flags >> 3) & 0x1fff;
-                frag = if frag_off == 0 {
-                    FRAG_FIRST
-                } else {
+                if frag_off == 0 && offset_flags & 1 == 0 {
+                    // An atomic fragment cannot seed the cache.
+                    break;
+                }
+                frag = if frag_off != 0 {
                     FRAG_NON_FIRST
+                } else {
+                    FRAG_FIRST
                 };
                 frag_id = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
                 frag_protocol = header[0];
@@ -453,11 +458,18 @@ fn parse_ipv6(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, Parse
         depth += 1;
     }
 
-    let (src_port, dst_port) = read_ports(p, payload_offset, base_protocol).unwrap_or_default();
     let l4 = match frag {
         FRAG_FIRST => parse_l4(p, cursor, ip_end, next),
         FRAG_NON_FIRST => L4Info::unavailable(frag_protocol),
         _ => parse_l4(p, payload_offset, ip_end, base_protocol),
+    };
+    let (src_port, dst_port, protocol) = match frag {
+        FRAG_FIRST => (l4.src_port, l4.dst_port, l4.protocol),
+        FRAG_NON_FIRST => (0, 0, frag_protocol),
+        _ => {
+            let ports = read_ports(p, payload_offset, base_protocol).unwrap_or_default();
+            (ports.0, ports.1, base_protocol)
+        }
     };
 
     let mut src = [0u8; 16];
@@ -470,7 +482,7 @@ fn parse_ipv6(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, Parse
         dst,
         src_port,
         dst_port,
-        protocol: base_protocol,
+        protocol,
         family: FAMILY_IPV6,
         l4,
         frag,
@@ -794,15 +806,15 @@ mod tests {
         frame.extend_from_slice(&ipv6(IPV6_NEXT_HOP_BY_HOP, [0; 16], [1; 16], &payload));
 
         let info = parse_ip(&frame[..]).expect("IPv6 first fragment is accepted");
-        assert_eq!(info.protocol, IPV6_NEXT_HOP_BY_HOP);
+        assert_eq!(info.protocol, IPPROTO_TCP);
         assert_eq!(info.frag, FRAG_FIRST);
         assert_eq!(info.frag_id, 0x1234);
         assert_eq!(info.frag_protocol, IPV6_NEXT_DEST);
-        assert_eq!(info.dst_port, 0);
+        assert_eq!(u16::from_be(info.dst_port), 443);
         assert_eq!(info.l4.protocol, IPPROTO_TCP);
         assert_eq!(u16::from_be(info.l4.dst_port), 443);
         assert_eq!(info.l4.tcp_flags(), Some(0x18));
-        assert_port_rule(&info, IPPROTO_TCP, 443, false);
+        assert_port_rule(&info, IPPROTO_TCP, 443, true);
 
         // ESP stops the walk even with a complete Fragment header later in the frame.
         frame[ETH_HDR_LEN + IPV6_HDR_LEN] = 50;
@@ -816,7 +828,7 @@ mod tests {
         frame.extend_from_slice(&ipv6(IPV6_NEXT_FRAGMENT, [0; 16], [1; 16], &payload));
 
         let info = parse_ip(&frame[..]).expect("IPv6 non-first fragment is accepted");
-        assert_eq!(info.protocol, IPV6_NEXT_FRAGMENT);
+        assert_eq!(info.protocol, IPPROTO_TCP);
         assert_eq!(info.frag_protocol, IPPROTO_TCP);
         assert_eq!(info.frag, FRAG_NON_FIRST);
         assert_eq!(info.frag_off, 8);
@@ -841,13 +853,15 @@ mod tests {
             frame.extend_from_slice(&ipv6(IPV6_NEXT_DEST, [0; 16], [1; 16], &payload));
 
             let info = parse_ip(&frame[..]).unwrap();
-            assert_eq!(info.protocol, IPV6_NEXT_DEST);
-            assert_eq!(info.dst_port, 0);
             if preceding == 7 {
+                assert_eq!(info.protocol, IPPROTO_UDP);
+                assert_eq!(u16::from_be(info.dst_port), 54);
                 assert_eq!(info.frag, FRAG_FIRST);
                 assert_eq!(info.l4.status, L4_COMPLETE);
                 assert_eq!(u16::from_be(info.l4.dst_port), 54);
             } else {
+                assert_eq!(info.protocol, IPV6_NEXT_DEST);
+                assert_eq!(info.dst_port, 0);
                 assert_eq!(info.frag, FRAG_NONE);
                 assert_eq!(info.l4.status, L4_UNAVAILABLE);
             }

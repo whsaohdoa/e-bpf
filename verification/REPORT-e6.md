@@ -101,3 +101,108 @@ E-09 扩展后在 aya-dev 真机通过。generation 1 的同代号重试成功�
 - 单跑 E-01 通过内核 verifier，已挂载程序的翻译后大小为 8272 B，由 `bpftool prog show` 读取。实际嵌入对象的反汇编显示入口帧 216 B、解析子程序 80 B、`memset` 无本地栈访问。按该内核的 32 B 取整和零深度帧下限，最长栈路径为 224 + 96 + 32 = 352 B。修复前 verifier 报告合并栈 576 B。
 - E-03 的 16 帧索引包含 9 个可解析帧。聚合计数、样本行数和 `packets_total` 均为 9，`STATS_FRAG_FIRST` 为 1。原有 CSV 列序、规则阻断与规则热更新断言在 L1/L2、E-08 和 E-09 通过。
 - L0 分别验证双边界 L4 元数据和 E6-a 规则输入。声明长度较短的帧保留既有观察端口，内部 L4 元数据按声明长度截断。IPv6 扩展链仍按 base Next Header 和零端口进入规则及报表。
+
+## 8. E6-c C2/C3 实现与复验（2026-12-30）
+
+- 实现：新增共享 `FRAG_CACHE` LRU hash，64K 条目，`FragKey`/`FragValue` 为 40/16 B。`frag_resolve` 在 generation 检查外运行，首片学习网络序端口、TCP flags 和 `bpf_ktime_get_ns()`，非首片按地址族、协议、ID 查询并按 `frag_ttl_ms` 判定。IPv6 只扫描设计允许的八层扩展头。未解析非首片默认 `XDP_DROP`，显式 `frag_policy=1` 时跳过端口谓词并保留其它规则。
+- ABI：`CONFIG_VERSION` 2→3。`ProbeConfig` 仍 32 B，偏移 0..26 保持，`frag_policy@27`、`frag_ttl_ms@28`。`STATS_LEN` 仍 14，`STATS_FRAG_*` 使用 4..7，E7 `STATS_FLOW_*` 8..13 未改。`RuleEntry`、`RuleTable`、`SampleEvent`、`AggKey` 和 CSV 16 列未改。agent protobuf 与 control-center proto 同步新增 8/9 字段，省略时使用 drop/2000 ms。
+### 8.1 验证退出码
+
+容器内的实际挂载点为 `/workspace`。验证使用独立挂载命名空间将同一仓库挂到 `/workspace/probe`，构建目录独立于宿主缓存。kernel 为 WSL2 `6.6.87.2-microsoft-standard-WSL2`。
+
+| 命令 | 最终退出码 | 结果 |
+|---|---:|---|
+| `cargo +nightly fmt --all -- --check` | 0 | 通过 |
+| `cargo clippy --workspace --exclude probe-ebpf --all-targets -- -D warnings` | 0 | 通过 |
+| `cargo xtask test --layer l0` | 0 | 316 通过（agent 152、probe 48、probe-common 43、traffic 73） |
+| `cargo xtask test --layer l1` | 0 | 3 通过 |
+| `cargo xtask test --layer l2` | 0 | 26 通过 |
+| `cargo xtask test --layer agent` | 0 | 216 通过 |
+| `cargo test --doc --workspace` | 0 | 通过 |
+| `cargo xtask bpf` | 0 | 通过 |
+| `cargo xtask e2e --case E-10` | 0 | 1 通过 |
+| `cargo xtask e2e --case E-11` | 0 | 1 通过 |
+| `cargo xtask e2e` | 0 | 默认构建 E-01…E-05、E-07…E-12 共 11 项通过，小 map E-06 通过 |
+| `cargo build --release -p probe` | 0 | 通过 |
+| `git diff --check` | 0 | 通过 |
+
+L0 实际覆盖 agent（152）、probe（48）、probe-common（43）和 traffic（73）四个 lib test target，共 316 项。traffic 的用例覆盖 GT 造流、帧/pcap 解析、控制台和对账。分片解析、缓存键、TTL、flags 与策略单测在 probe-common；E-10/E-11 通过真机 AF_PACKET 发送验证 traffic dataplane，不新增 traffic crate 专属的分片单测。
+
+首轮失败分别来自 IPv6 单测帧的切片长度（L0 退出 2）、clippy 的测试断言写法（101）、旧构建产物内嵌的路径及 e2e 子模块被识别成独立 L1 测试（相关 xtask 退出 2）。内核第一次加载也因 verifier 处理到 1,000,001 条达到上限（e2e 退出 2）。将前缀掩码改成两段 64 位运算后正式对象通过加载，L0 的全前缀范围断言和既有哈希向量通过。
+
+E-10 聚合六行合计 10 包，样本按现有键去重为五条。IPv4 generation 0 与规则启用后均可归并首片和命中的非首片，IPv6 Fragment→Destination Options→UDP 命中端口规则。两颗 CPU 的首片/命中计数槽分别为 1。E-11 的 `bpftool prog run` 返回 1 / 2 / 1，分别对应默认 drop、显式 pass 和无端口谓词规则的 block。
+
+### 8.2 Verifier 与性能
+
+| 指标 | main `b94ab1e` | C2/C3 |
+|---|---:|---:|
+| 内核翻译后字节 | 11168 | 14952 |
+| 8 B 指令槽数 | 1396 | 1869（+33.9%） |
+| JIT 字节 | 6681 | 8678 |
+| BPF ns/包，依次三轮 | 120.75 / 123.94 / 122.82 | 133.70 / 121.70 / 120.64 |
+| BPF ns/包，中位数 | 122.82 | 121.70（−0.9%） |
+
+对两个 release 二进制交替各跑三轮 `cargo xtask e2e --legacy --script run_perf.sh`，全部退出 0。单 UDP 端口、非分片、64 B、100,000 pps、5 s，generation 0，流观测关闭。每轮都发送并聚合 500,000 包，`sample_failed=0`、`agg_overflow=0`。BPF ns/包为 `bpftool` 的 `run_time_ns / run_cnt`。三轮耗时范围重叠，固定速率仅验证该负载。实际 `FRAG_CACHE` 为共享 `lru_hash`，65536 条，键 40 B、值 16 B，含内核开销的 `bytes_memlock=7865856`（7.50 MiB）。
+
+本轮未测物理 NIC、分片吞吐上限或 Java 控制面运行时。测试输出在 aya-dev 的 `/tmp/e6c-results`，E-10/E-11 的 CSV 和 verdict 在本轮构建目录 `/tmp/e6c-build/e2e`。
+
+### 8.3 traffic replay 性能补测
+
+使用仓库 `traffic` release 二进制的 AF_PACKET pcap 回放，在独立网络命名空间的 veth 对上比较基线 `b94ab1e` 和当前版。固定发送线程到同一颗可用 CPU，单线程，generation 0、流观测关闭。两组负载的每帧长度均为 106 B（含 Ethernet 头），目标 100,000 帧/秒，每轮发送 500,000 帧。每组基线/当前交替各跑三轮，共 12 轮。构建期间完成后才开始测量。
+
+普通负载为 IPv4 UDP，源/目的端口 4000/5000。分片负载每个 IP ID 含首片（MF=1、offset=0）和一个非首片（MF=0、offset=9），两帧连续发送。pcap 包含 10,000 个分片集合，循环回放覆盖 ID 复用。各帧 IPv4 checksum 有效，UDP checksum 为 0。
+
+```bash
+cargo build --release -p traffic
+taskset -c <cpu> traffic replay <plain-or-fragments.pcap> \
+  --iface e6cttx --rate 100000 --loop --count 500000 --preload
+```
+
+| 负载 | 基线 BPF ns/帧，三轮 | 当前 BPF ns/帧，三轮 | 中位数变化 |
+|---|---|---|---|
+| 普通 IPv4 UDP | 124.57 / 125.53 / 132.40 | 139.55 / 144.75 / 134.04 | 125.53 → 139.55，+11.2% |
+| IPv4 首片/非首片 | 130.48 / 127.45 / 136.61 | 332.72 / 302.92 / 309.41 | 130.48 → 309.41，+137.1% |
+
+耗时使用同一程序发送前后的 `run_time_ns` 差除以 `run_cnt` 差。12 轮 traffic 和 probe 退出码均为 0，实发速率在 100,003.69–100,004.70 帧/秒，每轮 `sent=500000`、XDP 调用增量 500000、聚合 `Σcount=500000`，`sample_failed=0`、`agg_overflow=0`。
+
+普通包的四个分片计数均为 0。当前版分片负载每轮 `FRAG_FIRST=250000`、`FRAG_HIT=250000`、`FRAG_MISS=0`、`FRAG_DROP_UNRESOLVED=0`，全部 500000 帧聚合到目的端口 5000。基线的首片 250000 帧聚合到 5000，非首片 250000 帧聚合到 0。缓存处理所增加的工作量反映在分片负载的耗时中。
+
+本组普通路径结果与 §8.2 旧造流器的 −0.9% 有差异，保留两套实测口径。性能结论使用本组统一 AF_PACKET 回放的 +11.2% 与分片 +137.1%。这组固定速率测量覆盖了分片命中路径，物理 NIC、最大吞吐、miss/drop 高负载及 IPv6 分片性能仍待测。
+
+完整 pcap、逐轮 NDJSON、聚合 CSV、退出码与 `results.json` 保存在工作区忽略目录 `target/e2e/e6c-traffic-perf/`。发包脚本也保存在该目录，运行产物不进入版本库。
+
+### 8.4 性能差异复核与归因
+
+§8.3 的每组三轮尚不足以精确估计性能分布，随后使用固定 CPU 的
+`bpftool prog run … repeat 1000000` 做 12 组配对复核。两版同时装载，
+每轮交替 baseline/current 与 current/baseline 顺序，预热后测量。输入仍来自相同 pcap，
+分别测试普通报文、首片、缓存命中的非首片及 miss 的非首片。命中前写入同键首片，
+避免 TTL 到期。数据取内核 test-run 返回的 `duration`（ns/帧）。
+
+| 路径 | 基线中位数 ns/帧 | 当前中位数 ns/帧 | 配对差值范围 ns | 当前更慢的组数 |
+|---|---:|---:|---:|---:|
+| 普通 IPv4 UDP | 96 | 107 | −22…12 | 11/12 |
+| 首片，同 ID 更新 | 98 | 203 | 91…109 | 12/12 |
+| 非首片，缓存命中 | 93.5 | 129 | 32…38 | 12/12 |
+| 非首片，缓存 miss | 93.5 | 128 | 30…37 | 12/12 |
+
+普通包有一个基线离群值 130 ns，保留该值后仍有 11/12 组变慢，其余组差值为 8–12 ns。
+这组结果支持普通路径存在可重复的额外开销。分片路径的每组差值也均为正。
+test-run 使用固定热键，AF_PACKET 回放使用 10000 个分片键，二者的绝对耗时和增幅分别记录。
+miss 在当前版返回 DROP、基线返回 PASS，其策略工作量随版本变化。
+
+进一步在独立工作树从 `b94ab1e` 构建仅替换 `mask_src_prefix_into` 的实验版。
+该版未包含分片缓存，其普通包 12 组中位数为 100 ns，配对基线为 96 ns，
+12/12 组都增加 1–6 ns。前缀掩码改写能够解释普通路径的一部分额外开销。
+完整当前版还新增分片配置读取/校验、PacketMeta 写入及 flags 分支，余下开销尚未逐项拆解，
+因此不会把完整 11 ns 都归因于单一改动。
+
+源码与装载后的 BPF 反汇编确认普通包在 flags 判断处跳过 `frag_resolve`，
+从而跳过 `FRAG_CACHE` 访问。首片路径新增共享 LRU 的 `insert(BPF_ANY)`，
+命中路径新增 LRU 查询、TTL 检查、端口补齐和命中统计。首片的新增耗时明显高于命中路径，
+与共享 LRU 更新和键值准备的工作量一致。此处尚无逐 helper 的周期采样。
+
+本轮测量和实验版构建均退出 0。正式功能代码未因本次归因发生变动。
+12 组原始结果和实验脚本保存在 `target/e2e/e6c-traffic-perf/kernel-repeat/`、
+`mask-only-repeat/` 及同目录脚本中。普通路径优化、分片高基数/多 CPU 的最大吞吐
+和独立机器复核仍待后续验证。

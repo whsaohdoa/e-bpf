@@ -72,7 +72,7 @@ linktype 明确报错。默认流式单遍读取，`--preload` 先全量装载�
 f=/path/to/capture.pcap
 "$bin" replay "$f" --dry-run --speed 2        # 离线：虚拟时钟，不 sleep，不开 socket
 "$bin" replay "$f" --dry-run --rate 1000 --loop --count 5
-"$bin" replay "$f" --raw --iface lo --rate 1000   # 真发：复用 send 的 AF_PACKET 发送器
+"$bin" replay "$f" --iface lo --rate 1000   # 真发：复用 send 的 AF_PACKET 发送器
 ```
 
 - `--speed X`（默认 1）按 `原间隔 / X` 调度，X>1 加速，首帧为基准、不等待历史；

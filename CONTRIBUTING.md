@@ -157,10 +157,10 @@ W4/W7 的 veth 测量、200k pps 目标与三方对账、W5/W6 的 GT 用例和 
 
 | 层 | 命令 | 内容 |
 |---|---|---|
-| L0 | `cargo xtask test --layer l0` | `aggregate` / `sink` / `ports` 的纯逻辑单测与 ABI 布局 |
+| L0 | `cargo xtask test --layer l0` | agent / probe / probe-common / traffic 的 crate 单测与 ABI 布局；traffic 覆盖 GT 造流、解析、控制台与对账逻辑 |
 | L1 | `cargo xtask test --layer l1` | CLI 契约：`probe/tests/csv_schema.rs`（列序、表头、退出码） |
 | L2 | `cargo xtask test --layer l2` | 进程内管线 P-01…P-18：假 AGG map、可脚本化 ringbuf、内存 sink、注入时钟 |
-| L3 | `cargo xtask e2e` | 特权真机驱动 `probe/tests/e2e.rs`，E-01…E-09、E-12 |
+| L3 | `cargo xtask e2e` | 特权真机驱动 `probe/tests/e2e.rs`，E-01…E-12 |
 | agent | `cargo xtask test --layer agent` | `-p agent --tests`：进程内 TLS 假控制面 + agent 状态机（不需要 root、不碰内核） |
 
 `cargo xtask test`（不带 `--layer`）按 L0→L1→L2→agent 跑全部；优先用 `cargo nextest`
@@ -198,6 +198,8 @@ L3 用例（`cargo xtask e2e [--case E-0N] [--jobs N]`，默认 `-j 4`，全绿�
 | E-07 | 两个 probe 分挂 veth 两端共写一份 CSV（`--append`）：一条 header、两个 iface、无错行 |
 | E-08 | 单条 BLOCK 规则与未命中对照，核对 UDP 接收端、聚合和计数 |
 | E-09 | 同一流量跨代切换规则，核对 apply 时旧窗落盘、新窗判决及退出统计 |
+| E-10 | IPv4/IPv6 分片缓存，端口规则、聚合归并、乱序、TTL 和 ID 复用 |
+| E-11 | 未解析分片 drop/pass、伪造首片和 IPv6 原子分片边界 |
 | E-12 | TCP/UDP 流观测，核对同流多核、空闲 TTL、容量回收、跨窗口/规则代、BLOCK 和不可判定 L4。两颗可用 CPU；将已存在的流时间写为过去以验证 TTL |
 
 单跑规则回归用 `cargo xtask e2e --case E-08` 或 `cargo xtask e2e --case E-09`。

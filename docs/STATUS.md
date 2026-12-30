@@ -1,8 +1,8 @@
 # 项目状态（STATUS）
 
-更新 2026-12-15（基于 main `f138ba1` 及仓库内合并记录；未重新查询 GitHub Actions）｜**本文件是当前进度的唯一权威**；计划文档只写计划，不写状态。更新规则见 [ADR-0019](adr/0019-status-update-trigger.md)。
+更新 2026-12-30（代码基线 `b94ab1e`，E6-c C2/C3 位于本地功能分支）｜**本文件是当前进度的唯一权威**；计划文档只写计划，不写状态。更新规则见 [ADR-0019](adr/0019-status-update-trigger.md)。
 
-状态复核覆盖截至 2026-12-15 已合并内容。门禁表保留最后一次可核实的历史结果，详见 §6。
+合并基线核实为 E6-c C1 #79（`1c7ff6e`）及 E7 #80（`b94ab1e`）。C2/C3 已在功能分支实现，验证结果见 E6 报告 §8。
 
 ## 1. 口径仲裁
 | 争议 | 冲突双方 | 裁决 |
@@ -16,7 +16,7 @@
 | S1-3 RBAC3 策略引擎 | 未开始 | `control-center/README.md:120`：登录/会话/JWT 还没有 |
 | S1-5 提案/发布 API | 未开始 | `control-center/README.md:121`：`/api/proposals` 未实现 |
 | S1-6 控制面版本/注册/通知 | 部分：gRPC 六方法与库表已合并，发布入口未定 | `control-center/README.md:126-131`；PR #10 / `97ea0d8` |
-| S1-8b E6 规则匹配 | **E6-a 已完成**。#38 冻结 ABI，#39 实现规则执行与 Register 能力声明；E-08/E-09 通过，热更新及业务 A/B 复算通过。E6-b/E6-c 后续排期 | [验收矩阵及实测记录](../verification/REPORT-e6.md) · [Issue #31](https://github.com/whsaohdoa/e-bpf/issues/31) |
+| S1-8b E6 规则匹配 | E6-a 规则执行和 E6-c C1 已合入；C2/C3 在功能分支完成，验证与性能报告见 E6 报告 §8 | [验收矩阵及实测记录](../verification/REPORT-e6.md) · [Issue #31](https://github.com/whsaohdoa/e-bpf/issues/31) |
 | E10 环境与真机链路 | **已实现并合并 main** | PR #14（`158a267`，25 文件）+ #15（`00a46bf`，修 CI 基础镜像）；证据 `verification/REPORT-e10.md`、`docs/design/E10-review.md`、ADR 0012–0015 |
 | E8 样本上报 | **已完成**（E8-1 #13 `f7d151c`；E8-2/E8-3 #18 `dd746f9`；E8-4 #19 `19fc198`；E8-5 #20 `74394a4`；E8-6 文档收尾 #21，2026-12-08 已合并） | `docs/design/E8-sample-reporting-plan.md` §9、`verification/REPORT-e8.md`、`docs/backlog.md` §2 |
 | O2 控制面查询 API | **已落地并合并 main**（#24 `c1fb2c5`，2026-12-09） | `control-center/docs/query-api.md`；`control-center/app/src/main/java/dev/train0/cc/control/query/`；`TrafficQueryIT`（真 PG）；本分支 `chain-check.sh` step 7 + L3 接入 |
@@ -29,10 +29,10 @@
 - 文档基线：本文件、`docs/README.md`、`docs/backlog.md` 与并行的 PROCESS/adr/runbooks 一起落地（入口见 `docs/README.md`）。
 
 ## 4. 阻塞
-- TCP/UDP 单接口 ingress 流观测首版已在当前工作树通过 veth 验收。确认 TCP 握手、双向 UDP 和状态参与首命中仍需回程可见性与策略决策。见[验收记录](../verification/REPORT-ingress-flow.md)。
+- TCP/UDP 单接口 ingress 流观测已合入 #80（`b94ab1e`），本轮 E-12 回归通过。确认 TCP 握手、双向 UDP 和状态参与首命中仍需回程可见性与策略决策。见[验收记录](../verification/REPORT-ingress-flow.md)。
 - E10 环境：**已解除**（实现已合并，真机断言 PASS；剩余 S2/L3 观察见 §3、§6）。
 - E6-a 的 E-01..07 串行耗时中位数增加了 14%，待复核。`key_hash` 端口字节序已修复，契约 §7.3 复算通过。
-- 默认策略仍为 PASS，命中 BLOCK 才拦截。E6-b 等待 PO 与安全决策，E6-c 分片缓存另行排期。
+- 通用默认动作仍固定 PASS，E6-b 原有决策未纳入本任务。E6-c 对未解析非首片默认 DROP，pass 仅由显式分片配置开启。
 - 6 个负向用例只有 `/api/machines` 一条形状断言（`control-center/README.md:133`、`Train0-Plan-6x1.md:36`）。
 
 ## 5. 当前优先级
@@ -40,7 +40,9 @@
 - 其余候选见 `docs/backlog.md` §2；**未经 Planning 不承诺**。
 
 ## 6. 最近门禁
-最近核对：`gh run list/view --repo whsaohdoa/e-bpf`（2026-12-11 22:35 +08，main @ `346f631`）。该表是历史快照，不代表 2026-12-15 的最新运行状态。
+2026-12-30 aya-dev（WSL2 kernel 6.6.87.2），命令与真实退出码见 `verification/REPORT-e6.md` §8。全部 L0/L1/L2/agent、clippy、doc、fmt、BPF 及 E-01…E-12 通过。
+
+E6-c 已补做 `traffic replay` 性能对照。普通 IPv4 UDP、IPv4 首片/非首片，各对基线/当前版交替三轮，共 12 轮，发送/XDP/聚合逐轮 500000 帧对平。普通 BPF ns/帧中位数增加 11.2%，分片增加 137.1%。详见 [E6 报告 §8.3](../verification/REPORT-e6.md#83-traffic-replay-性能补测)。
 
 | 工作流 | 最近 main 运行 | 结论 |
 |---|---|---|

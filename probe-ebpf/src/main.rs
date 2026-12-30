@@ -5,15 +5,20 @@ use aya_ebpf::{
     bindings::xdp_action,
     helpers::bpf_ktime_get_ns,
     macros::{map, xdp},
-    maps::{Array, PerCpuArray, PerCpuHashMap, RingBuf},
+    maps::{Array, LruHashMap, PerCpuArray, PerCpuHashMap, RingBuf},
     programs::XdpContext,
 };
 use probe_common::{
     ACTION_BLOCK, ACTION_PASS, AggKey, AggValue, CONFIG_VERSION, DEFAULT_WINDOW_NS,
-    DIRECTION_INGRESS, Decision, FAMILY_IPV4, MATCH_FLAG_FRAGMENT, MatchFields, ProbeConfig,
-    REASON_NONE, RULE_CAP, RuleTable, STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_FRAG_FIRST,
-    STATS_LEN, STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED, SampleEvent, evaluate,
+    DIRECTION_INGRESS, Decision, FAMILY_IPV4, MATCH_FLAG_UNRESOLVED, MatchFields, ProbeConfig,
+    REASON_NONE, RULE_CAP, RuleTable, STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING,
+    STATS_FRAG_DROP_UNRESOLVED, STATS_FRAG_FIRST, STATS_FRAG_HIT, STATS_FRAG_MISS, STATS_LEN,
+    STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED, SampleEvent, evaluate,
     flow::has_reliable_tuple,
+    fragment::{
+        DEFAULT_FRAG_TTL_MS, FRAG_CACHE_CAPACITY, FRAG_POLICY_DROP, FRAG_POLICY_PASS,
+        FRAGMENT_DROP, FragKey, FragValue, drop_unresolved, uses_fragment_cache,
+    },
     mask_src_prefix_into,
     parse::{Pkt, parse_ip},
 };
@@ -60,6 +65,21 @@ static AGG: PerCpuHashMap<AggKey, AggValue> = PerCpuHashMap::with_max_entries(AG
 #[map]
 static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STATS_LEN, 0);
 
+/// A later fragment may arrive on a different CPU than the first fragment.
+#[map]
+static FRAG_CACHE: LruHashMap<FragKey, FragValue> =
+    LruHashMap::with_max_entries(FRAG_CACHE_CAPACITY, 0);
+
+#[derive(Default)]
+struct PacketMeta {
+    frag_id: u32,
+    src_port: u16,
+    frag_protocol: u8,
+    tcp_flags: u8,
+    learn_fragment: bool,
+    reliable_tuple: bool,
+}
+
 /// Borrowed view of the XDP packet window.
 ///
 /// All verifier-visible bounds checking lives in [`Pkt::bytes`]; the parsing
@@ -74,16 +94,21 @@ fn parse_packet(
     data: usize,
     data_end: usize,
     fields: &mut MatchFields,
-    src_port: &mut u16,
-    reliable_tuple: &mut bool,
+    meta: &mut PacketMeta,
 ) -> bool {
     let frame = XdpPkt { data, data_end };
     let Ok(pkt) = parse_ip(&frame) else {
         return false;
     };
     pkt.write_match_fields(fields);
-    *src_port = pkt.src_port;
-    *reliable_tuple = has_reliable_tuple(&pkt);
+    meta.src_port = pkt.src_port;
+    meta.reliable_tuple = has_reliable_tuple(&pkt);
+    if uses_fragment_cache(fields.flags) {
+        meta.frag_id = pkt.frag_id;
+        meta.frag_protocol = pkt.frag_protocol;
+        meta.tcp_flags = pkt.l4.tcp_flags().unwrap_or(0);
+        meta.learn_fragment = pkt.l4.ports_available();
+    }
     true
 }
 
@@ -116,11 +141,17 @@ fn load_config() -> ProbeConfig {
             ipv4_prefix_len: 24,
             ipv6_prefix_len: 64,
             default_action: ACTION_PASS,
-            pad: [0; 5],
+            frag_policy: FRAG_POLICY_DROP,
+            frag_ttl_ms: DEFAULT_FRAG_TTL_MS,
         },
     };
 
     let mut invalid = config.version != CONFIG_VERSION;
+    if invalid || config.frag_policy > FRAG_POLICY_PASS || config.frag_ttl_ms == 0 {
+        config.frag_policy = FRAG_POLICY_DROP;
+        config.frag_ttl_ms = DEFAULT_FRAG_TTL_MS;
+        invalid = true;
+    }
     if config.window_ns == 0 {
         config.window_ns = DEFAULT_WINDOW_NS;
         invalid = true;
@@ -150,19 +181,37 @@ fn stat_inc(index: u32) {
     }
 }
 
-/// Identity stub for the E6-c fragment-resolution stage.
-///
-/// The stub must stay `#[inline(always)]` and side-effect free; PR2 proves with
-/// `bpftool` instruction counts that it adds zero instructions.  E6-c will look
-/// up the first-fragment cache here and may rewrite `dst_port`; the aggregation
-/// key and the sample both take their destination port from `fields`, so a
-/// resolved port reaches both.
-///
-/// Takes `&mut MatchFields` instead of an owned round trip: the XDP program
-/// already sits on the 512-byte BPF stack limit (the PR1 build uses 472 of
-/// 512 bytes), and a by-value return adds a second 38-byte copy to the frame.
-#[inline(always)]
-fn frag_resolve(_fields: &mut MatchFields) {}
+#[inline(never)]
+fn frag_resolve(fields: &mut MatchFields, meta: &mut PacketMeta, now_ns: u64, ttl_ms: u32) {
+    if fields.flags & MATCH_FLAG_UNRESOLVED == 0 {
+        stat_inc(STATS_FRAG_FIRST);
+        if meta.learn_fragment {
+            let key = FragKey::new(fields, meta.frag_protocol, meta.frag_id);
+            let value = FragValue {
+                src_port: meta.src_port,
+                dst_port: fields.dst_port,
+                tcp_flags: meta.tcp_flags,
+                protocol: fields.protocol,
+                pad: [0; 2],
+                seen_at: now_ns,
+            };
+            // BPF_ANY replaces the entry when the sender reuses an ID.
+            let _ = FRAG_CACHE.insert(&key, &value, 0);
+        }
+        return;
+    }
+    let key = FragKey::new(fields, meta.frag_protocol, meta.frag_id);
+    if let Some(ptr) = FRAG_CACHE.get_ptr(&key) {
+        // SAFETY: the successful lookup provides an aligned map value in this
+        // invocation. Copy its contents without borrowing a shared LRU slot.
+        let value = unsafe { ptr.read_volatile() };
+        if value.resolve(now_ns, ttl_ms, fields, &mut meta.src_port) {
+            stat_inc(STATS_FRAG_HIT);
+            return;
+        }
+    }
+    stat_inc(STATS_FRAG_MISS);
+}
 
 /// Resolves the E6-a rule decision for one packet.
 ///
@@ -208,9 +257,12 @@ fn resolve_decision(generation: u32, default_action: u8, fields: &MatchFields) -
     evaluate(rules, n, fields, default_action)
 }
 
-/// Reserved for stateful policy. Flow observations do not change the decision.
 #[inline(always)]
-fn apply_policy_stage(decision: Decision, _fields: &MatchFields) -> Decision {
+fn apply_policy_stage(decision: Decision, fields: &MatchFields, frag_policy: u8) -> Decision {
+    if drop_unresolved(fields.flags, frag_policy) {
+        stat_inc(STATS_FRAG_DROP_UNRESOLVED);
+        return FRAGMENT_DROP;
+    }
     decision
 }
 
@@ -283,22 +335,13 @@ fn emit_sample(sample: SampleEvent, key: &AggKey) {
 
 fn try_probe(ctx: XdpContext) -> u32 {
     let mut fields = MatchFields::default();
-    let mut src_port = 0;
-    let mut reliable_tuple = false;
-    if parse_packet(
-        ctx.data(),
-        ctx.data_end(),
-        &mut fields,
-        &mut src_port,
-        &mut reliable_tuple,
-    ) {
+    let mut meta = PacketMeta::default();
+    if parse_packet(ctx.data(), ctx.data_end(), &mut fields, &mut meta) {
         // Exactly one ktime call per packet: the same timestamp is used for the
         // window id and for first/last_seen.
+        // SAFETY: this helper has no arguments or caller preconditions.
         let ts_ns = unsafe { bpf_ktime_get_ns() };
         stat_inc(STATS_PACKETS_TOTAL);
-        if fields.flags == MATCH_FLAG_FRAGMENT {
-            stat_inc(STATS_FRAG_FIRST);
-        }
 
         let config = load_config();
         let window_id = ts_ns / config.window_ns;
@@ -306,19 +349,17 @@ fn try_probe(ctx: XdpContext) -> u32 {
             FAMILY_IPV4 => config.ipv4_prefix_len,
             _ => config.ipv6_prefix_len,
         };
-        // The fragment stage runs outside the generation check: the aggregation
-        // key's port depends on it as well (E6-c will fill non-first-fragment
-        // ports from the first-fragment cache).
-        frag_resolve(&mut fields);
+        // Aggregation uses the resolved ports even with generation zero.
+        if uses_fragment_cache(fields.flags) {
+            frag_resolve(&mut fields, &mut meta, ts_ns, config.frag_ttl_ms);
+        }
 
         let decision = resolve_decision(config.config_generation, config.default_action, &fields);
-        // E6-a is an identity; the stateful policy stage attaches here and runs
-        // on the generation==0 path too.
-        let decision = apply_policy_stage(decision, &fields);
+        let decision = apply_policy_stage(decision, &fields, config.frag_policy);
 
         #[cfg(target_arch = "bpf")]
         if decision.action == ACTION_PASS && flow::FLOW_ENABLED.load() != 0 {
-            flow::track(&fields, src_port, ts_ns, reliable_tuple);
+            flow::track(&fields, meta.src_port, ts_ns, meta.reliable_tuple);
         }
 
         let mut key = AggKey {
@@ -345,7 +386,7 @@ fn try_probe(ctx: XdpContext) -> u32 {
                     window_id,
                     src_addr: fields.src,
                     dst_addr: fields.dst,
-                    src_port,
+                    src_port: meta.src_port,
                     dst_port: fields.dst_port,
                     protocol: fields.protocol,
                     family: fields.family,

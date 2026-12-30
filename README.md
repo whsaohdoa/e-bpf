@@ -76,11 +76,12 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 4. **读取 CONFIG**：`CONFIG[0]` 是用户态 attach 之前写入的 `ProbeConfig`；数据面读取
    `window_ns` 与两个前缀长度。CONFIG 缺失/非法时使用安全回退：`window_ns == 0` →
    `DEFAULT_WINDOW_NS = 10 s`，前缀长度越界则 clamp，并累加
-   `STATS[STATS_CONFIG_MISSING]`；**绝不因为配置问题丢包**。
+   `STATS[STATS_CONFIG_MISSING]`。分片配置不可用时采用默认 drop 和 2000 ms。
+   分片解析后先查表或学习端口，再执行规则与分片策略。该步骤也适用于 generation 0。
 5. **聚合**：构造 `AggKey`（源前缀按 CONFIG 里对应 family 的长度掩码，`direction`
    恒为 `DIRECTION_INGRESS = 1`；`action`/`rule_id`/`reason` 来自规则判决——命中 BLOCK 规则为
    `block`/1-based `rule_id`/`1`，命中 PASS 规则为 `pass`/1-based `rule_id`/`1`，
-   未命中或 `config_generation = 0` 时为 `pass`/`0`/`0`），
+   普通未命中时为 `pass`/`0`/`0`，未解析非首片触发 drop 时为 `block`/`0`/`0`），
    在 per-CPU `AGG` 哈希表里 `count += 1` 并更新 `first_seen`/`last_seen`。
    `count` 从 0 变成 1 的那个包就是“本 CPU、本窗口、该键的首包”。
 6. **样本**：仅首包尝试 `SAMPLES.reserve::<SampleEvent>()` 写一条恰好 64 B 的记录；
@@ -100,6 +101,7 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | `AGG` | `PerCpuHashMap` | 131072 | `AggKey`（56 B） | `AggValue`（32 B） | 每 CPU 独立计数；窗口结束后由用户态读走并删除 |
 | `SAMPLES` | `RingBuf` | 256 KiB | — | `SampleEvent`（64 B） | 每 CPU 每窗口每键最多一条首包样本 |
 | `FLOWS` | `Array` | 16384 个桶，关闭时 1 个 | `u32` 桶索引 | 200 B，含锁及 4 个流槽 | TCP/UDP 共用，容量上限 65536 流 |
+| `FRAG_CACHE` | `LRU_HASH` | 65536 | `FragKey`（40 B） | `FragValue`（16 B） | 跨 CPU 共享，首片更新时间戳，同键最后一次成功写入生效 |
 | `STATS` | `PerCpuArray` | 14 | `u32` 索引 | `u64` | per-CPU 计数器，索引见下表 |
 
 **本阶段没有 `DROPS` map**：样本预留失败已并入 `STATS[STATS_SAMPLE_FAILED]`，退出统计
@@ -114,7 +116,9 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | 2 | `STATS_SAMPLE_FAILED` | 样本 ringbuf 预留失败次数（= 退出统计的 `kernel_dropped` / `sample_failed`） |
 | 3 | `STATS_CONFIG_MISSING` | 使用回退配置的包数（不进入固定 stdout 行，供扩展） |
 | 4 | `STATS_FRAG_FIRST` | 已识别的 IPv4/IPv6 首片数，可从 map 读取 |
-| 5–7 | 分片缓存预留 | 后续分片缓存与策略使用 |
+| 5 | `STATS_FRAG_HIT` | 非首片从未过期的缓存补齐端口 |
+| 6 | `STATS_FRAG_MISS` | 非首片未查到缓存或缓存已过期 |
+| 7 | `STATS_FRAG_DROP_UNRESOLVED` | 未解析非首片被分片策略丢弃，仍计入聚合和采样 |
 | 8 | `STATS_FLOW_FIRST` | 新建方向流槽，包含淘汰后重新出现的流 |
 | 9 | `STATS_FLOW_REPEAT` | 命中尚在空闲 TTL 内的同向元组 |
 | 10 | `STATS_FLOW_EXPIRED` | 命中已超时的同向流槽，重新开始观察 |
@@ -185,14 +189,15 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | | 24 `sample_dropped` | `u8` | 该键的样本预留失败过 |
 | | 25 `degraded` | `u8` | 预留（Train 0 恒 0） |
 | | 26 `pad` | `[u8;6]` | 恒 0 |
-| `ProbeConfig` | 0 `version` | `u32` | 配置布局校验值 `CONFIG_VERSION = 2`（**不是样本事件的版本号**）；版本 1 会被数据面拒绝 |
+| `ProbeConfig` | 0 `version` | `u32` | `CONFIG_VERSION = 3`，启动时校验内核配置布局 |
 | | 4 `config_generation` | `u32` | 按代生效配置的代号；0 = 无（规则表不装载），非 0 时须与 `RuleTable.generation` 精确相等，槽位 `& 1` |
 | | 8 `window_ns` | `u64` | 窗口宽度；0 触发内核回退 `DEFAULT_WINDOW_NS` |
 | | 16 `grace_ns` | `u64` | 窗口结束后的宽限期（用户态扫描使用） |
 | | 24 `ipv4_prefix_len` | `u8` | 0..=32 |
 | | 25 `ipv6_prefix_len` | `u8` | 0..=128 |
 | | 26 `default_action` | `u8` | 未匹配规则的默认动作（Train 0 恒 pass） |
-| | 27 `pad` | `[u8;5]` | 恒 0 |
+| | 27 `frag_policy` | `u8` | 0 = drop（默认），1 = 继续执行无端口谓词的规则 |
+| | 28 `frag_ttl_ms` | `u32` | 缓存有效期，正整数，默认 2000 ms |
 
 ### `RuleEntry`（72 B）与 `RuleTable`（2312 B，E6-a PR1 冻结）
 
@@ -233,7 +238,7 @@ E6-a 在 `probe-common` 冻结数据面规则 ABI 与纯函数 `evaluate()`。PR
 | 8 | `rules` | `[RuleEntry; 32]` | 按 priority 升序；空槽全 0（`rule_index = 0`） |
 
 `size_of == 2312`、`align_of == 4`。L0 用例 `U-ABI-07/08`、`U-RULE-01..11` 钉死上述偏移与
-`evaluate()` 语义；`CONFIG_VERSION = 2` 表示 `ProbeConfig` 的 4..8 从填充变为 `config_generation`。
+`evaluate()` 语义。配置 v2 使用 4..8 存放 `config_generation`，v3 再使用 27..32 存放分片配置。
 
 ### 兼容政策（本阶段硬性约定）
 
@@ -254,19 +259,21 @@ Ethernet(14B) → [802.1Q/802.1ad ×2，各 4B] → ethertype ┬ 0x0800 → IPv
                                                        └ 0x86DD → IPv6 ─┤
                                           其它 / 截断 / 非 IP → XDP_PASS │
                                                                         ▼
-                                                          AggKey + （首包时）SampleEvent
+                                            frag_resolve → evaluate → apply_policy_stage
+                                                        → AggKey + 首包 SampleEvent → verdict
 ```
 
 - **VLAN**：最多两层，按**内层** ethertype 判定 IP 版本；`0x8100 → 0x86DD`（IPv6
   over VLAN）同样支持。
 - **IPv4**：校验 `version == 4`、`ihl >= 5`，并用 `data_end` 检查 `l3_offset + ihl*4`
   在包内（IPv4 options 不会越界）。地址按 4 个原始字节左对齐拷贝到 16 B 字段。
-- **IPv6**：规则和报表使用固定 40 B base header 的 Next Header；首字节高 4 位必须为 6。
-  内部解析最多扫描 8 个扩展头以定位 Fragment 头，并校验首片可用的 L4 字段。
-  `protocol` 取 base header 的 Next Header，`saddr`/`daddr` 原样 16 B 拷贝。
-- **端口**：仅当协议是 TCP(6)/UDP(17) 且 L4 头在包内时读取两个端口；ICMP/ICMPv6 或
-  其它协议恒为 0，用户态输出整数 `0`，不是空字段。IPv4 **非首分片**（`frag_off &
-  0x1fff != 0`）没有 L4 头，端口也置 0，但该包仍计入聚合。
+- **IPv6**：最多扫描 8 个 Hop-by-Hop、Routing、Destination Options、Fragment 或 AH 头，
+  遇到 ESP 停止。没有 Fragment Header 的报文继续使用 base Next Header。有效首片及缓存
+  命中的非首片使用解析出的内层协议。
+- **分片**：offset 为 0 且 more-fragments 置位的 TCP/UDP 首片，只有其网络序端口落在声明
+  的 IP 长度和实际帧内时才学习。命中的非首片用相同的端口和协议进入现有聚合键。
+  未命中或过期的非首片以零端口聚合，默认判决 `block`（`rule_id=0`），同时递增
+  `frag_drop_unresolved`。明确配置 pass 时跳过端口谓词，其他规则继续执行。
 - 所有地址都是**网线上的原始字节**（网络序）：不做字节序转换，不使用 IPv4-mapped
   IPv6；用户态用 `Ipv4Addr::new` / `Ipv6Addr::from` 解码，端口用 `from_be` 还原。
 
@@ -434,7 +441,7 @@ sudo -E ./target/release/probe --iface veth0   # 默认写 /workspace/{packets,a
 
 ```bash
 cargo xtask test   # L0 纯逻辑/ABI → L1 CLI 契约 → L2 进程内管线 → agent（无需特权）
-cargo xtask e2e    # L3 真机 E-01…E-09（需特权容器，默认 --jobs 4）
+cargo xtask e2e    # L3 真机 E-01…E-12（需特权容器，默认 --jobs 4）
 ```
 
 L0 是 `aggregate`/`sink`/`ports` 的纯逻辑与 ABI 布局，L1 是 `probe/tests/csv_schema.rs`
@@ -640,8 +647,8 @@ spool**（不进 deadletter），UNKNOWN 3 次才 deadletter。`truncated` 覆�
 
 | # | 限制 | 影响 |
 | --- | --- | --- |
-| L1 | 默认放行（fail-open），没有 fail-closed 路径；XDP drop 只来自命中 BLOCK 规则（E6-a） | 默认行为仍是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 |
-| L2 | 规则已执行（E6-a）；默认动作仅支持 `PASS`，非首分片与 ICMP 缺少可匹配的端口 | 命中 `BLOCK` 的包由数据面拦截；只有 `rules_execution=false` 的旧 agent 才降级 |
+| L1 | 通用默认动作仅支持 `PASS`，未解析的非首片默认拦截（E6-c） | 命中 `BLOCK` 或触发分片 drop 策略时返回 `XDP_DROP` |
+| L2 | 首片学习覆盖 TCP/UDP；乱序或过期的非首片走分片策略 | 同 ID 的首片可覆盖缓存，包括具有可读端口的伪造首片。聚合与样本仍记录判决 |
 | L3 | `window_id` 高 24 位是 boot epoch、低位是单调窗口号（E8-4） | 宿主重启回零已由 boot epoch 解决；跨 boot 的窗口不合并、已上报历史不回改；`epoch.json` 丢失且离线时 fail-closed 不启动 |
 | L4 | 真控制面的 `Watch` 返回 `UNIMPLEMENTED` | 配置生效延迟退化为心跳间隔（落后 1s / 追平 5s）；推送路径只在 stub 上被测过 |
 | L5 | 单一 CA、无吊销列表 | 吊销只靠 `control.agent.status`，不校验 CRL/OCSP；证书轮换不做 |
@@ -698,18 +705,17 @@ bin=${CARGO_TARGET_DIR:-target}/release/traffic
   命中 `BLOCK` 规则时包被 `XDP_DROP`，但仍聚合/采样，聚合 CSV 出现 `action=block, rule_id=1-based`；
   未命中时默认放行，`rule_id=0`。只有 bootstrap（`config_generation=0`）跳过规则表查找。
   已发布的空规则表仍有代号。配置切换会刷新旧窗口。上报的 `key_hash` 直接使用目的端口的网络序字节，历史窗口重试应沿用原哈希，见 [复算结果](verification/REPORT-e6.md)。
-  E6-b 的默认拒绝策略尚未启用，E6-c 的分片端口补齐尚未实现。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
+  E6-c 已接通分片端口缓存与独立的未解析分片策略。通用默认拒绝策略仍归 E6-b。E8 已完成：`probe-agent` 能连控制面拉配置、回 ack，并把
   聚合与样本上报（见上节），`control-center/` 的 `AgentControl` 六个方法已就绪（`Watch` 未实现）；
   E10 的特权 agent Pod 已在本地 k3d 实跑，E8-5 验收输出 `report_sample=33`；CI 的 L3 档在
   main 上亦已实跑 PASS（2026-12-09 核对，证据：`verification/REPORT-e8.md` §2.5）。`probe` 二进制本身仍然只写本地 CSV、不上报。
-- **IPv6 扩展头的报表口径**：`protocol` 取 base header 的 Next Header；遇到
-  Hop-by-Hop(0)/Routing(43)/Fragment(44)/DestOpts(60)/AH(51) 时该列可能不是最终 L4
-  协议（例如 MLDv2 显示 `0`），此时端口为 0。
+- **IPv6 扩展头的报表口径**：没有 Fragment Header 的扩展链按 base Next Header 报告，
+  例如 MLDv2 显示 `0`，端口也为 0。
 - **仅 ingress**：一个进程只 attach 一个 `--iface`；要观察 veth 两端就运行两个进程，
   可用 `--append` 写同一文件；两进程都以 `O_APPEND` 写，行不会互相覆盖，但跨进程行序
   不确定。
 - **仅 IP 帧**：ARP、非 IP 帧、截断/畸形包直接 `XDP_PASS`，不产生聚合或样本。
-- **非首分片无端口**：IPv4 非首分片按 `protocol` 聚合，但 `dst_port` 为 0。
+- **分片缓存边界**：缓存只保存 L4 元数据。乱序 miss 立即执行策略，TTL 从最近一次合格首片计时。
 - **AGG 内存随 CPU 数放大**：per-CPU 哈希的值区是 `32 B × CPU 数`，20 vCPU 全量
   131072 键的估算在 95 MiB 量级；容器 CPU 数变化会显著改变内存占用。
 - **ringbuf 满只丢样本、不丢 count**：`SAMPLES` 固定 256 KiB；用户态按 `--flush-ms`

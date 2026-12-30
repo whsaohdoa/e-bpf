@@ -1317,6 +1317,8 @@ pub fn config_document() -> pb::ConfigDocument {
         src_prefix_v6: 128,
         default_action: pb::DefaultAction::Pass as i32,
         rules: Vec::new(),
+        frag_policy: 0,
+        frag_ttl_ms: None,
     }
 }
 

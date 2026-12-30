@@ -748,7 +748,7 @@ mod tests {
             ipv4_prefix_len: 24,
             ipv6_prefix_len: 64,
             default_action: ACTION_PASS,
-            pad: [0; 5],
+            ..ProbeConfig::default()
         };
         // Wall clock 1_000_000_000_000 ns at monotonic 0 → window 0 of 10s.
         let clock = Clock::new(1_000_000_000_000, 0);

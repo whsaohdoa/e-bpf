@@ -350,6 +350,10 @@ message ConfigDocument {
   uint32 src_prefix_v6 = 5;
   DefaultAction default_action = 6;
   repeated Rule rules = 7;
+  // 0 = DROP (default), 1 = PASS through rules without port predicates.
+  uint32 frag_policy = 8;
+  // Absent = 2000; an explicitly supplied TTL must be positive.
+  optional uint32 frag_ttl_ms = 9;
 }
 
 message Rule {
@@ -582,7 +586,7 @@ message ConfigNotification {
 | 6 | `degraded` | `bool` | 是 | 分类降级；与 `sample_dropped` 无关 |
 | 7 | `direction` | `Direction` | 是 | `1`=ingress；`2`=egress（预留，Train 0 不产生）；`0` 非法（§4.5） |
 | 8 | `family` | `Family` | 是 | `4`=IPv4；`6`=IPv6；`0`/其他非法 |
-| 9 | `action` | `Action` | 是 | `0`=PASS；`1`=BLOCK（命中 BLOCK 规则；`config_generation=0` 时恒 `0`） |
+| 9 | `action` | `Action` | 是 | `0`=PASS；`1`=BLOCK（命中 BLOCK 规则或未解析非首片触发 drop） |
 | 10 | `reason` | `uint32` | 是 | 原因码 0..255；`0` = 无原因，`1` = 命中规则（`REASON_RULE_MATCH`，E6-a 起），其余值保留（字节布局里是 u8） |
 | 11 | `rule_index` | `uint32` | 是 | `0` = 无规则；否则 1-based，对应 `config_version` 的 `rules` |
 | 12 | `src_prefix` | `bytes` | 是 | 16 B，网络序；IPv4 左对齐、后 12 B 为 0；**已按窗口 bits mask，控制面不得再 mask** |
@@ -739,6 +743,14 @@ enum Direction {
 | `src_prefix_v6` | 0–128 | `ipv6_prefix_len` |
 | `default_action` | Train 0 只允许 `PASS` | `default_action` |
 | `rules` | ≤ 20（内核 `RULE_CAP = 32`，数据面夹取） | E6-a 起写进 `RULES[2]` 双缓冲表并执行；`config_generation` 随每次 apply 递增 |
+| `frag_policy` | 0=drop（缺省），1=pass | `frag_policy@27` |
+| `frag_ttl_ms` | 缺省 2000，显式值 1..=4294967295 | `frag_ttl_ms@28` |
+
+E6-c agent 将两个字段发布至 32 B、`CONFIG_VERSION=3` 的内核配置。非法值回 ack
+`REJECTED` / `config.invalid_document`。省略这两个字段时，已有 protobuf 编码仍可使用。
+使用新字段前需部署支持 E6-c 的 agent，旧 agent 会忽略新增字段。显式 pass 时，端口
+无法补齐的非首片跳过端口谓词，仍可被其他规则拦截。分片策略丢弃的行使用 `action=1`、
+`rule_index=0`、`reason=0`，包括 bootstrap generation 0。
 
 规则字段：
 
@@ -917,7 +929,7 @@ v2 的配置应用时机（§5.5.2）：`sync_config` 必须等当前未关闭�
 | # | 限制 | 影响 | 详见 |
 | --- | --- | --- | --- |
 | L1 | 数据面恒放行，没有 XDP drop 路径 | 实际行为是 **fail-open**，与计划 :190 相反；不得写成「已 fail-closed」 | §8.1 |
-| L2 | 规则已执行（E6-a）；默认策略仅支持 `PASS`，非首分片和 ICMP 无可匹配端口 | 命中 `BLOCK` 的包由数据面拦截（`XDP_DROP`）；只有 `rules_execution=false` 的旧 agent 降级，ack 里出现 `degraded_features:["rules"]` | §6.3、`probe/README.md` 已知限制 E6 行 |
+| L2 | 通用默认策略仅支持 `PASS`。E6-c 为命中缓存的非首片补齐端口，未解析非首片默认 drop | 命中 `BLOCK` 或触发分片 drop 策略的包由数据面拦截 | §6.2、§6.3 |
 | L3 | `window_id` 低 40 位来自 `CLOCK_MONOTONIC` | 宿主重启后 mono 回零；E8-4 起高 24 位 `boot_epoch`（state 目录持久化递增）保证窗口号单调，不再覆盖旧行；spool 中无 epoch 的遗留窗口按 §5.5.1 处理 | §5.5.1 |
 | L4 | 真控制面的 `Watch` 返回 `UNIMPLEMENTED` | 配置生效延迟退化为心跳间隔（落后 1s / 追平 5s）；推送路径只在 stub 上被测过 | §3、§9 |
 | L5 | 单一 CA、无吊销列表 | 吊销只靠 `control.agent.status`，不校验 CRL/OCSP；证书轮换不做 | §1.2 |
