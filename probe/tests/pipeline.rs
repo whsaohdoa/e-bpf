@@ -860,7 +860,7 @@ fn p09_agg_overflow_is_reported() -> Result<()> {
         packets_total: 5,
         sample_failed: 0,
         agg_overflow: 1,
-        config_missing: 0,
+        ..KernelCounters::default()
     };
 
     let finished = harness.finish_with(counters)?;

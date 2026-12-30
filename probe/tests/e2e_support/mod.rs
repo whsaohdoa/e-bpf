@@ -1,4 +1,4 @@
-//! Harness shared by the privileged e2e cases (E-01..E-09, TEST-PLAN §5.4).
+//! Harness shared by the privileged e2e cases (TEST-PLAN §5.4).
 //!
 //! Every case gets its own veth pair and its own artifact directory under
 //! `target/e2e/<case>/`, so the cases are independent and `cargo xtask e2e -j 4`

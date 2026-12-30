@@ -58,6 +58,10 @@ struct Opt {
     #[clap(short, long, default_value = "lo")]
     iface: String,
 
+    /// Observe passed TCP/UDP flows at ingress.
+    #[clap(long)]
+    flow_tracking: bool,
+
     /// Sample output file. The parent directory is created if needed.
     #[clap(long, default_value = "/workspace/packets.csv")]
     out: PathBuf,
@@ -155,6 +159,7 @@ async fn run(opt: &Opt, requested: ProbeConfig) -> Result<Summary> {
     let clock = wall_clock()?;
     let options = ProbeOptions {
         iface: opt.iface.clone(),
+        flow_tracking: opt.flow_tracking,
         sink: opt.sink,
         out: opt.out.clone(),
         agg_out: opt.agg_out.clone(),

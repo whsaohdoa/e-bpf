@@ -29,6 +29,7 @@
 - 文档基线：本文件、`docs/README.md`、`docs/backlog.md` 与并行的 PROCESS/adr/runbooks 一起落地（入口见 `docs/README.md`）。
 
 ## 4. 阻塞
+- TCP/UDP 单接口 ingress 流观测首版已在当前工作树通过 veth 验收。确认 TCP 握手、双向 UDP 和状态参与首命中仍需回程可见性与策略决策。见[验收记录](../verification/REPORT-ingress-flow.md)。
 - E10 环境：**已解除**（实现已合并，真机断言 PASS；剩余 S2/L3 观察见 §3、§6）。
 - E6-a 的 E-01..07 串行耗时中位数增加了 14%，待复核。`key_hash` 端口字节序已修复，契约 §7.3 复算通过。
 - 默认策略仍为 PASS，命中 BLOCK 才拦截。E6-b 等待 PO 与安全决策，E6-c 分片缓存另行排期。

@@ -25,6 +25,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod flow;
 pub mod parse;
 
 /// [`SampleEvent::family`] value for IPv4 records.
@@ -64,8 +65,20 @@ pub const STATS_FRAG_HIT: u32 = 5;
 pub const STATS_FRAG_MISS: u32 = 6;
 /// Unresolved fragments dropped by the E6-c policy stage.
 pub const STATS_FRAG_DROP_UNRESOLVED: u32 = 7;
+/// First observation of a flow whose key was absent.
+pub const STATS_FLOW_FIRST: u32 = 8;
+/// Observation of a flow within its idle TTL.
+pub const STATS_FLOW_REPEAT: u32 = 9;
+/// First observation after the idle TTL of a resident flow.
+pub const STATS_FLOW_EXPIRED: u32 = 10;
+/// Passed IP packet without a reliable TCP/UDP tuple.
+pub const STATS_FLOW_UNKNOWN: u32 = 11;
+/// Eligible observation lost to a map error or contention.
+pub const STATS_FLOW_UPDATE_FAILED: u32 = 12;
+/// Successful first observations that replaced an occupied slot.
+pub const STATS_FLOW_REPLACED: u32 = 13;
 /// Number of slots in the `STATS` per-CPU array.
-pub const STATS_LEN: u32 = 12;
+pub const STATS_LEN: u32 = 14;
 
 /// Kernel fallback window when `CONFIG` is missing or `window_ns == 0`.
 pub const DEFAULT_WINDOW_NS: u64 = 10_000_000_000;
@@ -560,7 +573,7 @@ mod tests {
         assert_eq!(STATS_FRAG_HIT, 5);
         assert_eq!(STATS_FRAG_MISS, 6);
         assert_eq!(STATS_FRAG_DROP_UNRESOLVED, 7);
-        assert_eq!(STATS_LEN, 12);
+        assert_eq!(STATS_LEN, 14);
     }
 
     #[test]

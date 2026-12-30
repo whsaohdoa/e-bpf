@@ -14,6 +14,8 @@
 
 ### Added
 
+- TCP/UDP 单接口 XDP ingress 流观测，支持按方向统计首次、重复、过期、不可判定和容量回收。见[流观测契约](docs/design/E7-ingress-flow-observation.md)。（#80）
+
 - E6-c C1 增加有界的 IPv4/IPv6 分片与 TCP/UDP 解析元数据，以及首片计数。规则与报表沿用 E6-a 字段口径。（#79）
 
 - Traffic Console 支持英语与简体中文，自动匹配浏览器语言并记住手动选择。切换语言时保留草稿、预览及所选运行，语言资源随本地控制台交付。（#77）

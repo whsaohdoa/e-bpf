@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use aya::{
-    Ebpf,
+    Ebpf, EbpfLoader,
     maps::{Array, MapData, PerCpuArray, PerCpuHashMap, RingBuf},
     programs::{Xdp, XdpMode, xdp::XdpLinkId},
 };
@@ -27,7 +27,9 @@ use aya::{
 use log::{debug, info, warn};
 use probe_common::{
     AggKey, AggValue, CONFIG_VERSION, ProbeConfig, RULE_CAP, RuleEntry, RuleTable,
-    STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED,
+    STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_FLOW_EXPIRED, STATS_FLOW_FIRST,
+    STATS_FLOW_REPEAT, STATS_FLOW_REPLACED, STATS_FLOW_UNKNOWN, STATS_FLOW_UPDATE_FAILED,
+    STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED,
 };
 
 /// Maximum number of rules one [`Probe::apply_config`] call accepts.
@@ -40,7 +42,7 @@ pub const MAX_RULES: usize = 20;
 
 use crate::{
     aggregate::Clock,
-    pipeline::{KernelCounters, Session, Summary},
+    pipeline::{FlowCounters, KernelCounters, Session, Summary},
     ports::{RingSampleSource, TimeSource, mono_now_ns},
     sink::{AggSink, SampleSink, Sink, SinkKind, create_agg_sink, create_sink},
 };
@@ -63,6 +65,8 @@ type StatsMap = PerCpuArray<MapData, u64>;
 pub struct ProbeOptions {
     /// Interface the XDP program is attached to.
     pub iface: String,
+    /// Observe passed TCP/UDP flows for the lifetime of this attachment.
+    pub flow_tracking: bool,
     /// Sample sink backend.
     pub sink: SinkKind,
     /// Sample CSV path.
@@ -147,7 +151,13 @@ impl Probe {
 
         // The object is embedded at build time and always comes from the same
         // build as the binary, so no ABI version handshake is needed.
-        let mut ebpf = Ebpf::load(aya::include_bytes_aligned!(concat!(
+        let enabled = u8::from(opt.flow_tracking);
+        let mut loader = EbpfLoader::new();
+        loader.override_global("FLOW_ENABLED", &enabled, true);
+        if !opt.flow_tracking {
+            loader.map_max_entries("FLOWS", 1);
+        }
+        let mut ebpf = loader.load(aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
             "/probe"
         )))?;
@@ -547,6 +557,14 @@ fn read_kernel_stats(stats_map: &StatsMap) -> KernelCounters {
         sample_failed: read_counter(stats_map, STATS_SAMPLE_FAILED),
         agg_overflow: read_counter(stats_map, STATS_AGG_OVERFLOW),
         config_missing: read_counter(stats_map, STATS_CONFIG_MISSING),
+        flow: FlowCounters {
+            first: read_counter(stats_map, STATS_FLOW_FIRST),
+            repeat: read_counter(stats_map, STATS_FLOW_REPEAT),
+            expired: read_counter(stats_map, STATS_FLOW_EXPIRED),
+            unknown: read_counter(stats_map, STATS_FLOW_UNKNOWN),
+            update_failed: read_counter(stats_map, STATS_FLOW_UPDATE_FAILED),
+            replaced: read_counter(stats_map, STATS_FLOW_REPLACED),
+        },
     }
 }
 
@@ -601,6 +619,7 @@ mod tests {
     fn options() -> ProbeOptions {
         ProbeOptions {
             iface: "lo".into(),
+            flow_tracking: false,
             sink: SinkKind::Csv,
             out: "/tmp/samples.csv".into(),
             agg_out: "/tmp/aggregates.csv".into(),

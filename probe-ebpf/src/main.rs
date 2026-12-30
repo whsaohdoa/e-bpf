@@ -13,9 +13,13 @@ use probe_common::{
     DIRECTION_INGRESS, Decision, FAMILY_IPV4, MATCH_FLAG_FRAGMENT, MatchFields, ProbeConfig,
     REASON_NONE, RULE_CAP, RuleTable, STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_FRAG_FIRST,
     STATS_LEN, STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED, SampleEvent, evaluate,
+    flow::has_reliable_tuple,
     mask_src_prefix_into,
     parse::{Pkt, parse_ip},
 };
+
+#[cfg(target_arch = "bpf")]
+mod flow;
 
 /// First-packet samples.  Sized as a power-of-two multiple of the page size as
 /// required by the kernel ring buffer.  Samples are tiny (one per key/window
@@ -71,6 +75,7 @@ fn parse_packet(
     data_end: usize,
     fields: &mut MatchFields,
     src_port: &mut u16,
+    reliable_tuple: &mut bool,
 ) -> bool {
     let frame = XdpPkt { data, data_end };
     let Ok(pkt) = parse_ip(&frame) else {
@@ -78,6 +83,7 @@ fn parse_packet(
     };
     pkt.write_match_fields(fields);
     *src_port = pkt.src_port;
+    *reliable_tuple = has_reliable_tuple(&pkt);
     true
 }
 
@@ -202,13 +208,7 @@ fn resolve_decision(generation: u32, default_action: u8, fields: &MatchFields) -
     evaluate(rules, n, fields, default_action)
 }
 
-/// Identity stub for the E6-c stateful-policy stage.
-///
-/// Always called, including on the `config_generation == 0` path: later state
-/// policies must not depend on a rule table being installed.  Keeping the stub
-/// `#[inline(always)]` and identity makes it cost zero instructions today
-/// (verified with `bpftool` instruction counts in PR2); E6-c may override
-/// `decision.action`/`rule_id`/`reason` here.
+/// Reserved for stateful policy. Flow observations do not change the decision.
 #[inline(always)]
 fn apply_policy_stage(decision: Decision, _fields: &MatchFields) -> Decision {
     decision
@@ -284,7 +284,14 @@ fn emit_sample(sample: SampleEvent, key: &AggKey) {
 fn try_probe(ctx: XdpContext) -> u32 {
     let mut fields = MatchFields::default();
     let mut src_port = 0;
-    if parse_packet(ctx.data(), ctx.data_end(), &mut fields, &mut src_port) {
+    let mut reliable_tuple = false;
+    if parse_packet(
+        ctx.data(),
+        ctx.data_end(),
+        &mut fields,
+        &mut src_port,
+        &mut reliable_tuple,
+    ) {
         // Exactly one ktime call per packet: the same timestamp is used for the
         // window id and for first/last_seen.
         let ts_ns = unsafe { bpf_ktime_get_ns() };
@@ -308,6 +315,11 @@ fn try_probe(ctx: XdpContext) -> u32 {
         // E6-a is an identity; the stateful policy stage attaches here and runs
         // on the generation==0 path too.
         let decision = apply_policy_stage(decision, &fields);
+
+        #[cfg(target_arch = "bpf")]
+        if decision.action == ACTION_PASS && flow::FLOW_ENABLED.load() != 0 {
+            flow::track(&fields, src_port, ts_ns, reliable_tuple);
+        }
 
         let mut key = AggKey {
             window_id,
