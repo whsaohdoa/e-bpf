@@ -84,6 +84,8 @@ class AgentControlHappyPathTest {
         assertThat(response.getEffectiveCapabilities().getDefaultActionList())
                 .containsExactly(DefaultAction.DEFAULT_ACTION_PASS);
         assertThat(response.getEffectiveCapabilities().getRulesExecution()).isFalse();
+        assertThat(response.getEffectiveCapabilities().getFragmentConfig()).isFalse();
+        assertThat(fragmentCapabilityInDatabase()).isFalse();
         assertThat(machineIdInDatabase()).isEqualTo("machine-1");
         assertThat(column("registered_at")).isNotNull();
         assertThat(column("last_heartbeat")).isNotNull();
@@ -93,7 +95,11 @@ class AgentControlHappyPathTest {
     void registerAgainWithSameMachineIdIsIdempotent() {
         stub.register(registerRequest("machine-1", "0.1.0", "boot-1"));
 
-        RegisterResponse second = stub.register(registerRequest("machine-1", "0.2.0", "boot-2"));
+        var upgraded = registerRequest("machine-1", "0.2.0", "boot-2").toBuilder();
+        upgraded.getCapabilitiesBuilder().setFragmentConfig(true);
+        RegisterResponse second = stub.register(upgraded.build());
+        assertThat(second.getEffectiveCapabilities().getFragmentConfig()).isTrue();
+        assertThat(fragmentCapabilityInDatabase()).isTrue();
 
         assertThat(second.getMachineId()).isEqualTo("machine-1");
         assertThat(second.getAgentId()).isEqualTo(AGENT_ID);
@@ -105,6 +111,13 @@ class AgentControlHappyPathTest {
                 "select boot_id from control.agent where agent_id = ?", String.class, AGENT_ID))
                 .isEqualTo("boot-2");
         assertThat(rowCount()).isEqualTo(1);
+    }
+
+    private Boolean fragmentCapabilityInDatabase() {
+        return jdbc.queryForObject("""
+                select (capabilities->>'fragment_config')::boolean
+                from control.agent where agent_id = ?
+                """, Boolean.class, AGENT_ID);
     }
 
     @Test

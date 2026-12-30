@@ -372,3 +372,57 @@ tar -xzf "$d/data/raw-evidence.tar.gz" -C "$r"
 python3 "$d/analyze.py" "$r/e6c-results/perf" "$r/e6c-results/traffic-perf" \
   "$r/e6c-udp-original-20261230" "$r/e6c-udp-matched-20261230" "$r/data"
 ```
+
+## 9. E6-c 控制中心发布与混合版本验收
+
+2026-12-31（上海），基线为远端 main `690b2a8`，旧 Agent 从 `e29c42b` 构建。
+新版控制面、新旧 Agent 通过隔离的 k3d 集群 `cc-e6c` 连接 PostgreSQL 17.11。
+两代 Agent 依次使用同一 mTLS 身份 `agent-m1`。发帧从 Pod 内 `veth1b` 进入真实 XDP，
+每组发 20 个 IPv4 TCP/80 帧和 20 个 UDP 非首片。发帧集合只包含这两个夹具。
+
+### 9.1 链路和数据库对账
+
+| 场景 | desired / applied / ACK / 分片能力 | 内核配置与报告 |
+| --- | --- | --- |
+| 旧 Agent 收到显式 PASS、TTL 75 ms | `1 / 1 / applied / false` | 20 个非首片 PASS，索引 0。20 个 TCP/80 命中索引 1 的 `chain-legacy`，PASS |
+| 新 Agent 省略分片字段 | `2 / 2 / applied / true` | CONFIG 回读为 DROP、2000 ms。20 个非首片 DROP，索引 0。20 个 TCP/80 命中 `chain-pass`，PASS |
+| 新 Agent 显式 PASS、TTL 75 ms | `3 / 3 / applied / true` | CONFIG 回读为 PASS、75 ms。20 个非首片 PASS，索引 0。20 个 TCP/80 命中 `chain-block`，BLOCK |
+| 直接下发非法策略 2 | `4 / 3 / rejected / true` | ACK 为 `config.invalid_document`。下一组 20 个非首片仍 PASS，20 个 TCP/80 仍命中 `chain-block` 并 BLOCK，窗口仍为版本 3 |
+| 重新发布版本 3 的有效文档 | `5 / 5 / applied / true` | 同一有效内容发布为更高版本，Agent 确认版本 5 |
+
+四个观测窗口 `1099511644411`、`1099511644423`、`1099511644436`、`1099511644445`
+共 160 帧。数据库的非首片行均为 `rule_index=0, reason=0`，按版本依次报告 PASS、DROP、PASS、PASS。
+数据库中的 TCP/80 行均为 `rule_index=1, reason=1`。查询 API 的窗口头、历史规则 ID、索引、判决与包数
+逐窗和 PostgreSQL 一致。版本 3 生效后再次读到版本 2 的原窗口及规则 ID `chain-pass`。
+
+发布显式零 TTL 返回 HTTP 400 / `config.invalid_document`，没有推进目标版本或增加发布审计。
+数据库五份文档的 ACK 摘要均与存储摘要一致，四个正常发布版本各有发布审计。
+版本 4 由验收脚本直接注入一次性数据库，验证 Agent 的独立校验。
+
+### 9.2 命令与退出码
+
+Maven 在 `maven:3.9-eclipse-temurin-21` 内运行，工作目录为挂载的 `control-center/app`，
+设置 `CC_IT_PG=1`、`CC_ROLE=control`、`CC_DB_SCHEMA=control`、`CC_TLS_DIR=/etc/cc/tls`，
+通过独立 Compose 网络的 `jdbc:postgresql://cc-pg:5432/control` 接入真库。
+链路使用仓库的 PostgreSQL、控制面和 Agent Pod 清单，替换为本次构建的镜像标签。
+
+| 命令 | 退出码 | 实测 |
+| --- | ---: | --- |
+| `mvn -B -ntp -Dtest=ConfigDocumentValidatorTest,ConfigPublisherTest,AgentControlHappyPathTest test` | 0 | 29 通过，零跳过 |
+| `mvn -B -ntp '-Dtest=*Test,TrafficQueryIT' package` | 0 | 155 通过，含 23 项 `TrafficQueryIT`，零跳过 |
+| `bash control-center/scripts/chain-config-check.sh --legacy` | 0 | 旧 Agent ACK 和 PostgreSQL 窗口对账通过 |
+| `kubectl -n cc-agents set image pod/probe-agent agent=probe-agent:e6c-new` | 0 | 切换同一 Pod 的 Agent 镜像 |
+| `bash control-center/scripts/chain-config-check.sh` | 0 | 默认 DROP、显式 PASS、拒绝、归因及回滚对账通过 |
+| `CC_K3D_CLUSTER=cc-e6c bash control-center/scripts/chain-check.sh --count 20 --timeout 60` | 0 | 通用链路 `report_window=17 report=439 report_sample=39 truncated=PASS query=ok`，查询快照包数 API / SQL 均为 1332 |
+| `cargo build --locked -p agent --bin probe-agent` | 0 / 0 | 旧、新 Agent 分别使用各自的目标目录 |
+| `cargo xtask test --layer agent` | 0 | 217 通过 |
+| `cargo xtask test --layer all`、`cargo test --doc --workspace` | 0 / 0 | Rust 分层测试与文档测试通过 |
+| `cargo xtask e2e --case E-11` | 0 | 直接检查内核返回值，DROP、PASS、无端口规则 BLOCK 分别为 1、2、1 |
+| `cargo +nightly fmt --all -- --check`、`cargo clippy --workspace --exclude probe-ebpf --all-targets -- -D warnings` | 0 / 0 | 通过 |
+| `for f in control-center/scripts/*.sh; do bash -n "$f" \|\| exit; done` | 0 | 全部脚本语法通过 |
+| `shellcheck --external-sources --format=gcc chain-config-check.sh` | 0 | 使用 `koalaman/shellcheck:stable` 容器 |
+| `docker compose -f control-center/compose.yaml config -q`、`kubectl kustomize control-center/deploy/k3d/k8s` | 0 / 0 | Compose 和 kustomize 静态校验 |
+| `cmp agent/proto/control.proto control-center/app/src/main/proto/control.proto`、`git diff --check` | 0 / 0 | 两份 proto 一致，补丁空白检查通过 |
+
+`FAILED` 由 `TrafficQueryIT` 在真实 PostgreSQL 中验证目标版本回执、错误码和前一已应用版本。
+混合版本链路使用 IPv4 veth，未在该链路注入真实内核 map 写入或回读故障。

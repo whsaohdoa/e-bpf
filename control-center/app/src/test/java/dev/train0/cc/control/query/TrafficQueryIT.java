@@ -143,7 +143,8 @@ class TrafficQueryIT {
     @Test
     void configStatusKeepsTargetAckAndPreviousAppliedVersion() throws Exception {
         jdbc.update("""
-                update control.agent set group_id = ?, capabilities = '{"config_schema":[1],"rules_execution":true}'
+                update control.agent set group_id = ?,
+                    capabilities = '{"config_schema":[1],"rules_execution":true,"fragment_config":true}'
                 where agent_id = ?
                 """, RULE_GROUP, AGENT_A);
         assertConfigStatus(configStatus(), "no_config", 0, null);
@@ -171,19 +172,20 @@ class TrafficQueryIT {
         assertConfigStatus(lagging, "awaiting_ack", second, first);
         assertThat(lagging.path("ack").isNull()).isTrue();
         var rejected = acks.record(AGENT_A, second, null, "rejected", null, 0,
-                new String[0], "config.schema_unsupported", "unsupported schema");
+                new String[0], "config.invalid_document", "frag_ttl_ms must be positive");
         JsonNode rejection = configStatus();
         assertConfigStatus(rejection, "rejected", second, first);
-        assertThat(rejection.path("ack").path("error_code").asText()).isEqualTo("config.schema_unsupported");
+        assertThat(rejection.path("ack").path("error_code").asText()).isEqualTo("config.invalid_document");
         assertThat(rejection.path("ack").path("applied_at").isNull()).isTrue();
         assertThat(rejection.path("ack").path("degraded_features").size()).isZero();
 
         acks.record(AGENT_A, second, null, "failed", null, 23,
-                new String[]{"rules"}, "config.apply_failed", "map update failed");
+                new String[0], "bpf.write_config_failed", "map update failed");
         JsonNode failed = configStatus();
         assertConfigStatus(failed, "failed", second, first);
+        assertThat(failed.path("capabilities").path("fragment_config").asBoolean()).isTrue();
         assertThat(failed.path("ack").path("result").asText()).isEqualTo("failed");
-        assertThat(failed.path("ack").path("error_code").asText()).isEqualTo("config.apply_failed");
+        assertThat(failed.path("ack").path("error_code").asText()).isEqualTo("bpf.write_config_failed");
         assertThat(failed.path("ack").path("error_detail").asText()).isEqualTo("map update failed");
         assertThat(Instant.parse(failed.path("ack").path("received_at").asText()))
                 .isEqualTo(rejected.receivedAt());

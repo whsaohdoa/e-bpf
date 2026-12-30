@@ -25,6 +25,7 @@ fn register_request() -> pb::RegisterRequest {
             config_schema: vec![1],
             default_action: vec![pb::DefaultAction::Pass as i32],
             rules_execution: false,
+            fragment_config: false,
         }),
     }
 }

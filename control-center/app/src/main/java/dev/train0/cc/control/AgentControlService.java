@@ -136,7 +136,8 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
                 .setHeartbeatIntervalMs(LAGGING_HEARTBEAT_INTERVAL_MS)
                 .setIdleHeartbeatIntervalMs(IDLE_HEARTBEAT_INTERVAL_MS)
                 .setServerTime(serverTime())
-                .setEffectiveCapabilities(EFFECTIVE_CAPABILITIES)
+                .setEffectiveCapabilities(EFFECTIVE_CAPABILITIES.toBuilder()
+                        .setFragmentConfig(request.getCapabilities().getFragmentConfig()))
                 .build();
         responseObserver.onNext(response);
         responseObserver.onCompleted();
@@ -499,6 +500,8 @@ public class AgentControlService extends AgentControlGrpc.AgentControlImplBase {
         }
         return json.append("],\"rules_execution\":")
                 .append(capabilities.getRulesExecution())
+                .append(",\"fragment_config\":")
+                .append(capabilities.getFragmentConfig())
                 .append('}')
                 .toString();
     }

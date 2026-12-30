@@ -1,11 +1,21 @@
 package dev.train0.cc.control;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
+import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.TextFormat;
 import io.grpc.Status;
 import io.probe.control.agent.v2.ConfigDocument;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.Base64;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 /**
  * One accepting case plus one rejection per row of the design §7 validation table. Documents are
@@ -40,7 +50,51 @@ class ConfigDocumentValidatorTest {
 
     @Test
     void acceptsTheContractVector() {
-        validator.validate(document(VALID_DOCUMENT));
+        ConfigDocument defaulted = document(VALID_DOCUMENT);
+        validator.validate(defaulted);
+        assertThat(defaulted.getFragPolicy()).isZero();
+        assertThat(defaulted.hasFragTtlMs()).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"frag_policy: 0 frag_ttl_ms: 1",
+            "frag_policy: 1 frag_ttl_ms: 4294967295"})
+    void acceptsExplicitFragmentPoliciesAndUnsignedTtlBoundaries(String fields) {
+        validator.validate(document(VALID_DOCUMENT + fields));
+    }
+
+    @Test
+    void rejectsInvalidFragmentPolicyAndZeroTtl() {
+        assertRejected(VALID_DOCUMENT + "frag_policy: 2", "config.invalid_document", "frag_policy");
+        assertRejected(VALID_DOCUMENT + "frag_policy: 4294967295", "config.invalid_document", "frag_policy");
+        assertRejected(VALID_DOCUMENT + "frag_ttl_ms: 0", "config.invalid_document", "frag_ttl_ms");
+    }
+
+    @Test
+    void rejectsOversizedTtlInTextprotoAndOverflowInBinaryPublish() throws IOException {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        var controller = new ConfigPublishController(new ConfigPublisher(validator, jdbc));
+        assertInvalidPublish(controller, "document_textproto",
+                VALID_DOCUMENT + "frag_ttl_ms: 4294967296", "4294967296");
+        for (var field : Map.of(ConfigDocument.FRAG_POLICY_FIELD_NUMBER, "frag_policy",
+                ConfigDocument.FRAG_TTL_MS_FIELD_NUMBER, "frag_ttl_ms").entrySet()) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            document(VALID_DOCUMENT).writeTo(bytes);
+            CodedOutputStream wire = CodedOutputStream.newInstance(bytes);
+            wire.writeUInt64(field.getKey(), 4_294_967_297L);
+            wire.flush();
+            assertInvalidPublish(controller, "document_base64",
+                    Base64.getEncoder().encodeToString(bytes.toByteArray()), field.getValue());
+        }
+        verifyNoInteractions(jdbc);
+    }
+
+    private static void assertInvalidPublish(ConfigPublishController controller, String key,
+            String value, String field) {
+        var response = controller.publish(Map.of("group_id", "test", "published_by", "test", key, value));
+        assertThat(response.getStatusCode().value()).isEqualTo(400);
+        assertThat(response.getBody()).containsEntry("error_code", "config.invalid_document");
+        assertThat(response.getBody().get("detail").toString()).contains(field);
     }
 
     @Test

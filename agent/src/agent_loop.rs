@@ -340,6 +340,7 @@ impl AgentConfig {
                 // E6-a: rules in a document are executed, so the control plane
                 // must not degrade them (contract §6.3).
                 rules_execution: true,
+                fragment_config: true,
             },
             supported_schemas: vec![SUPPORTED_SCHEMA],
             shutdown_report_deadline: SHUTDOWN_REPORT_DEADLINE,

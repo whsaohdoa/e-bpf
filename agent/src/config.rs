@@ -17,7 +17,10 @@ use probe_common::{
     ACTION_BLOCK, ACTION_PASS, CONFIG_VERSION, FAMILY_IPV4, FAMILY_IPV6, MAX_RULE_PORTS,
     ProbeConfig, RuleEntry,
 };
-use prost::Message;
+use prost::{
+    Message,
+    encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field},
+};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -140,6 +143,7 @@ pub fn validate(
     }
 
     // 4. Protobuf decoding.
+    check_fragment_wire_values(&env.document)?;
     let document = pb::ConfigDocument::decode(env.document.as_slice()).map_err(|err| {
         Rejection::new(
             AckErrorCode::InvalidDocument,
@@ -172,6 +176,30 @@ pub fn validate(
         document,
         rule_count,
     })
+}
+
+// Prost casts uint32 varints to u32. Reject out-of-range wire values before they can wrap.
+fn check_fragment_wire_values(mut bytes: &[u8]) -> Result<(), Rejection> {
+    let decode_error = |err| invalid(format!("document does not decode as ConfigDocument: {err}"));
+    while !bytes.is_empty() {
+        let (tag, wire_type) = decode_key(&mut bytes).map_err(decode_error)?;
+        let field = match tag {
+            8 => "frag_policy",
+            9 => "frag_ttl_ms",
+            _ => {
+                skip_field(wire_type, tag, &mut bytes, DecodeContext::default())
+                    .map_err(decode_error)?;
+                continue;
+            }
+        };
+        if wire_type != WireType::Varint {
+            return Err(invalid(format!("{field} must be encoded as uint32")));
+        }
+        if decode_varint(&mut bytes).map_err(decode_error)? > u64::from(u32::MAX) {
+            return Err(invalid(format!("{field} exceeds uint32")));
+        }
+    }
+    Ok(())
 }
 
 /// Step 5: every §6.2 range, in document order.
@@ -679,12 +707,28 @@ mod tests {
         let configured = assert_accepted(&document);
         assert_eq!(configured.probe_config.frag_policy, 1);
         assert_eq!(configured.probe_config.frag_ttl_ms, 75);
+        document.frag_ttl_ms = Some(u32::MAX);
+        assert_eq!(
+            assert_accepted(&document).probe_config.frag_ttl_ms,
+            u32::MAX
+        );
 
         document.frag_policy = 2;
         assert_invalid(&document);
         document.frag_policy = 0;
         document.frag_ttl_ms = Some(0);
         assert_invalid(&document);
+    }
+
+    #[test]
+    fn rejects_fragment_varints_that_would_wrap() {
+        for tag in [8, 9] {
+            let mut bytes = base_document().encode_to_vec();
+            prost::encoding::encode_key(tag, WireType::Varint, &mut bytes);
+            prost::encoding::encode_varint(u64::from(u32::MAX) + 2, &mut bytes);
+            let rejection = validate(&envelope(1, 1, bytes), 0, SUPPORTED).unwrap_err();
+            assert_eq!(rejection.code, AckErrorCode::InvalidDocument);
+        }
     }
 
     #[test]
