@@ -26,6 +26,7 @@
 extern crate std;
 
 pub mod flow;
+pub mod fragment;
 pub mod parse;
 
 /// [`SampleEvent::family`] value for IPv4 records.
@@ -36,9 +37,8 @@ pub const FAMILY_IPV6: u8 = 6;
 
 /// `CONFIG.version`; identifies the `ProbeConfig` layout to the data path.
 ///
-/// Version 2 added `config_generation`: version 1 is rejected by the data path
-/// so the old padding bytes are never mistaken for a generation.
-pub const CONFIG_VERSION: u32 = 2;
+/// Version 2 added `config_generation`; version 3 uses the tail for fragments.
+pub const CONFIG_VERSION: u32 = 3;
 
 /// Direction value used by the aggregation key; Train 0 only observes ingress.
 pub const DIRECTION_INGRESS: u8 = 1;
@@ -59,9 +59,9 @@ pub const STATS_SAMPLE_FAILED: u32 = 2;
 pub const STATS_CONFIG_MISSING: u32 = 3;
 /// First IPv4/IPv6 fragment observed by the parser.
 pub const STATS_FRAG_FIRST: u32 = 4;
-/// Fragment-cache hit slot reserved by E6-c.
+/// Non-first fragments resolved by a fresh cache entry.
 pub const STATS_FRAG_HIT: u32 = 5;
-/// Fragment-cache miss slot reserved by E6-c.
+/// Non-first fragments without a fresh cache entry.
 pub const STATS_FRAG_MISS: u32 = 6;
 /// Unresolved fragments dropped by the E6-c policy stage.
 pub const STATS_FRAG_DROP_UNRESOLVED: u32 = 7;
@@ -99,7 +99,7 @@ pub const REASON_RULE_MATCH: u32 = 1;
 /// `MatchFields.flags` bit set for first and non-first fragments.
 pub const MATCH_FLAG_FRAGMENT: u8 = 1 << 0;
 /// `MatchFields.flags` bit set while a non-first fragment still lacks cached
-/// L4 fields. C2 will clear this bit after a cache hit.
+/// L4 fields. Cleared on a cache hit.
 pub const MATCH_FLAG_UNRESOLVED: u8 = 1 << 1;
 
 /// One first-packet sample, written by eBPF on the first packet of a key in a
@@ -196,7 +196,7 @@ pub struct AggValue {
 /// bytes.  Userspace must use the same `window_ns` it wrote here, never a
 /// second local constant.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ProbeConfig {
     /// [`CONFIG_VERSION`].
     pub version: u32,
@@ -219,8 +219,26 @@ pub struct ProbeConfig {
     pub ipv6_prefix_len: u8,
     /// Action for traffic not matching a rule (0 = pass in Train 0).
     pub default_action: u8,
-    /// Explicit padding, always 0.
-    pub pad: [u8; 5],
+    /// Unresolved fragment policy, 0 = drop, 1 = continue without port rules.
+    pub frag_policy: u8,
+    /// Fragment cache lifetime in milliseconds, measured from the first fragment.
+    pub frag_ttl_ms: u32,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            config_generation: 0,
+            window_ns: 0,
+            grace_ns: 0,
+            ipv4_prefix_len: 0,
+            ipv6_prefix_len: 0,
+            default_action: ACTION_PASS,
+            frag_policy: fragment::FRAG_POLICY_DROP,
+            frag_ttl_ms: fragment::DEFAULT_FRAG_TTL_MS,
+        }
+    }
 }
 
 /// One rule of the frozen E6 rule-execution ABI.  Exactly 72 bytes.
@@ -299,16 +317,15 @@ pub struct MatchFields {
     pub src: [u8; 16],
     /// Raw destination address, network order; IPv4 left-aligned, zero-padded.
     pub dst: [u8; 16],
-    /// L4 destination port, network order; 0 for ICMP/ICMPv6 and non-first
+    /// L4 destination port, network order; 0 for ICMP/ICMPv6 and unresolved
     /// fragments.
     pub dst_port: u16,
     /// [`FAMILY_IPV4`] or [`FAMILY_IPV6`].
     pub family: u8,
-    /// IANA protocol number (IPv4 protocol / IPv6 base-header Next Header).
+    /// IANA protocol number (inner protocol for resolved IPv6 fragments).
     pub protocol: u8,
     /// Fragment metadata flags. Bit 0 marks a fragment and bit 1 marks an
-    /// unresolved non-first fragment. Rule matching currently ignores this
-    /// byte until the E6-c cache stage is connected.
+    /// unresolved non-first fragment.
     pub flags: u8,
     /// Explicit padding, always 0.
     pub pad: u8,
@@ -405,6 +422,9 @@ fn rule_matches(rule: &RuleEntry, fields: &MatchFields) -> bool {
         }
     }
     if rule.dst_port_count != 0 {
+        if fields.flags & MATCH_FLAG_UNRESOLVED != 0 {
+            return false;
+        }
         // A corrupt table must not fault the data path: clamp the count to the
         // ABI maximum instead of trusting the byte.
         let count = core::cmp::min(rule.dst_port_count as usize, MAX_RULE_PORTS);
@@ -442,17 +462,20 @@ pub fn mask_src_prefix(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
 /// alive; callers that already own the destination write straight into it.
 #[cfg_attr(target_arch = "bpf", inline(never))]
 pub fn mask_src_prefix_into(addr: &[u8; 16], prefix_len: u8, out: &mut [u8; 16]) {
-    let bits = usize::from(prefix_len.min(128));
-    let whole = bits / 8;
-    let remainder = bits % 8;
-    let mut i = 0;
-    while i < 16 {
-        out[i] = if i < whole { addr[i] } else { 0 };
-        i += 1;
-    }
-    if whole < 16 && remainder != 0 {
-        out[whole] = addr[whole] & (0xffu8 << (8 - remainder));
-    }
+    // Operate in network bit order. Splitting at 64 bits keeps the shifts
+    // native to BPF and bounds the number of verifier branches.
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *addr;
+    let high = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
+    let low = u64::from_be_bytes([i, j, k, l, m, n, o, p]);
+    let (high, low) = match prefix_len {
+        0 => (0, 0),
+        1..=63 => (high & (u64::MAX << (64 - prefix_len)), 0),
+        64 => (high, 0),
+        65..=127 => (high, low & (u64::MAX << (128 - prefix_len))),
+        _ => (high, low),
+    };
+    out[..8].copy_from_slice(&high.to_be_bytes());
+    out[8..].copy_from_slice(&low.to_be_bytes());
 }
 
 impl AggKey {
@@ -560,7 +583,8 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ProbeConfig, ipv4_prefix_len), 24);
         assert_eq!(core::mem::offset_of!(ProbeConfig, ipv6_prefix_len), 25);
         assert_eq!(core::mem::offset_of!(ProbeConfig, default_action), 26);
-        assert_eq!(core::mem::offset_of!(ProbeConfig, pad), 27);
+        assert_eq!(core::mem::offset_of!(ProbeConfig, frag_policy), 27);
+        assert_eq!(core::mem::offset_of!(ProbeConfig, frag_ttl_ms), 28);
     }
 
     #[test]
@@ -573,6 +597,12 @@ mod tests {
         assert_eq!(STATS_FRAG_HIT, 5);
         assert_eq!(STATS_FRAG_MISS, 6);
         assert_eq!(STATS_FRAG_DROP_UNRESOLVED, 7);
+        assert_eq!(STATS_FLOW_FIRST, 8);
+        assert_eq!(STATS_FLOW_REPEAT, 9);
+        assert_eq!(STATS_FLOW_EXPIRED, 10);
+        assert_eq!(STATS_FLOW_UNKNOWN, 11);
+        assert_eq!(STATS_FLOW_UPDATE_FAILED, 12);
+        assert_eq!(STATS_FLOW_REPLACED, 13);
         assert_eq!(STATS_LEN, 14);
     }
 
@@ -717,7 +747,7 @@ mod tests {
             ipv4_prefix_len: 24,
             ipv6_prefix_len: 64,
             default_action: ACTION_PASS,
-            pad: [0; 5],
+            ..ProbeConfig::default()
         };
         let key = AggKey::from_sample(&sample, &config);
         assert_eq!(key.window_id, 7);
@@ -742,7 +772,8 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ProbeConfig, ipv4_prefix_len), 24);
         assert_eq!(core::mem::offset_of!(ProbeConfig, ipv6_prefix_len), 25);
         assert_eq!(core::mem::offset_of!(ProbeConfig, default_action), 26);
-        assert_eq!(core::mem::offset_of!(ProbeConfig, pad), 27);
+        assert_eq!(core::mem::offset_of!(ProbeConfig, frag_policy), 27);
+        assert_eq!(core::mem::offset_of!(ProbeConfig, frag_ttl_ms), 28);
 
         assert_eq!(core::mem::size_of::<RuleEntry>(), 72);
         assert_eq!(core::mem::align_of::<RuleEntry>(), 4);
@@ -801,7 +832,7 @@ mod tests {
 
     #[test]
     fn u_abi_08_rule_constants_are_pinned() {
-        assert_eq!(CONFIG_VERSION, 2);
+        assert_eq!(CONFIG_VERSION, 3);
         assert_eq!(RULE_CAP, 32);
         assert_eq!(MAX_RULE_PORTS, 8);
         assert_eq!(REASON_NONE, 0);

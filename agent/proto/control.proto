@@ -188,6 +188,10 @@ message ConfigDocument {
   uint32 src_prefix_v6 = 5;
   DefaultAction default_action = 6;
   repeated Rule rules = 7;
+  // 0 = DROP (default), 1 = PASS through rules without port predicates.
+  uint32 frag_policy = 8;
+  // Absent = 2000; an explicitly supplied TTL must be positive.
+  optional uint32 frag_ttl_ms = 9;
 }
 
 message Rule {

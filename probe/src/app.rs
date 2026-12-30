@@ -269,7 +269,7 @@ fn validate(opt: &Opt) -> Result<ProbeConfig> {
         ipv4_prefix_len: opt.src_prefix_v4,
         ipv6_prefix_len: opt.src_prefix_v6,
         default_action: ACTION_PASS,
-        pad: [0; 5],
+        ..ProbeConfig::default()
     })
 }
 

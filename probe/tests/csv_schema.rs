@@ -183,7 +183,7 @@ fn test_config() -> ProbeConfig {
         ipv4_prefix_len: 24,
         ipv6_prefix_len: 64,
         default_action: ACTION_PASS,
-        pad: [0; 5],
+        ..ProbeConfig::default()
     }
 }
 

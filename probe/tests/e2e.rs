@@ -1,11 +1,11 @@
-//! Privileged end-to-end cases E-01..E-09 and E-12 (TEST-PLAN §5.4).
+//! Privileged end-to-end cases E-01..E-12 (TEST-PLAN §5.4).
 //!
 //! These cases need root, an XDP-capable kernel and the ability to create veth
 //! pairs, so they are `#[ignore]`d: a plain `cargo test` never picks them up and
 //! the unprivileged L0–L2 gates stay unchanged.  Run them with
 //!
 //! ```text
-//! cargo xtask e2e              # all ten cases, two build passes, -j 4
+//! cargo xtask e2e              # all twelve cases, two build passes, -j 4
 //! cargo xtask e2e --case e03   # one case
 //! ```
 //!
@@ -14,6 +14,7 @@
 //! `-j 4` is safe — each case owns its veth pair and its own artifact directory.
 
 mod e2e_flow;
+mod e2e_fragment;
 mod e2e_support;
 
 use std::{collections::BTreeSet, fs, io, net::UdpSocket, path::Path};
@@ -378,7 +379,7 @@ fn case_e05_unusable_config_falls_back() {
     // which is the same fallback the data path takes for a missing map.
     // Layout (probe-common/src/lib.rs, `ProbeConfig`): version u32 @0,
     // config_generation u32 @4, window_ns u64 @8, grace_ns u64 @16, ipv4 u8 @24,
-    // ipv6 u8 @25, action @26, pad [u8; 5] @27 — 32 bytes in total.
+    // ipv6 u8 @25, action @26, frag_policy @27, frag_ttl_ms @28.
     let window_ns = WINDOW_MS * NANOS_PER_MS;
     let mut config = Vec::with_capacity(32);
     config.extend_from_slice(&0u32.to_le_bytes()); // version 0 != CONFIG_VERSION
@@ -386,7 +387,7 @@ fn case_e05_unusable_config_falls_back() {
     config.extend_from_slice(&window_ns.to_le_bytes());
     config.extend_from_slice(&window_ns.to_le_bytes()); // grace_ns
     config.extend_from_slice(&[24, 64, 0]); // prefix lengths, default action pass
-    config.extend_from_slice(&[0u8; 5]); // padding
+    config.extend_from_slice(&[1, 1, 0, 0, 0]); // Invalid version must ignore these.
     assert_eq!(config.len(), 32);
     net::update_config(config_map, &config).unwrap();
 
@@ -953,7 +954,7 @@ fn probe_config(config_generation: u32, window_ns: u64) -> ProbeConfig {
         ipv4_prefix_len: 24,
         ipv6_prefix_len: 64,
         default_action: ACTION_PASS,
-        pad: [0; 5],
+        ..ProbeConfig::default()
     }
 }
 

@@ -182,7 +182,7 @@ cargo xtask bpf                           # 只编译 eBPF 目标（1 min 快速
 |---|---|---|---|
 | U-ABI-01..06 | 现有布局单测 | `size_of`/`offset_of` 钉死 64/56/32 B | A1 A10 |
 | U-ABI-07 | E6-a 冻结布局 | `ProbeConfig` 32 B 且 `config_generation@4`；`RuleEntry` 72 B 逐字段偏移（含 `state_mask@15`、`family@64`、`protocol@65`）；`RuleTable` 2312 B；空槽全 0 等价 `rule_index=0` | A1 A10 |
-| U-ABI-08 | E6-a 常量契约 | `CONFIG_VERSION==2`、`RULE_CAP==32`、`MAX_RULE_PORTS==8`、`REASON_*` 字面值 | A1 A10 |
+| U-ABI-08 | E6-a/E6-c 常量契约 | `CONFIG_VERSION==3`、`RULE_CAP==32`、`MAX_RULE_PORTS==8`、`STATS_LEN==14` 和 E7 索引、`REASON_*` 字面值 | A1 A10 |
 | U-RULE-01 | 空表（n=0） | → `default_action`、`rule_id=0`、`reason=0` | A10 |
 | U-RULE-02 | `family` ANY/4/6 | v6 包不被 v4 规则命中，反之亦然 | A10 |
 | U-RULE-03 | `protocol` ANY/精确；ICMP/ICMPv6 无端口 | ICMP/ICMPv6（`dst_port=0`）不被任何端口规则命中 | A10 |
@@ -195,6 +195,9 @@ cargo xtask bpf                           # 只编译 eBPF 目标（1 min 快速
 | U-RULE-10 | 结果三元组 | 命中 BLOCK → `(1, idx, 1)`；命中 PASS → `(0, idx, 1)`；未命中 → `(default, 0, 0)` | A10 |
 | U-RULE-11 | `state_mask` 写非 0 | 匹配结果不变（E6-a 忽略该字节）；agent 规范化恒写 0 | A10 |
 | U-PARSE-01..11 | 解析器单测（S3 新增，随 E2 落地）：单/双层 VLAN、第三层 tag、首/非首分片、截断（eth/vlan/ipv4/ipv6/L4）、坏版本与 `ihl`、未知 ethertype、IPv6 扩展头、fixture 表回放 | family/src/dst/ports/proto 与 `ParseError` 变体 | A12 |
+| U-FRAG-01 | `fragment::tests::u_frag_ipv4_key_flags_hit_miss_ttl_and_id_reuse` | IPv4 ID/地址/协议键、乱序 miss、命中端口、TTL 等于边界命中及超界 miss、同 ID 覆盖、flags、非分片缓存门控、40/16 B 布局 | E6-c |
+| U-FRAG-02 | `fragment::tests::u_frag_ipv6_key_uses_fragment_protocol_and_id` 和 IPv6 parse 用例 | Fragment 首/非首片、32 位 ID、8 层上限、AH 长度与 ESP 停止、无 Fragment 的协议口径 | E6-c |
+| U-FRAG-03 | `fragment::tests::u_frag_unresolved_skips_only_port_predicates` | 未解析 drop/pass、端口 0 也无法命中端口谓词、无端口规则仍可命中 | E6-c |
 | U-PREFIX-01 | `mask_src_prefix` 幂等（S3 用固定种子 LCG：512 地址 × 前缀 0..=128，未引 proptest） | `f(f(x)) == f(x)`，前缀内比特不变 | A12 |
 | U-PREFIX-02 | 边界：`/0` 全零、`/32` 原值、`/128` 原值、IPv4 只动前 4 B、`>128` 夹取 | 逐字节相等 | A12 |
 | U-KEY-01 | `sort_records` 是全序且结果与输入排列无关（S3 用 256 条 LCG 记录 × 4 种旋转；位于 `probe/src/aggregate.rs`） | 非递减 + 4 种旋转排序投影一致 + `count` 多重集不变 | A3 |
@@ -274,7 +277,7 @@ let (samples, aggs, stats) = h.finish();   // 归一化后可做 insta 快照
 
 L2 共 26 条，含 P-01..P-18、3 条渲染与 schema 守卫、2 条配置与 flush 测试及 3 条 E8 样本测试。
 
-### 5.4 L3 真机 e2e（10 条，全 Rust，默认覆盖 E-01..E-09、E-12）
+### 5.4 L3 真机 e2e（12 条，全 Rust，默认覆盖 E-01..E-12）
 
 | id | 场景 | 断言 | 覆盖 |
 |---|---|---|---|
@@ -282,14 +285,20 @@ L2 共 26 条，含 P-01..P-18、3 条渲染与 schema 守卫、2 条配置与 f
 | E-02 | IPv4 定帧 100 包（AF_PACKET，单窗口 200 ms） | `Σcount=100`、`packets_total=100`、无 late/malformed | A2 A4 |
 | E-03 | 帧矩阵端到端（`index.tsv` 全量） | 每帧对应 CSV 行的 family/地址/端口/proto 与 fixture 期望一致 | A12 新增 |
 | E-04 | SIGTERM 未关闭窗口 | partial 行 + stats 完整 + flush 成功 | A7 |
-| E-05 | `CONFIG` 版本被改成不可识别值后发包 | `STATS_CONFIG_MISSING` 累加、**仍 XDP_PASS、count 正常**；E6-a 起另断言 `CONFIG.version != 2` 时所有聚合行仍 `action=pass`、`rule_id=0` | A13 新增 |
+| E-05 | `CONFIG` 版本被改成不可识别值后发包 | `STATS_CONFIG_MISSING` 累加，普通非分片流仍 pass，计数正常；v3 的分片字段回退为 drop/2000 ms | A13 新增 |
 | E-06 | `small-maps` 特性构建（AGG=1024）+ 1100 个不同 key | `agg_overflow>0`、已接受 key 的 count 守恒、无丢包 | A13 新增 |
 | E-07 | 双端并发 `--append`（veth 两端各一 probe） | 一份 CSV 两种 iface、行数守恒、无交错损坏 | A8 |
 | E-08 | 规则拦截（E6-a PR2）：bootstrap `generation=0` attach 后 `apply_config(gen=1, 1 条 priority=1/ACTION_BLOCK/dst_ports=[8080])`；`case_e08_rule_block`（`probe/tests/e2e.rs`），`cargo xtask e2e --case e08` | (a) 发往 8080 的帧在接收端 0 包；(b) 聚合 CSV 出现 `action=block, rule_id=1, count=N` 行；(c) 未命中流量仍 `action=pass, rule_id=0`；(d) `STATS[CONFIG_MISSING]` 不增长 | A10 |
 | E-09 | `case_e09_rule_hot_update`，独立 veth 同一 UDP 流，持续发包并调用 `apply_config` 做 generation 1→2→3；包含 generation 1 的幂等重试与 generation 1→3 同槽冲突 | 失败重试先回读 `CONFIG` 再确认实际代号；同槽更新不写 `RULES`；两次切换各自 flush 旧行/样本，三代聚合为 block/1→pass/0→block/1，`packets_total`、样本数、配置异常与迟到计数对账，无重复 | A10 |
+| E-10 | `e2e_fragment::case_e10_fragment_cache` | generation 0 与有规则时的 IPv4 首/非首片，端口规则与聚合归并，IPv6 Fragment→DestOpts→UDP，乱序、TTL 过期、同 ID 覆盖，map 和统计对账 | E6-c |
+| E-11 | `e2e_fragment::case_e11_fragment_policy` | 仅非首片默认 drop，声明长度外的伪造端口不学习，IPv6 原子分片不学习，可读伪造首片的 last-write-wins 边界，显式 pass 跳过端口谓词但继续其他规则 | E6-c |
 | E-12 | 单接口 ingress 观测，两颗 CPU 发送同流，覆盖 TCP/UDP 的空闲 TTL、容量压力与规则热更新 | 同流仅创建一次，跨窗和规则代保持连续。BLOCK 不创建或刷新，分片/不完整头计入 UNKNOWN。压力回收后重见为 FIRST，统计、聚合与样本列序对账 | [流观测契约](../docs/design/E7-ingress-flow-observation.md) |
 
 ### 5.5 L4 长稳 / 性能 / 抖动（5 条，nightly）
+
+E6-c 增加 `traffic replay` pcap 对照，普通 IPv4 UDP 与首片/非首片负载各以 100k pps、
+500k 帧对基线/当前版交替三轮。核对发送 NDJSON、XDP 调用、分片统计与按端口聚合计数，
+记录 BPF ns/帧。负载、真实退出码与结果见 [E6 报告 §8.3](REPORT-e6.md#83-traffic-replay-性能补测)。
 
 | id | 场景 | 判据 |
 |---|---|---|

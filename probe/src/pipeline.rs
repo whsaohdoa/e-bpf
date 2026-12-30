@@ -56,7 +56,17 @@ pub struct KernelCounters {
     pub sample_failed: u64,
     pub agg_overflow: u64,
     pub config_missing: u64,
+    pub fragment: FragmentCounters,
     pub flow: FlowCounters,
+}
+
+/// Fragment cache and policy outcomes, summed over all CPUs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FragmentCounters {
+    pub first: u64,
+    pub hit: u64,
+    pub miss: u64,
+    pub drop_unresolved: u64,
 }
 
 /// Outcomes of flow observation, summed over all CPUs.
@@ -396,7 +406,7 @@ impl Session {
     /// it appearing exactly once.
     pub fn log_metrics(&self, kernel: KernelCounters, scan_ms: u64, scan_interval_ms: u64) {
         info!(
-            "metrics: packets_total={} agg_keys={} agg_overflow={} sample_failed={} late_dropped={} scan_ms={scan_ms} scan_interval_ms={scan_interval_ms} flow_first={} flow_repeat={} flow_expired={} flow_unknown={} flow_update_failed={} flow_replaced={}",
+            "metrics: packets_total={} agg_keys={} agg_overflow={} sample_failed={} late_dropped={} scan_ms={scan_ms} scan_interval_ms={scan_interval_ms} flow_first={} flow_repeat={} flow_expired={} flow_unknown={} flow_update_failed={} flow_replaced={} frag_first={} frag_hit={} frag_miss={} frag_drop_unresolved={}",
             kernel.packets_total,
             self.agg_len(),
             kernel.agg_overflow,
@@ -408,6 +418,10 @@ impl Session {
             kernel.flow.unknown,
             kernel.flow.update_failed,
             kernel.flow.replaced,
+            kernel.fragment.first,
+            kernel.fragment.hit,
+            kernel.fragment.miss,
+            kernel.fragment.drop_unresolved,
         );
     }
 }

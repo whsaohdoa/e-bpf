@@ -29,7 +29,8 @@ use probe_common::{
     AggKey, AggValue, CONFIG_VERSION, ProbeConfig, RULE_CAP, RuleEntry, RuleTable,
     STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_FLOW_EXPIRED, STATS_FLOW_FIRST,
     STATS_FLOW_REPEAT, STATS_FLOW_REPLACED, STATS_FLOW_UNKNOWN, STATS_FLOW_UPDATE_FAILED,
-    STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED,
+    STATS_FRAG_DROP_UNRESOLVED, STATS_FRAG_FIRST, STATS_FRAG_HIT, STATS_FRAG_MISS,
+    STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED, fragment::FRAG_POLICY_PASS,
 };
 
 /// Maximum number of rules one [`Probe::apply_config`] call accepts.
@@ -42,7 +43,7 @@ pub const MAX_RULES: usize = 20;
 
 use crate::{
     aggregate::Clock,
-    pipeline::{FlowCounters, KernelCounters, Session, Summary},
+    pipeline::{FlowCounters, FragmentCounters, KernelCounters, Session, Summary},
     ports::{RingSampleSource, TimeSource, mono_now_ns},
     sink::{AggSink, SampleSink, Sink, SinkKind, create_agg_sink, create_sink},
 };
@@ -240,6 +241,7 @@ impl Probe {
             requested.window_ns > 0,
             "apply_config needs a non-zero window_ns"
         );
+        check_fragment_config(&requested)?;
 
         // Read the single publication point before touching RULES.  This makes
         // the slot check race-free with respect to this handle and lets a retry
@@ -367,6 +369,7 @@ impl TimeSource for FrozenNow {
 /// about every `window_id`.  The read-back values are returned and used
 /// everywhere afterwards, so userspace never keeps a second copy of `window_ns`.
 fn configure(ebpf: &mut Ebpf, requested: &ProbeConfig) -> Result<ProbeConfig> {
+    check_fragment_config(requested)?;
     // Borrow the map instead of taking it: the program is loaded after this
     // point and needs every map to still be owned by `ebpf`.
     {
@@ -383,13 +386,15 @@ fn configure(ebpf: &mut Ebpf, requested: &ProbeConfig) -> Result<ProbeConfig> {
     );
 
     info!(
-        "CONFIG applied: generation={} window_ns={} grace_ns={} ipv4_prefix_len={} ipv6_prefix_len={} default_action={}",
+        "CONFIG applied: generation={} window_ns={} grace_ns={} ipv4_prefix_len={} ipv6_prefix_len={} default_action={} frag_policy={} frag_ttl_ms={}",
         readback.config_generation,
         readback.window_ns,
         readback.grace_ns,
         readback.ipv4_prefix_len,
         readback.ipv6_prefix_len,
-        readback.default_action
+        readback.default_action,
+        readback.frag_policy,
+        readback.frag_ttl_ms,
     );
     Ok(readback)
 }
@@ -410,7 +415,17 @@ fn read_config(ebpf: &mut Ebpf) -> Result<ProbeConfig> {
         readback.window_ns > 0,
         "CONFIG read-back has window_ns=0: the data path would fall back to the kernel default"
     );
+    check_fragment_config(&readback)?;
     Ok(readback)
+}
+
+fn check_fragment_config(config: &ProbeConfig) -> Result<()> {
+    ensure!(
+        config.frag_policy <= FRAG_POLICY_PASS,
+        "frag_policy must be 0 or 1"
+    );
+    ensure!(config.frag_ttl_ms > 0, "frag_ttl_ms must be positive");
+    Ok(())
 }
 
 fn same_config(left: &ProbeConfig, right: &ProbeConfig) -> bool {
@@ -421,7 +436,8 @@ fn same_config(left: &ProbeConfig, right: &ProbeConfig) -> bool {
         && left.ipv4_prefix_len == right.ipv4_prefix_len
         && left.ipv6_prefix_len == right.ipv6_prefix_len
         && left.default_action == right.default_action
-        && left.pad == right.pad
+        && left.frag_policy == right.frag_policy
+        && left.frag_ttl_ms == right.frag_ttl_ms
 }
 
 fn is_new_generation(active: u32, requested: u32) -> bool {
@@ -557,6 +573,12 @@ fn read_kernel_stats(stats_map: &StatsMap) -> KernelCounters {
         sample_failed: read_counter(stats_map, STATS_SAMPLE_FAILED),
         agg_overflow: read_counter(stats_map, STATS_AGG_OVERFLOW),
         config_missing: read_counter(stats_map, STATS_CONFIG_MISSING),
+        fragment: FragmentCounters {
+            first: read_counter(stats_map, STATS_FRAG_FIRST),
+            hit: read_counter(stats_map, STATS_FRAG_HIT),
+            miss: read_counter(stats_map, STATS_FRAG_MISS),
+            drop_unresolved: read_counter(stats_map, STATS_FRAG_DROP_UNRESOLVED),
+        },
         flow: FlowCounters {
             first: read_counter(stats_map, STATS_FLOW_FIRST),
             repeat: read_counter(stats_map, STATS_FLOW_REPEAT),
@@ -677,9 +699,37 @@ mod tests {
             ipv4_prefix_len: 24,
             ipv6_prefix_len: 64,
             default_action: 0,
-            pad: [0; 5],
+            ..ProbeConfig::default()
         };
         assert!(same_config(&config, &config));
+        assert!(!same_config(
+            &config,
+            &ProbeConfig {
+                frag_policy: 1,
+                ..config
+            }
+        ));
+        assert!(!same_config(
+            &config,
+            &ProbeConfig {
+                frag_ttl_ms: 1,
+                ..config
+            }
+        ));
+        assert!(
+            check_fragment_config(&ProbeConfig {
+                frag_policy: 2,
+                ..config
+            })
+            .is_err()
+        );
+        assert!(
+            check_fragment_config(&ProbeConfig {
+                frag_ttl_ms: 0,
+                ..config
+            })
+            .is_err()
+        );
         let table = RuleTable {
             generation: 7,
             count: 0,

@@ -206,6 +206,15 @@ fn check_document(document: &pb::ConfigDocument, envelope_schema: u32) -> Result
             document.src_prefix_v6
         )));
     }
+    if document.frag_policy > u32::from(probe_common::fragment::FRAG_POLICY_PASS) {
+        return Err(invalid(format!(
+            "frag_policy {} is outside 0..=1",
+            document.frag_policy
+        )));
+    }
+    if document.frag_ttl_ms == Some(0) {
+        return Err(invalid("frag_ttl_ms must be positive".to_owned()));
+    }
     if document.rules.len() > MAX_RULES {
         return Err(invalid(format!(
             "{} rules exceed the limit of {MAX_RULES}",
@@ -400,7 +409,10 @@ fn to_probe_config(document: &pb::ConfigDocument, config_generation: u32) -> Pro
         ipv4_prefix_len: document.src_prefix_v4 as u8,
         ipv6_prefix_len: document.src_prefix_v6 as u8,
         default_action: pb::DefaultAction::Pass as u8,
-        pad: [0; 5],
+        frag_policy: document.frag_policy as u8,
+        frag_ttl_ms: document
+            .frag_ttl_ms
+            .unwrap_or(probe_common::fragment::DEFAULT_FRAG_TTL_MS),
     }
 }
 
@@ -572,6 +584,8 @@ mod tests {
             src_prefix_v6: 64,
             default_action: pb::DefaultAction::Pass as i32,
             rules: Vec::new(),
+            frag_policy: 0,
+            frag_ttl_ms: None,
         }
     }
 
@@ -651,6 +665,26 @@ mod tests {
             validated.document.default_action,
             pb::DefaultAction::Pass as i32
         );
+    }
+
+    #[test]
+    fn fragment_policy_defaults_and_validates() {
+        let mut document = base_document();
+        let defaulted = assert_accepted(&document);
+        assert_eq!(defaulted.probe_config.frag_policy, 0);
+        assert_eq!(defaulted.probe_config.frag_ttl_ms, 2_000);
+
+        document.frag_policy = 1;
+        document.frag_ttl_ms = Some(75);
+        let configured = assert_accepted(&document);
+        assert_eq!(configured.probe_config.frag_policy, 1);
+        assert_eq!(configured.probe_config.frag_ttl_ms, 75);
+
+        document.frag_policy = 2;
+        assert_invalid(&document);
+        document.frag_policy = 0;
+        document.frag_ttl_ms = Some(0);
+        assert_invalid(&document);
     }
 
     #[test]

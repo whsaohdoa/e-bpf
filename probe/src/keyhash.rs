@@ -181,7 +181,7 @@ mod tests {
             ipv4_prefix_len: 24,
             ipv6_prefix_len: 64,
             default_action: ACTION_PASS,
-            pad: [0; 5],
+            ..ProbeConfig::default()
         };
         let decision = evaluate(&[rule], rule_count, &fields, cfg.default_action);
         let sample = SampleEvent {

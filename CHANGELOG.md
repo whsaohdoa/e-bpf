@@ -48,6 +48,8 @@
 
 ### Changed
 
+- E6-c C2/C3 通过跨 CPU 共享缓存让 IPv4/IPv6 非首片复用首片端口，参与规则匹配和聚合。未解析的非首片默认丢弃，可配置为跳过端口条件并继续匹配规则。内核 CONFIG ABI 从 v2 升至 v3，agent 与控制中心的配置协议同步增加分片策略和缓存 TTL。见 [E6-c 验收报告](verification/REPORT-e6.md)。（#82）
+
 - Traffic Console 支持编辑 DNS 与 UDP Profile、按占比预览包数、校验本地离线样本并在运行详情中查看逐 Profile 证据。草稿必须显式指定 `profile_source` 为 `scenario` 或 `custom`。`scenario` 可指定场景权重，`custom` 必须提供至少一个自定义 Profile 且权重为空。离线异常样本须来自 `custom`。旧预设在读取时补齐来源，见[控制台 HTTP 验收测试](traffic/tests/console_http.rs)（#76）。
 - `control-center/scripts/e10-check.sh` / `e10-faildump.sh` 与 `.github/workflows/e10.yml` 更名为 `chain-check.sh` / `chain-faildump.sh` / `chain.yml`（同步 `out/ci/chain/`、`CHAIN_FRAMES_DIR` / `CHAIN_EVIDENCE_ROOT`、artifact `chain-evidence-*`、并发组 `chain-*`）；`chain-check.sh` 新增 step 7 查询 API 对账（summary/windows/samples/timeseries/topn + 3 个负向，PG 作 oracle）并由 L3 覆盖（本 PR）。
 - 评审规则从“需要 GitHub approve”降为“≥1 条实质评审 + 自检清单逐条勾”，`reviewDecision` 允许为空（本 PR，理由见 `docs/PROCESS.md` §4）。
