@@ -39,6 +39,10 @@ spec:
           env:
             - name: CC_ROLE
               value: mgmt
+            - name: CC_CONTROL_QUERY_URL
+              value: http://cc-control:8080
+            - name: CC_TRAFFIC_DEV_ENABLED
+              value: "false"
             - name: CC_DB_URL
               value: jdbc:postgresql://cc-pg:5432/mgmt
             - name: CC_DB_SCHEMA

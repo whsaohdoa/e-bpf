@@ -14,6 +14,8 @@
 
 ### Added
 
+- 控制中心增加 S2-7 只读流量页，支持历史规则归因、窗口和样本下钻、Agent 配置回执及中英文切换。见 [S2-7 验收报告](verification/REPORT-s2-7-traffic.md)。（#84）
+
 - 控制中心可查询 Agent 的配置生效状态并按历史窗口归因规则命中，附真实 Agent 与 PostgreSQL 的端到端对账。见[内部查询 API](control-center/docs/query-api.md)。（#83）
 
 - TCP/UDP 单接口 XDP ingress 流观测，支持按方向统计首次、重复、过期、不可判定和容量回收。见[流观测契约](docs/design/E7-ingress-flow-observation.md)。（#80）

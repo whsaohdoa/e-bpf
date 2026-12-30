@@ -201,7 +201,7 @@ public class TrafficQueryRepository {
      * Sample rows joined with report dimensions via a LEFT JOIN so that a missing report row is visible to
      * the service (which logs and skips it) instead of being silently dropped or faked.
      */
-    public List<SampleRow> samples(String agentIds, Instant windowStart, int fetchLimit,
+    public List<SampleRow> samples(String agentIds, Instant windowStart, Long windowId, int fetchLimit,
                                    CursorCodec.SamplesCursor cursor) {
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue("agentIds", agentIdsParam(agentIds))
@@ -221,6 +221,10 @@ public class TrafficQueryRepository {
                         + "AND r.window_id = s.window_id AND r.key_hash = s.key_hash "
                         + "WHERE rw.agent_id = ANY(:agentIds) "
                         + "AND rw.window_start = :windowStart ");
+        if (windowId != null) {
+            sql.append("AND rw.window_id = :windowId ");
+            params.addValue("windowId", windowId);
+        }
         if (cursor != null) {
             sql.append("AND (s.agent_id, s.window_id, s.key_hash, s.ts_offset_ns) > "
                     + "(CAST(:cursorAgent AS text), CAST(:cursorWindow AS bigint), "

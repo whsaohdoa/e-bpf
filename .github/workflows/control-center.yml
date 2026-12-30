@@ -100,6 +100,7 @@ jobs:
         working-directory: control-center/web
         run: |
           npm ci --no-audit --no-fund
+          npm test
           npm run build
 
       # 部署清单不 build 也能验证形状：compose 的变量插值、kustomize 的

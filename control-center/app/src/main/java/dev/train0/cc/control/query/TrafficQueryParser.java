@@ -94,6 +94,21 @@ final class TrafficQueryParser {
         return raw.trim();
     }
 
+    static Long optionalWindowId(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            long id = Long.parseLong(raw);
+            if (id >= 0) {
+                return id;
+            }
+        } catch (NumberFormatException ignored) {
+            // Use the same query error for malformed and out-of-range ids.
+        }
+        throw TrafficQueryException.invalidRange("window_id must be a non-negative integer");
+    }
+
     static TimeRange range(String fromRaw, String toRaw) {
         Instant from = instant(fromRaw, "from");
         Instant to = instant(toRaw, "to");

@@ -351,6 +351,29 @@ class TrafficQueryIT {
     // ------------------------------------------------------------------ summary
 
     @Test
+    void samplesKeepTheExactWindowAcrossPagesWhenStartsCoincide() throws Exception {
+        insertWindow(AGENT_A, 1011L, W1, 3L, 24, 56, true, 1);
+        insertReport(AGENT_A, 1011L, hash(0x10), 2L, 1, 4, 1, 1, 7,
+                ipv4("10.1.2.0"), ipv4("10.9.8.7"), 80, 6);
+        insertSample(AGENT_A, 1011L, hash(0x10), "first", 100L);
+        insertSample(AGENT_A, 1011L, hash(0x10), "second", 200L);
+        var filters = params("agent_ids", AGENT_A, "window_start", FROM, "window_id", "1011", "limit", "1");
+        String path = "/internal/v1/traffic/samples";
+
+        Resp first = get(path, filters);
+        assertThat(first.status()).isEqualTo(200);
+        assertThat(first.body().path("items").get(0).path("five_tuple").asText()).isEqualTo("first");
+        filters.put("cursor", first.body().path("next_cursor").asText());
+        Resp second = get(path, filters);
+        assertThat(second.status()).isEqualTo(200);
+        assertThat(second.body().path("items").get(0).path("five_tuple").asText()).isEqualTo("second");
+        assertThat(second.body().path("next_cursor").isNull()).isTrue();
+
+        filters.put("window_id", "9223372036854775808");
+        assertThat(get(path, filters).body().path("code").asText()).isEqualTo("invalid_range");
+    }
+
+    @Test
     void summaryGroupsByRule() throws Exception {
         Resp resp = get("/internal/v1/traffic/summary", params(
                 "agent_ids", AGENT_A + "," + AGENT_B, "from", FROM, "to", TO, "group_by", "rule"));

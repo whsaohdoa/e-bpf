@@ -1,5 +1,6 @@
 package dev.train0.cc.control.query;
 
+import dev.train0.cc.control.repo.AgentRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.MDC;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Map;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Function;
 
@@ -28,10 +30,20 @@ public class TrafficQueryController {
 
     private final TrafficQueryService service;
     private final ConfigStatusService configStatus;
+    private final AgentRepository agents;
 
-    public TrafficQueryController(TrafficQueryService service, ConfigStatusService configStatus) {
+    public TrafficQueryController(TrafficQueryService service, ConfigStatusService configStatus,
+                                  AgentRepository agents) {
         this.service = service;
         this.configStatus = configStatus;
+        this.agents = agents;
+    }
+
+    @GetMapping("/agents/directory")
+    public ResponseEntity<List<AgentRepository.AgentEntry>> directory(
+            @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,
+            HttpServletRequest request) {
+        return respond(request, requestId, id -> agents.directory());
     }
 
     @GetMapping("/agents/config-status")

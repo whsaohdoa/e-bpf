@@ -1,6 +1,6 @@
 # 控制面内部查询 API（O2 / WP2）
 
-本文定义 `/internal/v1/traffic/*` 与 `/internal/v1/agents/config-status` 的参数、响应、错误码和分页语义。
+本文定义 `/internal/v1/traffic/*` 与 `/internal/v1/agents/*` 只读接口的参数、响应、错误码和分页语义。
 实现（`dev.train0.cc.control.query`）与测试（单测 + `CC_IT_PG=1` 的 PG IT）都按本文校验。
 
 - 范围：只在 `cc.role=control` 进程注册（`@ConditionalOnProperty`）；`mgmt` 角色没有这些端点。
@@ -134,9 +134,10 @@
 
 ### 2.5 `GET /internal/v1/traffic/samples`
 
-参数：`agent_ids,window_start[,limit][,cursor]`
+参数：`agent_ids,window_start[,window_id][,limit][,cursor]`
 
 - `window_start`：必填，ISO-8601 带时区，精确匹配 `report_window.window_start`；否则 `invalid_range`。
+- `window_id`：可选，0 至有符号 64 位整数上限。与 `agent_ids` 和 `window_start` 一起限定所选窗口。同一 Agent 在同一时刻有多个窗口时，下钻需携带该值，翻页沿用原筛选。
 - `limit`：默认 `100`，允许 `1..200`。
 - 从 `report_window` → `report_sample`，再按 `(agent_id, window_id, key_hash)` `LEFT JOIN report` 取维度。
   若样本 join 不到 `report`（数据不一致）：**不伪造空维度**，记 WARN 并跳过该行。
@@ -254,6 +255,19 @@ pending 或 revoked 时 `desired_version=0`。 `applied_version` 读自 Agent �
   "requestId": "req-rule-summary"
 }
 ```
+
+### 2.9 `GET /internal/v1/agents/directory`
+
+返回按 Agent ID 升序排列的数组，每项包含 `agent_id`、`machine_id` 和 `group_id`。
+尚未绑定机器或组的字段为 `null`。S2-7 管理面用机器 ID 与管理库的机器目录关联。
+
+### 2.10 管理面只读入口
+
+`/api/traffic/agents` 映射至 `/internal/v1/agents/directory`，
+`/api/traffic/config-status` 映射至 `/internal/v1/agents/config-status`。
+`/api/traffic/{summary,timeseries,windows,window-rules,rule-summary,samples}` 保留对应控制面端点的参数、
+成功响应和游标。开发开关默认关闭并返回 `403 traffic_access_restricted`，控制面不可达时返回
+`503 report_unavailable`。管理面响应使用 `Cache-Control: no-store`。
 
 ## 3. 错误
 
