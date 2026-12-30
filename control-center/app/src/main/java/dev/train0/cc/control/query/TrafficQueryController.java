@@ -19,7 +19,7 @@ import java.util.function.Function;
  * only; validation and SQL live in the service/repository.
  */
 @RestController
-@RequestMapping("/internal/v1/traffic")
+@RequestMapping("/internal/v1")
 @ConditionalOnProperty(name = "cc.role", havingValue = "control")
 public class TrafficQueryController {
 
@@ -27,12 +27,22 @@ public class TrafficQueryController {
     static final String REQUEST_ID_ATTRIBUTE = "cc.query.requestId";
 
     private final TrafficQueryService service;
+    private final ConfigStatusService configStatus;
 
-    public TrafficQueryController(TrafficQueryService service) {
+    public TrafficQueryController(TrafficQueryService service, ConfigStatusService configStatus) {
         this.service = service;
+        this.configStatus = configStatus;
     }
 
-    @GetMapping("/summary")
+    @GetMapping("/agents/config-status")
+    public ResponseEntity<ConfigStatusService.ConfigStatus> configStatus(
+            @RequestParam(name = "agent_id", required = false) String agentId,
+            @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,
+            HttpServletRequest request) {
+        return respond(request, requestId, id -> configStatus.status(agentId, id));
+    }
+
+    @GetMapping("/traffic/summary")
     public ResponseEntity<TrafficQueryResponses.ItemsResponse<TrafficQueryResponses.SummaryItem>> summary(
             @RequestParam Map<String, String> query,
             @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,
@@ -40,7 +50,7 @@ public class TrafficQueryController {
         return respond(request, requestId, id -> service.summary(query, id));
     }
 
-    @GetMapping("/timeseries")
+    @GetMapping("/traffic/timeseries")
     public ResponseEntity<TrafficQueryResponses.PointsResponse<TrafficQueryResponses.TimeseriesPoint>> timeseries(
             @RequestParam Map<String, String> query,
             @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,
@@ -48,7 +58,7 @@ public class TrafficQueryController {
         return respond(request, requestId, id -> service.timeseries(query, id));
     }
 
-    @GetMapping("/topn")
+    @GetMapping("/traffic/topn")
     public ResponseEntity<TrafficQueryResponses.ItemsResponse<TrafficQueryResponses.TopNItem>> topn(
             @RequestParam Map<String, String> query,
             @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,
@@ -56,7 +66,7 @@ public class TrafficQueryController {
         return respond(request, requestId, id -> service.topn(query, id));
     }
 
-    @GetMapping("/windows")
+    @GetMapping("/traffic/windows")
     public ResponseEntity<TrafficQueryResponses.ItemsResponse<TrafficQueryResponses.WindowItem>> windows(
             @RequestParam Map<String, String> query,
             @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,
@@ -64,7 +74,23 @@ public class TrafficQueryController {
         return respond(request, requestId, id -> service.windows(query, id));
     }
 
-    @GetMapping("/samples")
+    @GetMapping("/traffic/window-rules")
+    public ResponseEntity<TrafficQueryResponses.ItemsResponse<TrafficQueryResponses.WindowRuleItem>> windowRules(
+            @RequestParam Map<String, String> query,
+            @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,
+            HttpServletRequest request) {
+        return respond(request, requestId, id -> service.windowRules(query, id));
+    }
+
+    @GetMapping("/traffic/rule-summary")
+    public ResponseEntity<TrafficQueryResponses.ItemsResponse<TrafficQueryResponses.RuleSummaryItem>> ruleSummary(
+            @RequestParam Map<String, String> query,
+            @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,
+            HttpServletRequest request) {
+        return respond(request, requestId, id -> service.ruleSummary(query, id));
+    }
+
+    @GetMapping("/traffic/samples")
     public ResponseEntity<TrafficQueryResponses.ItemsResponse<TrafficQueryResponses.SampleItem>> samples(
             @RequestParam Map<String, String> query,
             @RequestHeader(name = REQUEST_ID_HEADER, required = false) String requestId,

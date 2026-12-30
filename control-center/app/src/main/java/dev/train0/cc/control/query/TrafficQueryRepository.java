@@ -157,6 +157,46 @@ public class TrafficQueryRepository {
                 rs.getInt("src_prefix_v6_bits")));
     }
 
+    Map<WindowKey, List<RuleDecision>> windowDecisions(List<WindowRow> windows) {
+        if (windows.isEmpty()) {
+            return Map.of();
+        }
+        List<Object[]> keys = windows.stream()
+                .map(window -> new Object[]{window.agentId(), window.windowId()})
+                .toList();
+        Map<WindowKey, List<RuleDecision>> result = new HashMap<>();
+        jdbc.query("""
+                SELECT rw.agent_id, rw.window_id, rw.config_version,
+                       r.rule_index, r.action, r.reason, sum(r.packets)::bigint AS packets
+                """ + FROM_REPORT + """
+                WHERE (rw.agent_id, rw.window_id) IN (:keys)
+                GROUP BY rw.agent_id, rw.window_id, rw.config_version, r.rule_index, r.action, r.reason
+                ORDER BY r.rule_index, r.action, r.reason
+                """, Map.of("keys", keys), (RowCallbackHandler) rs -> {
+                    var key = new WindowKey(rs.getString("agent_id"), rs.getLong("window_id"));
+                    result.computeIfAbsent(key, ignored -> new ArrayList<>()).add(readDecision(rs));
+                });
+        return result;
+    }
+
+    List<RuleDecision> rangeDecisions(String agentIds, Instant from, Instant to) {
+        var params = new MapSqlParameterSource()
+                .addValue("agentIds", agentIdsParam(agentIds))
+                .addValue("from", offsetDateTime(from))
+                .addValue("to", offsetDateTime(to));
+        return jdbc.query("""
+                SELECT rw.config_version, r.rule_index, r.action, r.reason, sum(r.packets)::bigint AS packets
+                """ + FROM_REPORT + RANGE_WHERE + """
+                GROUP BY rw.config_version, r.rule_index, r.action, r.reason
+                ORDER BY rw.config_version, r.rule_index, r.action, r.reason
+                """, params, (rs, rowNum) -> readDecision(rs));
+    }
+
+    private static RuleDecision readDecision(ResultSet rs) throws SQLException {
+        return new RuleDecision(rs.getLong("config_version"), rs.getInt("rule_index"),
+                rs.getInt("action"), rs.getInt("reason"), rs.getLong("packets"));
+    }
+
     /**
      * Sample rows joined with report dimensions via a LEFT JOIN so that a missing report row is visible to
      * the service (which logs and skips it) instead of being silently dropped or faked.

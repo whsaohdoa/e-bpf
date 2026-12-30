@@ -23,6 +23,10 @@ public class TrafficQueryException extends RuntimeException {
         return new TrafficQueryException(HttpStatus.BAD_REQUEST, "invalid_range", detail);
     }
 
+    static TrafficQueryException agentNotFound() {
+        return new TrafficQueryException(HttpStatus.NOT_FOUND, "agent_not_found", "agent does not exist");
+    }
+
     static TrafficQueryException tooManyAgents(String detail) {
         return new TrafficQueryException(HttpStatus.BAD_REQUEST, "too_many_agents", detail);
     }

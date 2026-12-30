@@ -1,7 +1,10 @@
 package dev.train0.cc.control.repo;
 
 import java.time.Instant;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
@@ -49,6 +52,21 @@ public class ConfigRepository {
                 groupId);
         return rows.isEmpty() ? null : rows.get(0);
     }
+
+    public Map<Long, StoredDocument> documents(Collection<Long> versions) {
+        if (versions.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, StoredDocument> documents = new HashMap<>();
+        jdbc.query("""
+                select version, group_id, document from control.config_version where version = any (?)
+                """, ps -> ps.setArray(1, ps.getConnection().createArrayOf("int8", versions.toArray())),
+                rs -> { documents.put(rs.getLong("version"),
+                        new StoredDocument(rs.getString("group_id"), rs.getBytes("document"))); });
+        return documents;
+    }
+
+    public record StoredDocument(String groupId, byte[] bytes) {}
 
     /**
      * Newest immutable configuration version of one group.

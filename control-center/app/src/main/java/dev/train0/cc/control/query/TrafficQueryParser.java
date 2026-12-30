@@ -87,6 +87,13 @@ final class TrafficQueryParser {
         return String.join(",", agentIds(raw));
     }
 
+    static String agentId(String raw) {
+        if (raw == null || raw.isBlank() || raw.contains(",")) {
+            throw TrafficQueryException.invalidRange("agent_id must contain one agent id");
+        }
+        return raw.trim();
+    }
+
     static TimeRange range(String fromRaw, String toRaw) {
         Instant from = instant(fromRaw, "from");
         Instant to = instant(toRaw, "to");

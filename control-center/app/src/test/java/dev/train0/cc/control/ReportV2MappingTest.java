@@ -200,7 +200,7 @@ class ReportV2MappingTest {
                 .build());
         windows.add(TestFixtures.windowBuilder(1)
                 .setSrcPrefixV4Bits(24)
-                .setSrcPrefixV6Bits(64)
+                .setSrcPrefixV6Bits(0)
                 .addAggregates(TestFixtures.aggregateBuilder(1).build())
                 .addAggregates(TestFixtures.aggregateBuilder(2)
                         .setFamily(Family.FAMILY_IPV6)

@@ -14,7 +14,14 @@ record BucketAggregate(Instant bucketStart, GroupRow group, long packets) {
 
 record WindowRow(String agentId, long windowId, Instant windowStart, int windowMs, boolean complete,
                  boolean truncated, int rowCount, long configVersion, int srcPrefixV4Bits, int srcPrefixV6Bits) {
+    WindowKey key() {
+        return new WindowKey(agentId, windowId);
+    }
 }
+
+record WindowKey(String agentId, long windowId) {}
+
+record RuleDecision(long configVersion, int ruleIndex, int action, int reason, long packets) {}
 
 /**
  * One {@code report_sample} row joined with its {@code report} dimension row. Dimension fields are null

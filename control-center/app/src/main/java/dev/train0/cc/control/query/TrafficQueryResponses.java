@@ -71,6 +71,29 @@ public final class TrafficQueryResponses {
             @JsonProperty("src_prefix_v6_bits") int srcPrefixV6Bits) {
     }
 
+    public record WindowRuleItem(
+            @JsonProperty("window") WindowItem window,
+            @JsonProperty("rule_hits") List<RuleHit> ruleHits) {}
+
+    public record RuleHit(
+            @JsonProperty("config_version") long configVersion,
+            @JsonProperty("rule_index") long ruleIndex,
+            @JsonProperty("group_id") String groupId,
+            @JsonProperty("rule_id") String ruleId,
+            @JsonProperty("attribution") String attribution,
+            @JsonProperty("action") int action,
+            @JsonProperty("reason") long reason,
+            @JsonProperty("packets") long packets) {}
+
+    public record RuleSummaryItem(
+            @JsonProperty("group_id") String groupId,
+            @JsonProperty("rule_id") String ruleId,
+            @JsonProperty("attribution") String attribution,
+            @JsonProperty("action") int action,
+            @JsonProperty("reason") long reason,
+            @JsonProperty("packets") long packets,
+            @JsonProperty("versions") List<RuleHit> versions) {}
+
     public record SampleItem(
             @JsonProperty("agent_id") String agentId,
             @JsonProperty("window_id") long windowId,
