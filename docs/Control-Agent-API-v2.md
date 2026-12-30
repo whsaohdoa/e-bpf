@@ -263,6 +263,8 @@ message Capabilities {
   repeated DefaultAction default_action = 2;
   // Whether the agent can enforce rules. True for E6-a agents.
   bool rules_execution = 3;
+  // Whether the agent applies E6-c fragment policy and cache TTL.
+  bool fragment_config = 4;
 }
 
 message RegisterRequest {
@@ -658,6 +660,8 @@ enum Direction {
 - `received_at` 是控制面时钟，G1 用它（§9）。
 - 幂等：同 `(agent_id, version)` 覆盖，保留首次 `applied_at`。
 - `version > desired_version` → `FAILED_PRECONDITION` + `ack.version_unknown`。
+- `REJECTED` 和 `FAILED` 均保留前一个已确认的 `applied_version`。控制面按目标版本记录回执，
+  同版本重试成功后可更新为 `APPLIED`。`FAILED` 时以上一次确认的版本为准，内核写入或回读失败的细节见错误码。
 
 ### 5.5 `ReportWindows`
 
@@ -716,7 +720,7 @@ enum Direction {
 
 ## 6. 配置文档（`schema_version = 1`）
 
-> proto 包升级到 `control.agent.v2` **不**改变配置文档 schema：`ConfigDocument.schema_version` 仍为 `1`，字段与值域不变；§6.4 的字节/哈希向量与附录 B 的字段号登记继续有效。
+> `ConfigDocument.schema_version` 仍为 `1`。E6-c 新增字段沿用附录 B 的字段号，§6.4 的字节/哈希向量继续有效。
 
 ### 6.1 信封
 
@@ -746,11 +750,15 @@ enum Direction {
 | `frag_policy` | 0=drop（缺省），1=pass | `frag_policy@27` |
 | `frag_ttl_ms` | 缺省 2000，显式值 1..=4294967295 | `frag_ttl_ms@28` |
 
-E6-c agent 将两个字段发布至 32 B、`CONFIG_VERSION=3` 的内核配置。非法值回 ack
-`REJECTED` / `config.invalid_document`。省略这两个字段时，已有 protobuf 编码仍可使用。
-使用新字段前需部署支持 E6-c 的 agent，旧 agent 会忽略新增字段。显式 pass 时，端口
-无法补齐的非首片跳过端口谓词，仍可被其他规则拦截。分片策略丢弃的行使用 `action=1`、
-`rule_index=0`、`reason=0`，包括 bootstrap generation 0。
+控制中心发布校验对非法策略、显式零 TTL 和超出 uint32 的输入返回 HTTP 400 /
+`config.invalid_document`，对不支持的 schema 返回 HTTP 400 / `config.schema_unsupported`。
+校验通过后，版本和审计记录在同一事务落库，GetConfig 按信封发送已存字节和摘要。
+显式 `frag_policy=0` 与省略使用同一 protobuf 编码。TTL 保留 presence，省略时由 Agent 使用 2000 ms。
+
+E6-c Agent 校验后将策略和 TTL 写入 32 B、`CONFIG_VERSION=3` 的内核配置。
+若 Agent 收到非法值，会回 `REJECTED` / `config.invalid_document` 并保留前一版。
+显式 PASS 时，端口无法补齐的非首片跳过端口谓词，仍可被其他规则拦截。
+分片策略丢弃的行使用 `action=1`、`rule_index=0`、`reason=0`，包括 bootstrap generation 0。
 
 规则字段：
 
@@ -778,8 +786,14 @@ E6-c agent 将两个字段发布至 32 B、`CONFIG_VERSION=3` 的内核配置。
 | `default_action` | Train 0 只有 `PASS` | **硬拒绝**：ack `REJECTED` + `config.unsupported_default_action` |
 | `rules` 非空 | Register 上报 `rules_execution=true`（E6-a） | 应用成功后 ack `APPLIED`，`degraded_features` 为空。只有 `rules_execution=false` 的旧 agent 才**降级接受**：ack `APPLIED` + `degraded_features:["rules"]` |
 | `schema_version` | `capabilities.config_schema` 列出的值 | 拒绝：`config.schema_unsupported` |
+| E6-c 分片配置 | `capabilities.fragment_config=true` 表示 Agent 支持策略和 TTL | Pre-E6-c Agent 忽略字段 8/9，仍可就其支持的字段回 `APPLIED` |
 
 为什么区别对待：`default_action` 决定「不匹配时是否放行」，静默忽略等于改了安全语义，所以硬拒绝；`rules` 只是「额外拦截」——E6-a PR2 起 agent 声明 `rules_execution=true` 即真实执行（命中 `BLOCK` 的包 `XDP_DROP`，聚合 CSV 落 `action=block`），只有仍声明 `rules_execution=false` 的旧 agent 才降级，ack 里出现 `degraded_features:["rules"]`，让 Web 能显示「已应用、规则未生效」。
+
+控制面保存最近一次 Register 声明，并在 `effective_capabilities` 回显 `fragment_config`。
+同组各代 Agent 收到相同的文档字节和摘要。能力为 `false`、缺失或未注册时，视为未确认 E6-c，
+即使版本已追平也需要升级并重新注册才可确认分片策略。Pre-E6-c Agent 的 ACK 不包含分片降级项。
+回滚时将上一个有效文档发布成更高版本，并核对该版本回执。旧窗口继续使用各自上报的配置版本。
 
 ### 6.4 测试向量（字节 + 哈希）
 
@@ -1005,7 +1019,7 @@ Train 0 期间若某条口径被迫调整（例如 gRPC 库版本导致的 metad
 | `config.stale_version` | 收到的 `version <= applied_version`（不 apply） |
 | `config.hash_mismatch` | `sha256(document)` 与信封不符 |
 | `config.schema_unsupported` | `schema_version` 不在 `capabilities.config_schema` |
-| `config.invalid_document` | 字段越界（`window_ms` 超出、`priority` 重复、`rule_index` 不对、CIDR 非法等） |
+| `config.invalid_document` | 字段越界（含非法 `frag_policy`、零或超范围 `frag_ttl_ms`）或文档解码失败 |
 | `config.unsupported_default_action` | `default_action != PASS`（Train 0） |
 | `bpf.write_config_failed` | 写 CONFIG 或回读校验失败 |
 | `bpf.attach_failed` | XDP attach/替换失败 |

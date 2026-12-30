@@ -1,8 +1,8 @@
 # 项目状态（STATUS）
 
-更新 2026-12-30（代码基线 `b94ab1e`，E6-c C2/C3 位于本地功能分支）｜**本文件是当前进度的唯一权威**；计划文档只写计划，不写状态。更新规则见 [ADR-0019](adr/0019-status-update-trigger.md)。
+更新 2026-12-31（代码基线 `690b2a8`）｜**本文件是当前进度的唯一权威**；计划文档只写计划，不写状态。更新规则见 [ADR-0019](adr/0019-status-update-trigger.md)。
 
-合并基线核实为 E6-c C1 #79（`1c7ff6e`）及 E7 #80（`b94ab1e`）。C2/C3 已在功能分支实现，验证结果见 E6 报告 §8。
+E6-c C1 #79（`1c7ff6e`）、C2/C3 #82（`a24d531`）及 E7 #80（`b94ab1e`）均已合入。
 
 ## 1. 口径仲裁
 | 争议 | 冲突双方 | 裁决 |
@@ -16,7 +16,7 @@
 | S1-3 RBAC3 策略引擎 | 未开始 | `control-center/README.md:120`：登录/会话/JWT 还没有 |
 | S1-5 提案/发布 API | 未开始 | `control-center/README.md:121`：`/api/proposals` 未实现 |
 | S1-6 控制面版本/注册/通知 | 部分：gRPC 六方法与库表已合并，发布入口未定 | `control-center/README.md:126-131`；PR #10 / `97ea0d8` |
-| S1-8b E6 规则匹配 | E6-a 规则执行和 E6-c C1 已合入；C2/C3 在功能分支完成，验证与性能报告见 E6 报告 §8 | [验收矩阵及实测记录](../verification/REPORT-e6.md) · [Issue #31](https://github.com/whsaohdoa/e-bpf/issues/31) |
+| S1-8b E6 规则匹配 | E6-a 与 E6-c C1–C3 已合入。本分支的 E6-c 控制中心发布校验、Agent 能力标记与混合版本链路已在 k3d / PostgreSQL 通过验收 | [验收矩阵及实测记录](../verification/REPORT-e6.md#9-e6-c-控制中心发布与混合版本验收) · [Issue #31](https://github.com/whsaohdoa/e-bpf/issues/31) |
 | E10 环境与真机链路 | **已实现并合并 main** | PR #14（`158a267`，25 文件）+ #15（`00a46bf`，修 CI 基础镜像）；证据 `verification/REPORT-e10.md`、`docs/design/E10-review.md`、ADR 0012–0015 |
 | E8 样本上报 | **已完成**（E8-1 #13 `f7d151c`；E8-2/E8-3 #18 `dd746f9`；E8-4 #19 `19fc198`；E8-5 #20 `74394a4`；E8-6 文档收尾 #21，2026-12-08 已合并） | `docs/design/E8-sample-reporting-plan.md` §9、`verification/REPORT-e8.md`、`docs/backlog.md` §2 |
 | O2 控制面查询 API | **已落地并合并 main**（#24 `c1fb2c5`，2026-12-09） | `control-center/docs/query-api.md`；`control-center/app/src/main/java/dev/train0/cc/control/query/`；`TrafficQueryIT`（真 PG）；本分支 `chain-check.sh` step 7 + L3 接入 |
@@ -24,7 +24,7 @@
 ## 3. 进行中
 - E11 开发期造流与离线对账：W1–W6 已实现并合入，W7/W8 文档已合入（#54–#69）；veth 200k pps × 60 s 与三方对账有实测记录。物理网卡性能验收未验证，4 线程线性度也未证明；完整 DoD 未满足，见 `verification/REPORT-e11.md` §9–10 与 `docs/backlog.md` E11 行。
 - E10 剩余验证：L3 已三次实跑 PASS（PR #17 dispatch 46924833712、E8-5 后 main dispatch 48106659294、#30 后 main push 48802574066：L2 阻断档 + L3 `report_window=5 report=423 report_sample=23 truncated=PASS`）；剩余 `env-up --profile dev` 无实跑记录、真机重启导致的 epoch 提升未验收（见 `docs/design/E8-sample-reporting-plan.md` §11，已建 issue #32）。
-- O2 查询 API：`/internal/v1/traffic/{summary,timeseries,topn,windows,samples}` 已合并（#24 `c1fb2c5`，2026-12-09，契约 `control-center/docs/query-api.md`，`TrafficQueryIT` 真 PG 覆盖）；`chain-check.sh` step 7 做 PG 对账、L3 已接入；仍缺 Web 流量页（S2-7）与运维观测（O5/WP5 余项）。
+- O2 查询 API：`/internal/v1/traffic/{summary,timeseries,topn,windows,samples}` 已合并（#24 `c1fb2c5`，2026-12-09，契约 `control-center/docs/query-api.md`，`TrafficQueryIT` 真 PG 覆盖）。`chain-check.sh` step 7 做 PG 对账，L3 已接入。S2-7 只读流量页已合入 #84，运维观测仍为 O5/WP5 余项。
 - M4 部署与验收：`smoke.sh` 已断言 9090 角色门，`PollingLatencyTest` 已打印 `g1_p95_ms`（`control-center/scripts/smoke.sh:96-106`、`control-center/app/src/test/java/dev/train0/cc/control/PollingLatencyTest.java:96-99`）；通过性未核实。
 - 文档基线：本文件、`docs/README.md`、`docs/backlog.md` 与并行的 PROCESS/adr/runbooks 一起落地（入口见 `docs/README.md`）。
 

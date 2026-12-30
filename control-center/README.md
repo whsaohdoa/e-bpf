@@ -154,6 +154,12 @@ Agent 配置生效状态与目标版本回执可通过 `/internal/v1/agents/conf
 历史判决与规则身份可通过 `/internal/v1/traffic/window-rules` 和 `/internal/v1/traffic/rule-summary` 查询，
 见 [内部查询 API](docs/query-api.md)。
 
+配置发布支持 E6-c 的 `frag_policy`（0=DROP，1=PASS）和 `frag_ttl_ms`（显式 1–4294967295 ms）。
+支持 E6-c 的 Agent 在字段省略时使用 DROP 和 2000 ms。字段非法返回 HTTP 400 /
+`config.invalid_document`，schema 不支持返回 HTTP 400 / `config.schema_unsupported`。
+分片能力以 `capabilities.fragment_config=true` 为准，Pre-E6-c Agent 可忽略这些字段并正常 ACK。
+回滚时将先前有效文档重新发布成新版本，对照目标版本、已应用版本和 ACK 确认结果。
+
 还没有（对应计划后续切片，不假装完成）：
 
 - 登录/会话/JWT 签发与校验、jti 内存防重放（S1-2）
@@ -219,10 +225,11 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
   `PASS report_window=8 report=433 report_sample=33 truncated=PASS` 且 0 mismatched**，
   证据见 `verification/REPORT-e8.md` 与 `verification/REPORT-e10.md`，`Watch` 仍
   `UNIMPLEMENTED`（流式订阅留到后续迭代）。
-- **配置与规则归因对账**：在 `scripts/env-up.sh --profile train0 --agent` 启动的测试环境运行
-  `bash scripts/chain-config-check.sh`。脚本把未分组的测试 Agent 绑定到专用组，依次用发布 API
-  发布同索引、不同 ID 和判决的规则。从每次应用后的窗口游标开始检查，第二版生效后再次对账两版窗口。
-  专用组、发布版本和窗口留在测试库中，重复执行会使用新的发布版本和游标。
+- **配置与规则归因对账**：在独立测试环境用旧 Agent 运行 `bash scripts/chain-config-check.sh --legacy`，
+  用新版 Agent 运行 `bash scripts/chain-config-check.sh`。脚本通过 TCP/80 和未解析 UDP 非首片
+  对账 PostgreSQL 与查询 API 的版本、规则索引、判决和包数。新版脚本还注入非法测试文档，
+  验证 `REJECTED` 后继续按已应用版本上报，再以更高版本重新发布有效配置。专用组、版本和窗口留在测试库中。
+  命令及结果见 [E6 验收报告](../verification/REPORT-e6.md#9-e6-c-控制中心发布与混合版本验收)。
 - **k3d 开发集群换网后 kubectl 不可用**：kubeconfig 的 server 若为
   `https://host.docker.internal:6550`，它依赖 Docker Desktop 一次性写入的宿主 hosts 静态条目，
   换网后不会更新；自查命令与三条恢复路径见 [`docs/runbooks/k3d-dev-env.md`](../docs/runbooks/k3d-dev-env.md)。

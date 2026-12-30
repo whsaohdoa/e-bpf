@@ -167,6 +167,8 @@
 对 active Agent，期望版本采用 GetConfig 的规则，取所属组的最高已发布版本。无分组、组内未发布、
 pending 或 revoked 时 `desired_version=0`。 `applied_version` 读自 Agent 记录，
 从未上报时为 `null`，Agent 上报内建配置时为 `0`。 `capabilities` 是最近注册上报的对象，未注册时为 `null`。
+其中 `fragment_config=true` 表示 Agent 声明支持 E6-c。为 `false` 或缺失时视为未确认支持。
+Pre-E6-c Agent 会忽略分片字段，版本追平及 `ack.result=applied` 表示它应用了所支持的字段。
 
 | `state` | 含义 |
 |---|---|
@@ -178,6 +180,7 @@ pending 或 revoked 时 `desired_version=0`。 `applied_version` 读自 Agent �
 
 `ack` 仅对应目标版本，无记录时为 `null`。 `received_at` 是控制面首次写入该回执的时间，
 重试会更新结果和诊断。 `applied_at` 是 Agent 报告的时间，可为空。示例中 Agent 仍在用版本 41。
+目标版本被拒绝或应用失败时，`applied_version` 仍为最近一次确认的版本。回滚采用重新发布有效文档得到的新版本。
 
 ```json
 {
@@ -185,13 +188,13 @@ pending 或 revoked 时 `desired_version=0`。 `applied_version` 读自 Agent �
   "machine_id": "probe-agent",
   "group_id": "group-a",
   "status": "active",
-  "capabilities": {"config_schema": [1], "default_action": [0], "rules_execution": true},
+  "capabilities": {"config_schema": [1], "default_action": [0], "rules_execution": true, "fragment_config": true},
   "desired_version": 42,
   "applied_version": 41,
   "state": "failed",
   "ack": {
     "result": "failed", "applied_at": null, "received_at": "2026-12-30T10:00:05Z",
-    "apply_ms": 15, "degraded_features": [], "error_code": "config.apply_failed",
+    "apply_ms": 15, "degraded_features": [], "error_code": "bpf.write_config_failed",
     "error_detail": "map update failed"
   },
   "requestId": "req-config-42"
@@ -213,6 +216,9 @@ pending 或 revoked 时 `desired_version=0`。 `applied_version` 读自 Agent �
 | `unresolved` | 正版本且索引非零，历史文档缺失、无法解码、配置 schema 版本不受支持或索引无法解析 |
 
 未解析到规则时 `rule_id` 和 `group_id` 为 `null`。每条均保留原始版本、索引与判决。
+E6-c 未解析非首片被分片策略丢弃时报告 `action=1, reason=0, rule_index=0`。显式 PASS 且没有
+命中其他规则时报告 `action=0, reason=0, rule_index=0`。正版本的这两类记录均归为 `no_rule`。
+发布新配置后，旧窗口仍按其 `config_version` 关联历史规则和判决。
 
 ```json
 {

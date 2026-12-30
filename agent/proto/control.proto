@@ -101,6 +101,8 @@ message Capabilities {
   repeated DefaultAction default_action = 2;
   // Whether the agent can enforce rules. Train 0: false.
   bool rules_execution = 3;
+  // Whether the agent applies E6-c fragment policy and cache TTL.
+  bool fragment_config = 4;
 }
 
 message RegisterRequest {

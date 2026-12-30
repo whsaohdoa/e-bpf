@@ -1,10 +1,13 @@
 package dev.train0.cc.control;
 
+import com.google.protobuf.CodedInputStream;
+import com.google.protobuf.WireFormat;
 import io.grpc.Status;
 import io.probe.control.agent.v2.ConfigDocument;
 import io.probe.control.agent.v2.DefaultAction;
 import io.probe.control.agent.v2.Rule;
 import io.probe.control.agent.v2.RuleMatch;
+import java.io.IOException;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -36,6 +39,37 @@ class ConfigDocumentValidator {
     private static final Pattern RULE_ID = Pattern.compile("^[a-z0-9][a-z0-9._-]{0,31}$");
     private static final Pattern IPV6_LITERAL = Pattern.compile("[0-9A-Fa-f:.]+");
 
+    // The generated uint32 decoder truncates wider varints. Check the two fragment fields
+    // before decoding the binary publish request so that overflow cannot become DROP or a TTL.
+    static void validateFragmentWireValues(byte[] bytes) throws IOException {
+        CodedInputStream input = CodedInputStream.newInstance(bytes);
+        int tag;
+        while ((tag = input.readTag()) != 0) {
+            String field = switch (WireFormat.getTagFieldNumber(tag)) {
+                case ConfigDocument.FRAG_POLICY_FIELD_NUMBER -> "frag_policy";
+                case ConfigDocument.FRAG_TTL_MS_FIELD_NUMBER -> "frag_ttl_ms";
+                default -> null;
+            };
+            if (field == null) {
+                if (!input.skipField(tag)) {
+                    return;
+                }
+                continue;
+            }
+            if (WireFormat.getTagWireType(tag) != WireFormat.WIRETYPE_VARINT) {
+                throw reject("config.invalid_document", field + " must be encoded as uint32");
+            }
+            int start = input.getTotalBytesRead();
+            input.readUInt64();
+            for (int i = start + 4; i < input.getTotalBytesRead(); i++) {
+                int overflowBits = i == start + 4 ? 0x70 : 0x7f;
+                if ((bytes[i] & overflowBits) != 0) {
+                    throw reject("config.invalid_document", field + " exceeds uint32");
+                }
+            }
+        }
+    }
+
     void validate(ConfigDocument doc) {
         if (doc.getSchemaVersion() != 1) {
             // Only schema 1 exists in Train 0. A newer document must be rejected instead of
@@ -65,6 +99,15 @@ class ConfigDocumentValidator {
             // traffic when an agent loses its config, so it stays unsupported for now.
             throw reject("config.unsupported_default_action",
                     "default_action must be DEFAULT_ACTION_PASS but was " + doc.getDefaultAction());
+        }
+        if (Integer.compareUnsigned(doc.getFragPolicy(), 1) > 0) {
+            throw reject("config.invalid_document",
+                    "frag_policy must be within 0..1 but was "
+                            + Integer.toUnsignedString(doc.getFragPolicy()));
+        }
+        // The Java int carries the full unsigned 32-bit range, including negative bit patterns.
+        if (doc.hasFragTtlMs() && doc.getFragTtlMs() == 0) {
+            throw reject("config.invalid_document", "frag_ttl_ms must be positive");
         }
         if (doc.getRulesCount() > MAX_RULES) {
             throw reject("config.invalid_document",

@@ -1,9 +1,9 @@
 package dev.train0.cc.control;
 
-import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.TextFormat;
 import io.grpc.Status;
 import io.probe.control.agent.v2.ConfigDocument;
+import java.io.IOException;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -100,8 +100,10 @@ class ConfigPublishController {
                     "one of document_textproto or document_base64 is required");
         }
         try {
-            return ConfigDocument.parseFrom(Base64.getDecoder().decode(base64));
-        } catch (IllegalArgumentException | InvalidProtocolBufferException e) {
+            byte[] bytes = Base64.getDecoder().decode(base64);
+            ConfigDocumentValidator.validateFragmentWireValues(bytes);
+            return ConfigDocument.parseFrom(bytes);
+        } catch (IllegalArgumentException | IOException e) {
             throw new AgentRpcException(Status.Code.INVALID_ARGUMENT, "config.invalid_document",
                     "document_base64: " + e.getMessage());
         }
