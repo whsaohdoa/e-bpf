@@ -2,6 +2,9 @@ package dev.train0.cc.control.query;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import dev.train0.cc.control.repo.AckRepository;
+import io.probe.control.agent.v2.ConfigDocument;
+import io.probe.control.agent.v2.Rule;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -24,6 +27,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -43,6 +47,9 @@ class TrafficQueryIT {
 
     private static final String AGENT_A = "agent-q1";
     private static final String AGENT_B = "agent-q2";
+    private static final String RULE_GROUP = "traffic-query-it-rules";
+    private static final String OTHER_RULE_GROUP = "traffic-query-it-other-rules";
+    private static final String CONFIG_STATUS = "/internal/v1/agents/config-status";
 
     private static final Instant W1 = Instant.parse("2026-11-20T10:00:00Z");
     private static final Instant W2 = Instant.parse("2026-11-20T10:05:00Z");
@@ -63,7 +70,10 @@ class TrafficQueryIT {
 
     private JdbcTemplate jdbc;
 
-    @org.springframework.beans.factory.annotation.Autowired
+    @Autowired
+    private AckRepository acks;
+
+    @Autowired
     void setJdbc(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
@@ -125,7 +135,217 @@ class TrafficQueryIT {
         jdbc.update("delete from control.report_sample where agent_id in (?, ?)", AGENT_A, AGENT_B);
         jdbc.update("delete from control.report where agent_id in (?, ?)", AGENT_A, AGENT_B);
         jdbc.update("delete from control.report_window where agent_id in (?, ?)", AGENT_A, AGENT_B);
+        jdbc.update("delete from control.config_ack where agent_id in (?, ?)", AGENT_A, AGENT_B);
+        jdbc.update("delete from control.config_version where group_id in (?, ?)", RULE_GROUP, OTHER_RULE_GROUP);
         jdbc.update("delete from control.agent where agent_id in (?, ?)", AGENT_A, AGENT_B);
+    }
+
+    @Test
+    void configStatusKeepsTargetAckAndPreviousAppliedVersion() throws Exception {
+        jdbc.update("""
+                update control.agent set group_id = ?, capabilities = '{"config_schema":[1],"rules_execution":true}'
+                where agent_id = ?
+                """, RULE_GROUP, AGENT_A);
+        assertConfigStatus(configStatus(), "no_config", 0, null);
+        int first = insertConfig(List.of("old-rule"));
+        JsonNode waiting = configStatus();
+        assertConfigStatus(waiting, "awaiting_ack", first, null);
+        assertThat(waiting.path("ack").isNull()).isTrue();
+        assertThat(waiting.path("capabilities").path("rules_execution").asBoolean()).isTrue();
+        assertThat(waiting.path("capabilities").path("config_schema").get(0).asInt()).isEqualTo(1);
+
+        Instant appliedAt = Instant.parse("2026-11-20T10:00:01Z");
+        var applied = acks.record(AGENT_A, first, null, "applied", appliedAt, 14,
+                new String[]{"rules"}, null, null);
+        JsonNode current = configStatus();
+        assertConfigStatus(current, "applied", first, first);
+        assertThat(current.path("ack").path("result").asText()).isEqualTo("applied");
+        assertThat(current.path("ack").path("applied_at").asText()).isEqualTo(appliedAt.toString());
+        assertThat(Instant.parse(current.path("ack").path("received_at").asText()))
+                .isEqualTo(applied.receivedAt());
+        assertThat(current.path("ack").path("apply_ms").asInt()).isEqualTo(14);
+        assertThat(current.path("ack").path("degraded_features").get(0).asText()).isEqualTo("rules");
+
+        int second = insertConfig(List.of("new-rule"));
+        JsonNode lagging = configStatus();
+        assertConfigStatus(lagging, "awaiting_ack", second, first);
+        assertThat(lagging.path("ack").isNull()).isTrue();
+        var rejected = acks.record(AGENT_A, second, null, "rejected", null, 0,
+                new String[0], "config.schema_unsupported", "unsupported schema");
+        JsonNode rejection = configStatus();
+        assertConfigStatus(rejection, "rejected", second, first);
+        assertThat(rejection.path("ack").path("error_code").asText()).isEqualTo("config.schema_unsupported");
+        assertThat(rejection.path("ack").path("applied_at").isNull()).isTrue();
+        assertThat(rejection.path("ack").path("degraded_features").size()).isZero();
+
+        acks.record(AGENT_A, second, null, "failed", null, 23,
+                new String[]{"rules"}, "config.apply_failed", "map update failed");
+        JsonNode failed = configStatus();
+        assertConfigStatus(failed, "failed", second, first);
+        assertThat(failed.path("ack").path("result").asText()).isEqualTo("failed");
+        assertThat(failed.path("ack").path("error_code").asText()).isEqualTo("config.apply_failed");
+        assertThat(failed.path("ack").path("error_detail").asText()).isEqualTo("map update failed");
+        assertThat(Instant.parse(failed.path("ack").path("received_at").asText()))
+                .isEqualTo(rejected.receivedAt());
+
+        acks.record(AGENT_A, second, null, "applied", appliedAt.plusSeconds(2), 12,
+                new String[0], null, null);
+        assertConfigStatus(configStatus(), "applied", second, second);
+    }
+
+    @Test
+    void configStatusHandlesAdmissionAndMissingAgent() throws Exception {
+        assertConfigStatus(configStatus(), "no_config", 0, null);
+        int version = insertConfig(List.of("one-rule"));
+        for (String admission : List.of("pending", "revoked")) {
+            jdbc.update("update control.agent set group_id = ?, status = ? where agent_id = ?",
+                    RULE_GROUP, admission, AGENT_A);
+            JsonNode unavailable = configStatus();
+            assertConfigStatus(unavailable, "no_config", 0, null);
+            assertThat(unavailable.path("status").asText()).isEqualTo(admission);
+            assertThat(unavailable.path("ack").isNull()).isTrue();
+        }
+        jdbc.update("update control.agent set status = 'active', applied_version = ? where agent_id = ?",
+                version, AGENT_A);
+        JsonNode reported = configStatus();
+        assertConfigStatus(reported, "applied", version, version);
+        assertThat(reported.path("ack").isNull()).isTrue();
+        jdbc.update("update control.agent set applied_version = ? where agent_id = ?", version + 1, AGENT_A);
+        assertConfigStatus(configStatus(), "ahead", version, version + 1);
+
+        Resp missing = get(CONFIG_STATUS, params("agent_id", "missing-query-it-agent"));
+        assertThat(missing.status()).isEqualTo(404);
+        assertThat(missing.body().path("code").asText()).isEqualTo("agent_not_found");
+        assertThat(missing.body().path("requestId").asText()).isEqualTo(missing.requestIdHeader());
+        assertThat(get(CONFIG_STATUS, params("agent_id", AGENT_A + "," + AGENT_B)).status()).isEqualTo(400);
+    }
+
+    @Test
+    void windowRulesUseHistoricalDocumentsIncludingUnsampledDecisions() throws Exception {
+        int first = insertConfig(List.of("old-rule", "shared-rule"));
+        int second = insertConfig(List.of("new-rule", "other-rule", "shared-rule"));
+        int broken = insertConfig(new byte[]{0});
+        int otherGroup = insertConfig(List.of("shared-rule"));
+        jdbc.update("update control.config_version set group_id = ? where version = ?", OTHER_RULE_GROUP, otherGroup);
+        long missing = 1L + Integer.MAX_VALUE;
+        Instant start = W1.plusSeconds(3600);
+        insertWindow(AGENT_B, 5101L, start, first, 24, 56, true, 4);
+        insertWindow(AGENT_B, 5102L, start.plusSeconds(1), second, 24, 56, true, 3);
+        insertWindow(AGENT_B, 5103L, start.plusSeconds(2), 0, 24, 56, true, 1);
+        insertWindow(AGENT_B, 5104L, start.plusSeconds(3), broken, 24, 56, true, 1);
+        insertWindow(AGENT_B, 5105L, start.plusSeconds(4), missing, 24, 56, true, 1);
+        insertWindow(AGENT_B, 5106L, start.plusSeconds(5), second, 24, 56, true, 0);
+        insertWindow(AGENT_B, 5107L, start.plusSeconds(6), otherGroup, 24, 56, true, 1);
+        insertDecision(5101L, 1, 1, 1, 0, 11);
+        insertDecision(5101L, 2, 1, 1, 0, 3);
+        insertDecision(5101L, 3, 1, 2, 1, 10);
+        insertDecision(5101L, 4, 2, 1, 0, 5);
+        insertDecision(5102L, 1, 1, 1, 0, 22);
+        insertDecision(5102L, 2, 3, 1, 0, 7);
+        insertDecision(5102L, 3, 0, 0, 1, 6);
+        insertDecision(5103L, 1, 0, 0, 0, 3);
+        insertDecision(5104L, 1, 1, 1, 0, 2);
+        insertDecision(5105L, 1, 1, 1, 0, 4);
+        insertDecision(5107L, 1, 1, 1, 0, 1);
+        insertSample(AGENT_B, 5101L, hash(0x01), "fixture", 1);
+        insertSample(AGENT_B, 5101L, hash(0x01), "fixture", 2);
+
+        var range = params("agent_ids", AGENT_B, "from", start.toString(), "to", start.plusSeconds(6).toString());
+        Resp result = get("/internal/v1/traffic/window-rules", range);
+        assertThat(result.status()).isEqualTo(200);
+        JsonNode windows = result.body().path("items");
+        assertThat(windows.size()).isEqualTo(6);
+        assertThat(windows.get(0).path("rule_hits").size()).isZero();
+        assertHit(windows.get(1).path("rule_hits").get(0), missing, 1, null, "unresolved", 0, 1, 4);
+        assertHit(windows.get(2).path("rule_hits").get(0), broken, 1, null, "unresolved", 0, 1, 2);
+        assertHit(windows.get(3).path("rule_hits").get(0), 0, 0, null, "default_config", 0, 0, 3);
+        assertHit(windows.get(4).path("rule_hits").get(0), second, 0, null, "no_rule", 1, 0, 6);
+        assertHit(windows.get(4).path("rule_hits").get(1), second, 1, "new-rule", "matched", 0, 1, 22);
+        assertHit(windows.get(5).path("rule_hits").get(0), first, 1, "old-rule", "matched", 0, 1, 14);
+        assertHit(windows.get(5).path("rule_hits").get(1), first, 1, "old-rule", "matched", 1, 2, 10);
+
+        Resp summary = get("/internal/v1/traffic/rule-summary", range);
+        assertThat(summary.status()).isEqualTo(200);
+        JsonNode groups = summary.body().path("items");
+        assertThat(groups.size()).isEqualTo(8);
+        assertThat(groups.get(0).path("rule_id").asText()).isEqualTo("new-rule");
+        assertThat(groups.get(0).path("packets").asLong()).isEqualTo(22);
+        assertThat(groups.get(1).path("rule_id").asText()).isEqualTo("old-rule");
+        assertThat(groups.get(1).path("packets").asLong()).isEqualTo(14);
+        JsonNode shared = groups.get(2);
+        assertThat(shared.path("rule_id").asText()).isEqualTo("shared-rule");
+        assertThat(shared.path("packets").asLong()).isEqualTo(12);
+        assertHit(shared.path("versions").get(0), first, 2, "shared-rule", "matched", 0, 1, 5);
+        assertHit(shared.path("versions").get(1), second, 3, "shared-rule", "matched", 0, 1, 7);
+        range.put("to", start.plusSeconds(7).toString());
+        JsonNode acrossGroups = get("/internal/v1/traffic/rule-summary", range).body().path("items");
+        assertThat(acrossGroups.size()).isEqualTo(9);
+        assertThat(acrossGroups.get(2)).isEqualTo(shared);
+        assertThat(acrossGroups.get(8).path("rule_id").asText()).isEqualTo("shared-rule");
+        assertThat(acrossGroups.get(8).path("group_id").asText()).isEqualTo(OTHER_RULE_GROUP);
+        assertThat(acrossGroups.get(8).path("packets").asLong()).isEqualTo(1);
+
+        range.put("to", start.plusSeconds(6).toString());
+        range.put("limit", "1");
+        Resp windowPage = get("/internal/v1/traffic/windows", range);
+        Resp rulePage = get("/internal/v1/traffic/window-rules", range);
+        assertThat(rulePage.body().path("items").get(0).path("window"))
+                .isEqualTo(windowPage.body().path("items").get(0));
+        assertThat(rulePage.body().path("next_cursor")).isEqualTo(windowPage.body().path("next_cursor"));
+        range.put("cursor", windowPage.body().path("next_cursor").asText());
+        Resp next = get("/internal/v1/traffic/window-rules", range);
+        assertThat(next.body().path("items").get(0).path("window").path("window_id").asLong()).isEqualTo(5105L);
+    }
+
+    private JsonNode configStatus() throws Exception {
+        Resp result = get(CONFIG_STATUS, params("agent_id", AGENT_A));
+        assertThat(result.status()).isEqualTo(200);
+        assertThat(result.body().path("agent_id").asText()).isEqualTo(AGENT_A);
+        return result.body();
+    }
+
+    private static void assertConfigStatus(JsonNode status, String state, int desired, Integer applied) {
+        assertThat(status.path("state").asText()).isEqualTo(state);
+        assertThat(status.path("desired_version").asInt()).isEqualTo(desired);
+        JsonNode version = status.path("applied_version");
+        if (applied == null) {
+            assertThat(version.isNull()).isTrue();
+        } else {
+            assertThat(version.asInt()).isEqualTo(applied);
+        }
+    }
+
+    private int insertConfig(List<String> ruleIds) {
+        var document = ConfigDocument.newBuilder().setSchemaVersion(1);
+        for (int index = 0; index < ruleIds.size(); index++) {
+            document.addRules(Rule.newBuilder().setRuleIndex(index + 1).setRuleId(ruleIds.get(index)));
+        }
+        return insertConfig(document.build().toByteArray());
+    }
+
+    private int insertConfig(byte[] document) {
+        return jdbc.queryForObject("""
+                insert into control.config_version
+                    (version, group_id, content_sha256, schema_version, document, published_by)
+                values (nextval('control.config_version_seq'), ?, repeat('a', 64), 1, ?, 'traffic-query-it')
+                returning version
+                """, Integer.class, RULE_GROUP, document);
+    }
+
+    private void insertDecision(long window, int key, int rule, int reason, int action, long packets) {
+        insertReport(AGENT_B, window, hash(key), packets, 1, 4, action, reason, rule,
+                ipv4("10.1.2.0"), ipv4("10.9.8.7"), 80, 6);
+    }
+
+    private static void assertHit(JsonNode hit, long version, long index, String ruleId, String attribution,
+                                  int action, long reason, long packets) {
+        assertThat(hit.path("config_version").asLong()).isEqualTo(version);
+        assertThat(hit.path("rule_index").asLong()).isEqualTo(index);
+        assertThat(hit.path("rule_id").isNull() ? null : hit.path("rule_id").asText()).isEqualTo(ruleId);
+        assertThat(hit.path("attribution").asText()).isEqualTo(attribution);
+        assertThat(hit.path("action").asInt()).isEqualTo(action);
+        assertThat(hit.path("reason").asLong()).isEqualTo(reason);
+        assertThat(hit.path("packets").asLong()).isEqualTo(packets);
     }
 
     // ------------------------------------------------------------------ summary

@@ -47,6 +47,18 @@ public class AgentRepository implements AgentIdentityLookup {
                 .findFirst();
     }
 
+    public Optional<ConfigStatusRow> configStatus(String agentId) {
+        return jdbc.query("""
+                select machine_id, group_id, status, capabilities, applied_version
+                from control.agent where agent_id = ?
+                """, (rs, rowNum) -> new ConfigStatusRow(rs.getString("machine_id"), rs.getString("group_id"),
+                        rs.getString("status"), rs.getString("capabilities"),
+                        rs.getObject("applied_version", Integer.class)), agentId).stream().findFirst();
+    }
+
+    public record ConfigStatusRow(String machineId, String groupId, String status,
+                                  String capabilities, Integer appliedVersion) {}
+
     /**
      * Binds the machine id on first registration and refreshes the enrollment facts afterwards.
      *

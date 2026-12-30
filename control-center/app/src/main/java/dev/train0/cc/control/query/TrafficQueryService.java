@@ -1,15 +1,23 @@
 package dev.train0.cc.control.query;
 
+import dev.train0.cc.control.query.TrafficQueryResponses.RuleHit;
+import dev.train0.cc.control.query.TrafficQueryResponses.RuleSummaryItem;
+import dev.train0.cc.control.repo.ConfigRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Query orchestration: parse/validate, run the two independent aggregations (packets and sample counts),
@@ -22,9 +30,11 @@ public class TrafficQueryService {
     private static final DateTimeFormatter ISO = DateTimeFormatter.ISO_INSTANT;
 
     private final TrafficQueryRepository repository;
+    private final ConfigRepository configs;
 
-    public TrafficQueryService(TrafficQueryRepository repository) {
+    public TrafficQueryService(TrafficQueryRepository repository, ConfigRepository configs) {
         this.repository = repository;
+        this.configs = configs;
     }
 
     @Transactional(readOnly = true)
@@ -110,6 +120,60 @@ public class TrafficQueryService {
     @Transactional(readOnly = true)
     public TrafficQueryResponses.ItemsResponse<TrafficQueryResponses.WindowItem> windows(
             Map<String, String> query, String requestId) {
+        WindowPage page = windowPage(query);
+        return new TrafficQueryResponses.ItemsResponse<>(
+                page.rows().stream().map(TrafficQueryService::toWindowItem).toList(),
+                page.nextCursor(), requestId);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public TrafficQueryResponses.ItemsResponse<TrafficQueryResponses.WindowRuleItem> windowRules(
+            Map<String, String> query, String requestId) {
+        WindowPage page = windowPage(query);
+        Map<WindowKey, List<RuleDecision>> decisions = repository.windowDecisions(page.rows());
+        RuleAttribution attribution = attribution(decisions.values().stream().flatMap(List::stream));
+        var items = page.rows().stream().map(row -> new TrafficQueryResponses.WindowRuleItem(
+                toWindowItem(row), decisions.getOrDefault(row.key(), List.of()).stream()
+                        .map(attribution::resolve).toList())).toList();
+        return new TrafficQueryResponses.ItemsResponse<>(items, page.nextCursor(), requestId);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public TrafficQueryResponses.ItemsResponse<RuleSummaryItem> ruleSummary(
+            Map<String, String> query, String requestId) {
+        TrafficQueryParser.TimeRange range = TrafficQueryParser.range(query.get("from"), query.get("to"));
+        String agentIds = TrafficQueryParser.agentIdsCsv(query.get("agent_ids"));
+        int limit = TrafficQueryParser.limit(query.get("limit"), 100, 200);
+        List<RuleDecision> decisions = repository.rangeDecisions(agentIds, range.from(), range.to());
+        RuleAttribution attribution = attribution(decisions.stream());
+        var groups = decisions.stream().map(attribution::resolve)
+                .collect(Collectors.groupingBy(RuleSummaryKey::of, LinkedHashMap::new, Collectors.toList()));
+        var items = groups.entrySet().stream().map(entry -> {
+            RuleSummaryKey key = entry.getKey();
+            List<RuleHit> versions = entry.getValue();
+            long packets = versions.stream().mapToLong(RuleHit::packets).reduce(0L, Math::addExact);
+            return new RuleSummaryItem(key.groupId(), key.ruleId(), key.attribution(),
+                    key.action(), key.reason(), packets, versions);
+        }).sorted(Comparator.comparingLong(RuleSummaryItem::packets).reversed()).limit(limit).toList();
+        return new TrafficQueryResponses.ItemsResponse<>(items, null, requestId);
+    }
+
+    private RuleAttribution attribution(Stream<RuleDecision> decisions) {
+        var versions = decisions.filter(d -> d.configVersion() > 0 && d.ruleIndex() != 0)
+                .map(RuleDecision::configVersion).collect(Collectors.toSet());
+        return new RuleAttribution(configs.documents(versions));
+    }
+
+    private record RuleSummaryKey(String groupId, String ruleId, String attribution, int action, long reason,
+                                  Long unresolvedVersion, Long unresolvedIndex) {
+        static RuleSummaryKey of(RuleHit hit) {
+            boolean unresolved = "unresolved".equals(hit.attribution());
+            return new RuleSummaryKey(hit.groupId(), hit.ruleId(), hit.attribution(), hit.action(), hit.reason(),
+                    unresolved ? hit.configVersion() : null, unresolved ? hit.ruleIndex() : null);
+        }
+    }
+
+    private WindowPage windowPage(Map<String, String> query) {
         TrafficQueryParser.TimeRange range = TrafficQueryParser.range(query.get("from"), query.get("to"));
         String agentIds = TrafficQueryParser.agentIdsCsv(query.get("agent_ids"));
         int limit = TrafficQueryParser.limit(query.get("limit"), 100, 200);
@@ -120,18 +184,20 @@ public class TrafficQueryService {
         boolean hasNext = rows.size() > limit;
         List<WindowRow> page = hasNext ? rows.subList(0, limit) : rows;
 
-        List<TrafficQueryResponses.WindowItem> items = new ArrayList<>(page.size());
-        for (WindowRow row : page) {
-            items.add(new TrafficQueryResponses.WindowItem(
-                    row.agentId(), row.windowId(), ISO.format(row.windowStart()), row.windowMs(),
-                    row.complete(), row.truncated(), row.rowCount(), row.configVersion(),
-                    row.srcPrefixV4Bits(), row.srcPrefixV6Bits()));
-        }
         String nextCursor = hasNext
                 ? CursorCodec.encodeWindows(page.get(page.size() - 1).windowStart(),
                         page.get(page.size() - 1).agentId(), page.get(page.size() - 1).windowId())
                 : null;
-        return new TrafficQueryResponses.ItemsResponse<>(items, nextCursor, requestId);
+        return new WindowPage(page, nextCursor);
+    }
+
+    private record WindowPage(List<WindowRow> rows, String nextCursor) {}
+
+    private static TrafficQueryResponses.WindowItem toWindowItem(WindowRow row) {
+        return new TrafficQueryResponses.WindowItem(
+                row.agentId(), row.windowId(), ISO.format(row.windowStart()), row.windowMs(),
+                row.complete(), row.truncated(), row.rowCount(), row.configVersion(),
+                row.srcPrefixV4Bits(), row.srcPrefixV6Bits());
     }
 
     @Transactional(readOnly = true)

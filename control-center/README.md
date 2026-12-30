@@ -137,6 +137,9 @@ bash scripts/k3d-down.sh
 按源前缀级口径查询 `control.report`/`report_window`/`report_sample`，契约见 `docs/query-api.md`；
 无鉴权、靠 netpol/loopback 限制；不返回精确 `src_addr/src_port`，`five_tuple` 仅展示；
 实测 1000 窗口/30 天 `summary` P95≈90ms）。
+Agent 配置生效状态与目标版本回执可通过 `/internal/v1/agents/config-status` 查询。
+历史判决与规则身份可通过 `/internal/v1/traffic/window-rules` 和 `/internal/v1/traffic/rule-summary` 查询，
+见 [内部查询 API](docs/query-api.md)。
 
 还没有（对应计划后续切片，不假装完成）：
 
@@ -203,6 +206,10 @@ compose.yaml             cc-pg / cc-mgmt / cc-control / cc-web / cc-toolbox(prof
   `PASS report_window=8 report=433 report_sample=33 truncated=PASS` 且 0 mismatched**，
   证据见 `verification/REPORT-e8.md` 与 `verification/REPORT-e10.md`，`Watch` 仍
   `UNIMPLEMENTED`（流式订阅留到后续迭代）。
+- **配置与规则归因对账**：在 `scripts/env-up.sh --profile train0 --agent` 启动的测试环境运行
+  `bash scripts/chain-config-check.sh`。脚本把未分组的测试 Agent 绑定到专用组，依次用发布 API
+  发布同索引、不同 ID 和判决的规则。从每次应用后的窗口游标开始检查，第二版生效后再次对账两版窗口。
+  专用组、发布版本和窗口留在测试库中，重复执行会使用新的发布版本和游标。
 - **k3d 开发集群换网后 kubectl 不可用**：kubeconfig 的 server 若为
   `https://host.docker.internal:6550`，它依赖 Docker Desktop 一次性写入的宿主 hosts 静态条目，
   换网后不会更新；自查命令与三条恢复路径见 [`docs/runbooks/k3d-dev-env.md`](../docs/runbooks/k3d-dev-env.md)。

@@ -1,12 +1,12 @@
 # 控制面内部查询 API（O2 / WP2）
 
-本文是 `/internal/v1/traffic/*` 的**唯一冻结契约**：参数、响应、错误码、时间/分页语义均以此为准，
+本文定义 `/internal/v1/traffic/*` 与 `/internal/v1/agents/config-status` 的参数、响应、错误码和分页语义。
 实现（`dev.train0.cc.control.query`）与测试（单测 + `CC_IT_PG=1` 的 PG IT）都按本文校验。
 
 - 范围：只在 `cc.role=control` 进程注册（`@ConditionalOnProperty`）；`mgmt` 角色没有这些端点。
 - 边界：**没有鉴权**（登录/JWT/RBAC/mTLS 不在本期），只靠部署侧 netpol / loopback 限制。不要把它
   暴露到公网；`X-Request-Id` 只是关联 id，不是凭据。
-- 只读：所有查询 `@Transactional(readOnly = true)`，SQL 全部 `NamedParameterJdbcTemplate` 绑定参数，
+- 只读：所有查询 `@Transactional(readOnly = true)`，SQL 使用绑定参数，
   不修改 `report` / `report_window` / `report_sample`。
 - 数据口径：**源前缀级**（source-prefix level）。只有 `report` 的 v2 维度列
   （`direction/family/action/reason/rule_index/src_prefix/dst_addr/dst_port/protocol`），
@@ -38,8 +38,7 @@
 
 ## 2. 端点
 
-时间桶一律 UTC 对齐。所有响应都是 JSON；空结果返回 `200` + 空数组，**不返回 404**
-（本任务没有单资源端点，`not_found` 未被使用）。
+时间桶一律 UTC 对齐。所有响应都是 JSON，列表空结果返回 `200` + 空数组。
 
 ### 2.1 `GET /internal/v1/traffic/summary`
 
@@ -161,6 +160,101 @@
 
 `key_hash` 输出 64 位小写 hex。维度字段全部来自 `report`（非空）；`window_start` 来自 `report_window`。
 
+### 2.6 `GET /internal/v1/agents/config-status?agent_id=agent-m1`
+
+`agent_id` 必填，使用证书 CN 对应的 Agent ID。未知 Agent 返回 `404 agent_not_found`。
+对 active Agent，期望版本采用 GetConfig 的规则，取所属组的最高已发布版本。无分组、组内未发布、
+pending 或 revoked 时 `desired_version=0`。 `applied_version` 读自 Agent 记录，
+从未上报时为 `null`，Agent 上报内建配置时为 `0`。 `capabilities` 是最近注册上报的对象，未注册时为 `null`。
+
+| `state` | 含义 |
+|---|---|
+| `no_config` | 当前没有可下发配置 |
+| `awaiting_ack` | 有目标版本，尚未应用且未收到该版本的回执 |
+| `applied` | Agent 已确认应用目标版本，心跳也可确认 |
+| `rejected` / `failed` | 目标版本尚未应用，目标版本回执为拒绝或失败 |
+| `ahead` | 已应用版本高于当前组的目标版本，GetConfig 不回退 |
+
+`ack` 仅对应目标版本，无记录时为 `null`。 `received_at` 是控制面首次写入该回执的时间，
+重试会更新结果和诊断。 `applied_at` 是 Agent 报告的时间，可为空。示例中 Agent 仍在用版本 41。
+
+```json
+{
+  "agent_id": "agent-m1",
+  "machine_id": "probe-agent",
+  "group_id": "group-a",
+  "status": "active",
+  "capabilities": {"config_schema": [1], "default_action": [0], "rules_execution": true},
+  "desired_version": 42,
+  "applied_version": 41,
+  "state": "failed",
+  "ack": {
+    "result": "failed", "applied_at": null, "received_at": "2026-12-30T10:00:05Z",
+    "apply_ms": 15, "degraded_features": [], "error_code": "config.apply_failed",
+    "error_detail": "map update failed"
+  },
+  "requestId": "req-config-42"
+}
+```
+
+### 2.7 `GET /internal/v1/traffic/window-rules`
+
+使用 `windows` 的 `agent_ids`、`from`、`to`、`limit` 和 `cursor`。两端点共用窗口排序和游标，
+调用方可用同一组参数与同一游标切换。每项含完整的 `window` 和 `rule_hits`。
+同一窗口内按报告的 `rule_index`、`action` 和 `reason` 合计包数。空窗口的 `rule_hits` 为 `[]`。
+聚合记录按 `(agent_id, window_id)` 关联窗口，包数与判决来自 `report`，无需样本。
+
+| `attribution` | 含义 |
+|---|---|
+| `matched` | 从该窗口的历史配置解析出 `rule_id` 与该文档的 `group_id` |
+| `default_config` | `config_version=0`，Agent 使用内建配置 |
+| `no_rule` | 正版本且 `rule_index=0`，未命中配置中的规则 |
+| `unresolved` | 正版本且索引非零，历史文档缺失、无法解码、配置 schema 版本不受支持或索引无法解析 |
+
+未解析到规则时 `rule_id` 和 `group_id` 为 `null`。每条均保留原始版本、索引与判决。
+
+```json
+{
+  "items": [{
+    "window": {
+      "agent_id": "agent-m1", "window_id": 1099511627800, "window_start": "2026-12-30T10:00:00Z",
+      "window_ms": 1000, "complete": true, "truncated": false, "row_count": 1,
+      "config_version": 41, "src_prefix_v4_bits": 24, "src_prefix_v6_bits": 64
+    },
+    "rule_hits": [{
+      "config_version": 41, "rule_index": 1, "group_id": "group-a", "rule_id": "old-rule",
+      "attribution": "matched", "action": 0, "reason": 1, "packets": 20
+    }]
+  }],
+  "next_cursor": null,
+  "requestId": "req-window-41"
+}
+```
+
+### 2.8 `GET /internal/v1/traffic/rule-summary`
+
+使用 `agent_ids`、`from`、`to` 和 `limit`（默认 100，范围 1–200）。按包数降序返回，`next_cursor` 为 `null`。
+先按每条报告的历史版本解析，再按 `group_id`、`rule_id`、`action` 和 `reason` 汇总命中。
+不同组的同名规则各自汇总。无法解析的记录保留独立的版本和索引。 `versions` 给出每个原始版本和索引的明细。
+既有 `summary`、`timeseries`、`topn` 的 `rule` 维度仍按原始索引汇总。
+
+```json
+{
+  "items": [{
+    "group_id": "group-a", "rule_id": "old-rule", "attribution": "matched",
+    "action": 0, "reason": 1, "packets": 27,
+    "versions": [
+      {"config_version": 39, "rule_index": 2, "group_id": "group-a", "rule_id": "old-rule",
+       "attribution": "matched", "action": 0, "reason": 1, "packets": 7},
+      {"config_version": 41, "rule_index": 1, "group_id": "group-a", "rule_id": "old-rule",
+       "attribution": "matched", "action": 0, "reason": 1, "packets": 20}
+    ]
+  }],
+  "next_cursor": null,
+  "requestId": "req-rule-summary"
+}
+```
+
 ## 3. 错误
 
 统一响应体：
@@ -173,10 +267,10 @@
 
 | code | HTTP | 触发 |
 |---|---|---|
-| `invalid_range` | 400 | `from`/`to`/`window_start` 缺失或非法、`from >= to`、跨度 >30 天、`limit` 越界、`interval` 非法、时间桶或实际点数 >2000、`cursor` 非法（base64url/JSON/字段不匹配）、过滤参数越界 |
+| `invalid_range` | 400 | `agent_id`、`from`、`to` 或 `window_start` 缺失或非法、`from >= to`、跨度 >30 天、`limit` 越界、`interval` 非法、时间桶或实际点数 >2000、`cursor` 非法（base64url/JSON/字段不匹配）、过滤参数越界 |
 | `too_many_agents` | 400 | `agent_ids` 去重后 >50 |
 | `invalid_dimension` | 400 | `group_by` / `by` 不在允许值 |
-| `not_found` | 404 | 本期未使用（本任务没有单资源端点） |
+| `agent_not_found` | 404 | 配置生效查询的 Agent ID 不存在 |
 | `report_unavailable` | 503 | 查询存储不可用（连接获取失败/资源故障/超时），可重试语义 |
 | `internal_error` | 500 | 未分类异常；`detail` 固定为 `internal server error`，不泄漏异常消息 |
 

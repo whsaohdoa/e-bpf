@@ -160,6 +160,9 @@ jobs:
       - name: 端到端断言（造流 → XDP → 上报 → 三表 → 查询）
         run: bash control-center/scripts/chain-check.sh
 
+      - name: 对账配置生效与历史规则命中
+        run: bash control-center/scripts/chain-config-check.sh
+
       # 成功也上传：G5 要的是“至少 1 次 green 记录 + out/ci/chain/ 证据”。
       # 两个候选路径都收：脚本以 control-center 为工作目录时是 control-center/out/ci/chain/，
       # 以仓库根为工作目录时是 out/ci/chain/；不存在的路径靠 if-no-files-found: ignore 放过。

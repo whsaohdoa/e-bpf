@@ -28,6 +28,25 @@ public class AckRepository {
         this.configs = configs;
     }
 
+    public ConfigAck find(String agentId, int version) {
+        return jdbc.query("""
+                select result, applied_at, received_at, apply_ms,
+                       degraded_features, error_code, error_detail
+                from control.config_ack where agent_id = ? and version = ?
+                """, (rs, rowNum) -> {
+                    Timestamp appliedAt = rs.getTimestamp("applied_at");
+                    return new ConfigAck(rs.getString("result"),
+                            appliedAt == null ? null : appliedAt.toInstant(),
+                            rs.getTimestamp("received_at").toInstant(),
+                            rs.getObject("apply_ms", Integer.class),
+                            List.of((String[]) rs.getArray("degraded_features").getArray()),
+                            rs.getString("error_code"), rs.getString("error_detail"));
+                }, agentId, version).stream().findFirst().orElse(null);
+    }
+
+    public record ConfigAck(String result, Instant appliedAt, Instant receivedAt, Integer applyMs,
+                            List<String> degradedFeatures, String errorCode, String errorDetail) {}
+
     /**
      * Records one acknowledgement and mirrors an {@code applied} result onto the agent row.
      *
