@@ -93,3 +93,11 @@ MODE=new PROBE_NEW="$PWD/target/release/probe" PPS=100000 DUR=5 PAYLOAD=64 RUN_T
 E-09 扩展后在 aya-dev 真机通过。generation 1 的同代号重试成功且未改写活动槽，generation 1→3 的同槽发布失败并保持 generation 1，随后 generation 1→2→3 连续切换成功。持续 UDP 流共 30 个包，聚合与样本各 3 行，判决顺序为 `block/1`、`pass/0`、`block/1`，`config_missing`、`agg_overflow`、`sample_failed`、畸形和迟到计数均为 0。
 
 快速复用槽位时，XDP 报文先读取 `CONFIG.config_generation`，按 `generation & 1` 取槽，再检查 `RuleTable.generation` 相等后才执行首命中规则比较。用户态始终先写完整表并回读，再翻转 `CONFIG`，因此在途报文只能看到翻转前的完整表或翻转后的完整表，不会读取用户态写入一半的规则。E-09 覆盖了顺序切换、同槽拒绝、幂等重试、实际收包、聚合和样本对账，未注入内核 map 写成功后人为制造的回读 I/O 故障。
+
+## 7. E6-c C1 解析验收
+
+基线为规则发布加固 #78。在特权 `aya-dev`（WSL2 6.6.87.2）中，`cargo xtask bpf`、`cargo xtask test --layer all`、`cargo xtask e2e` 全部通过，L3 含默认构建八项和小 map 构建 E-06。
+
+- 单跑 E-01 通过内核 verifier，已挂载程序的翻译后大小为 8272 B，由 `bpftool prog show` 读取。实际嵌入对象的反汇编显示入口帧 216 B、解析子程序 80 B、`memset` 无本地栈访问。按该内核的 32 B 取整和零深度帧下限，最长栈路径为 224 + 96 + 32 = 352 B。修复前 verifier 报告合并栈 576 B。
+- E-03 的 16 帧索引包含 9 个可解析帧。聚合计数、样本行数和 `packets_total` 均为 9，`STATS_FRAG_FIRST` 为 1。原有 CSV 列序、规则阻断与规则热更新断言在 L1/L2、E-08 和 E-09 通过。
+- L0 分别验证双边界 L4 元数据和 E6-a 规则输入。声明长度较短的帧保留既有观察端口，内部 L4 元数据按声明长度截断。IPv6 扩展链仍按 base Next Header 和零端口进入规则及报表。

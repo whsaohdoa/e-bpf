@@ -104,7 +104,7 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 **本阶段没有 `DROPS` map**：样本预留失败已并入 `STATS[STATS_SAMPLE_FAILED]`，退出统计
 里的 `kernel_dropped` 就是它，字段名沿用旧实现以兼容验证脚本。
 
-`STATS` 索引（`probe-common` 中的常量，4..7 预留）：
+`STATS` 共 12 槽，索引由 `probe-common` 定义：
 
 | 索引 | 常量 | 含义 |
 |---:|---|---|
@@ -112,6 +112,8 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | 1 | `STATS_AGG_OVERFLOW` | `AGG` 插入失败次数 |
 | 2 | `STATS_SAMPLE_FAILED` | 样本 ringbuf 预留失败次数（= 退出统计的 `kernel_dropped` / `sample_failed`） |
 | 3 | `STATS_CONFIG_MISSING` | 使用回退配置的包数（不进入固定 stdout 行，供扩展） |
+| 4 | `STATS_FRAG_FIRST` | 已识别的 IPv4/IPv6 首片数，可从 map 读取 |
+| 5–11 | 预留 | 后续分片缓存与策略使用其中的槽位 |
 
 > **内存注意**：`AGG` 是 per-CPU 哈希，值区大小按 CPU 数放大。本环境（20 vCPU）
 > 实测 `bpftool map show`：`AGG` memlock = **100,664,832 B（96.0 MiB，约 768 B/元素）**，
@@ -252,7 +254,8 @@ Ethernet(14B) → [802.1Q/802.1ad ×2，各 4B] → ethertype ┬ 0x0800 → IPv
   over VLAN）同样支持。
 - **IPv4**：校验 `version == 4`、`ihl >= 5`，并用 `data_end` 检查 `l3_offset + ihl*4`
   在包内（IPv4 options 不会越界）。地址按 4 个原始字节左对齐拷贝到 16 B 字段。
-- **IPv6**：只解析固定 40 B base header，不遍历扩展头；首字节高 4 位必须为 6。
+- **IPv6**：规则和报表使用固定 40 B base header 的 Next Header；首字节高 4 位必须为 6。
+  内部解析最多扫描 8 个扩展头以定位 Fragment 头，并校验首片可用的 L4 字段。
   `protocol` 取 base header 的 Next Header，`saddr`/`daddr` 原样 16 B 拷贝。
 - **端口**：仅当协议是 TCP(6)/UDP(17) 且 L4 头在包内时读取两个端口；ICMP/ICMPv6 或
   其它协议恒为 0，用户态输出整数 `0`，不是空字段。IPv4 **非首分片**（`frag_off &
@@ -691,7 +694,7 @@ bin=${CARGO_TARGET_DIR:-target}/release/traffic
   聚合与样本上报（见上节），`control-center/` 的 `AgentControl` 六个方法已就绪（`Watch` 未实现）；
   E10 的特权 agent Pod 已在本地 k3d 实跑，E8-5 验收输出 `report_sample=33`；CI 的 L3 档在
   main 上亦已实跑 PASS（2026-12-09 核对，证据：`verification/REPORT-e8.md` §2.5）。`probe` 二进制本身仍然只写本地 CSV、不上报。
-- **IPv6 扩展头不遍历**：`protocol` 取 base header 的 Next Header；遇到
+- **IPv6 扩展头的报表口径**：`protocol` 取 base header 的 Next Header；遇到
   Hop-by-Hop(0)/Routing(43)/Fragment(44)/DestOpts(60)/AH(51) 时该列可能不是最终 L4
   协议（例如 MLDv2 显示 `0`），此时端口为 0。
 - **仅 ingress**：一个进程只 attach 一个 `--iface`；要观察 veth 两端就运行两个进程，

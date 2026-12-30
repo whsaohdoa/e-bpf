@@ -12,17 +12,18 @@
 //! The parser is deliberately conservative about what it rejects:
 //!
 //! * up to two stacked 802.1Q/802.1ad tags are accepted (double VLAN),
-//! * a truncated L4 header is *not* a reject: ports become `0` and the packet
-//!   is still aggregated (parity with the pre-split `try_probe`),
-//! * non-first IPv4 fragments carry no L4 header, so their ports are `0`,
-//! * IPv6 extension headers are not walked; the base-header Next Header value
-//!   is reported as the protocol.
+//! * L4 metadata uses both the declared IP length and captured frame bounds.
+//!   The existing rule and observation fields retain their frame-based ports,
+//! * non-first fragments carry no L4 header, so their ports are `0`,
+//! * IPv6 extension headers are only walked while looking for a Fragment
+//!   header. A chain without one keeps the base-header Next Header value as
+//!   the protocol.
 //!
 //! Rejects carry a [`ParseError`] naming the first check that failed.  The
 //! caller only needs `is_ok()` to decide `XDP_PASS`, but the reason keeps the
 //! test assertions precise.
 
-use crate::{FAMILY_IPV4, FAMILY_IPV6};
+use crate::{FAMILY_IPV4, FAMILY_IPV6, MATCH_FLAG_FRAGMENT, MATCH_FLAG_UNRESOLVED, MatchFields};
 
 /// Ethernet II header length: destination MAC, source MAC, ethertype.
 const ETH_HDR_LEN: usize = 14;
@@ -50,6 +51,29 @@ const IPV6_HDR_LEN: usize = 40;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
 
+/// No supported L4 header at the parsed position.
+pub const L4_UNAVAILABLE: u8 = 0;
+/// Both ports are present and the complete transport header is unavailable.
+pub const L4_PORTS_ONLY: u8 = 1;
+/// The complete TCP or UDP header is present.
+pub const L4_COMPLETE: u8 = 2;
+/// The declared or captured bytes end before the complete port pair.
+pub const L4_TRUNCATED: u8 = 3;
+
+/// No Fragment header or IPv4 fragmentation was observed.
+pub const FRAG_NONE: u8 = 0;
+/// IPv4 offset zero with MF set, or IPv6 Fragment header with offset zero.
+pub const FRAG_FIRST: u8 = 1;
+/// Fragment with a nonzero offset.
+pub const FRAG_NON_FIRST: u8 = 2;
+
+const IPV6_NEXT_HOP_BY_HOP: u8 = 0;
+const IPV6_NEXT_ROUTING: u8 = 43;
+const IPV6_NEXT_FRAGMENT: u8 = 44;
+const IPV6_NEXT_AH: u8 = 51;
+const IPV6_NEXT_DEST: u8 = 60;
+const MAX_IPV6_EXT_HEADERS: usize = 8;
+
 /// A packet buffer the parser can read from.
 ///
 /// `bytes` returns `None` when `[off, off + len)` is not entirely inside the
@@ -66,7 +90,7 @@ impl Pkt for [u8] {
     }
 }
 
-/// Addresses + protocol + L4 ports of one packet, in the shape of the ABI.
+/// Parsed IP addresses, observation fields and bounded transport metadata.
 ///
 /// IPv4 addresses stay left-aligned in the 16-byte fields with the remaining
 /// bytes zero, exactly like [`crate::AggKey::src_prefix`].
@@ -76,14 +100,43 @@ pub struct L3Info {
     pub src: [u8; 16],
     /// Destination address, raw network-order bytes; zero-padded for IPv4.
     pub dst: [u8; 16],
-    /// L4 source port, network byte order; `0` when unavailable.
+    /// Fragment identification value. IPv4 IDs are zero-extended.
+    pub frag_id: u32,
+    /// Source port in network order for the existing sampling path.
     pub src_port: u16,
-    /// L4 destination port, network byte order; `0` when unavailable.
+    /// Destination port in network order for existing rules and observations.
     pub dst_port: u16,
     /// IPv4 protocol / IPv6 base-header Next Header.
     pub protocol: u8,
     /// [`FAMILY_IPV4`] or [`FAMILY_IPV6`].
     pub family: u8,
+    /// Fragment offset in the wire header's eight-byte units.
+    pub frag_off: u16,
+    /// Transport fields checked against both packet boundaries.
+    pub l4: L4Info,
+    /// Fragment category, using the `FRAG_*` constants above.
+    pub frag: u8,
+    /// IPv4 protocol or the IPv6 Fragment header's Next Header. Valid when
+    /// a fragment was observed.
+    pub frag_protocol: u8,
+}
+
+impl L3Info {
+    /// Writes the existing rule and observation projection in place.
+    #[inline(always)]
+    pub fn write_match_fields(&self, fields: &mut MatchFields) {
+        fields.src = self.src;
+        fields.dst = self.dst;
+        fields.dst_port = self.dst_port;
+        fields.family = self.family;
+        fields.protocol = self.protocol;
+        fields.flags = match self.frag {
+            FRAG_FIRST => MATCH_FLAG_FRAGMENT,
+            FRAG_NON_FIRST => MATCH_FLAG_FRAGMENT | MATCH_FLAG_UNRESOLVED,
+            _ => 0,
+        };
+        fields.pad = 0;
+    }
 }
 
 /// First failed check while parsing a frame.
@@ -127,6 +180,26 @@ fn take<const N: usize>(p: &(impl Pkt + ?Sized), off: usize) -> Option<[u8; N]> 
     Some(out)
 }
 
+#[inline(always)]
+fn take_bounded<const N: usize>(
+    p: &(impl Pkt + ?Sized),
+    off: usize,
+    ip_end: usize,
+) -> Option<[u8; N]> {
+    if off.checked_add(N)? > ip_end {
+        return None;
+    }
+    take(p, off)
+}
+
+#[inline(always)]
+fn range_bounded(p: &(impl Pkt + ?Sized), off: usize, len: usize, ip_end: usize) -> bool {
+    let Some(end) = off.checked_add(len) else {
+        return false;
+    };
+    end <= ip_end && p.bytes(off, len).is_some()
+}
+
 /// Parses Ethernet (with up to two stacked VLAN tags) and the IP header.
 ///
 /// Returns addresses as raw network-order bytes, left-aligned in 16-byte fields.
@@ -153,34 +226,100 @@ pub fn parse_ip(p: &(impl Pkt + ?Sized)) -> Result<L3Info, ParseError> {
     }
 }
 
-/// Parses TCP/UDP ports at `l4_offset`.
-///
-/// A missing/truncated L4 header yields `(0, 0)` instead of rejecting the
-/// packet: the aggregate still counts it.
-///
-/// The returned `u16` keeps the wire bytes as they are (`from_ne_bytes`), which is
-/// what the ABI documents ("network byte order"): user space decodes the port
-/// with `u16::from_be`.  Reading them with `from_be_bytes` here would hand user
-/// space a host-order port and every consumer that follows the ABI would then
-/// print a byte-swapped value.
+/// Transport metadata bounded by the captured frame and the declared IP end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L4Info {
+    /// Protocol at the parsed transport position, or the last known Next Header.
+    pub protocol: u8,
+    /// Source port in network order, valid when `ports_available()` is true.
+    pub src_port: u16,
+    /// Destination port in network order, valid when `ports_available()` is true.
+    pub dst_port: u16,
+    /// Header availability, using the `L4_*` constants.
+    pub status: u8,
+    tcp_flags: u8,
+}
+
+impl L4Info {
+    #[inline(always)]
+    const fn unavailable(protocol: u8) -> Self {
+        Self {
+            protocol,
+            src_port: 0,
+            dst_port: 0,
+            status: L4_UNAVAILABLE,
+            tcp_flags: 0,
+        }
+    }
+
+    /// Both port fields are present, including when the wire port is zero.
+    pub const fn ports_available(&self) -> bool {
+        matches!(self.status, L4_PORTS_ONLY | L4_COMPLETE)
+    }
+
+    /// The flags byte belongs to a complete TCP header, including TCP options.
+    pub const fn tcp_flags(&self) -> Option<u8> {
+        if self.protocol == IPPROTO_TCP && self.status == L4_COMPLETE {
+            Some(self.tcp_flags)
+        } else {
+            None
+        }
+    }
+}
+
 #[inline(always)]
-fn parse_ports(p: &(impl Pkt + ?Sized), l4_offset: usize, protocol: u8) -> (u16, u16) {
-    if protocol != IPPROTO_TCP && protocol != IPPROTO_UDP {
-        return (0, 0);
+fn read_ports(p: &(impl Pkt + ?Sized), offset: usize, protocol: u8) -> Option<(u16, u16)> {
+    if !matches!(protocol, IPPROTO_TCP | IPPROTO_UDP) {
+        return None;
     }
-    match take::<4>(p, l4_offset) {
-        Some(ports) => (
-            u16::from_ne_bytes([ports[0], ports[1]]),
-            u16::from_ne_bytes([ports[2], ports[3]]),
-        ),
-        None => (0, 0),
+    let ports = take::<4>(p, offset)?;
+    // Keep the original wire bytes. ABI consumers decode with u16::from_be.
+    Some((
+        u16::from_ne_bytes([ports[0], ports[1]]),
+        u16::from_ne_bytes([ports[2], ports[3]]),
+    ))
+}
+
+#[inline(always)]
+fn parse_l4(p: &(impl Pkt + ?Sized), offset: usize, ip_end: usize, protocol: u8) -> L4Info {
+    let mut info = L4Info::unavailable(protocol);
+    if !matches!(protocol, IPPROTO_TCP | IPPROTO_UDP) {
+        return info;
     }
+    info.status = L4_TRUNCATED;
+    if offset + 4 > ip_end {
+        return info;
+    }
+    let Some((src_port, dst_port)) = read_ports(p, offset, protocol) else {
+        return info;
+    };
+    info.src_port = src_port;
+    info.dst_port = dst_port;
+    info.status = L4_PORTS_ONLY;
+
+    if protocol == IPPROTO_UDP {
+        if range_bounded(p, offset, 8, ip_end) {
+            info.status = L4_COMPLETE;
+        }
+        return info;
+    }
+
+    if let Some([offset_byte, flags]) = take_bounded::<2>(p, offset + 12, ip_end) {
+        let header_len = usize::from(offset_byte >> 4) * 4;
+        if header_len >= 20 && range_bounded(p, offset, header_len, ip_end) {
+            info.status = L4_COMPLETE;
+            info.tcp_flags = flags;
+        }
+    }
+    info
 }
 
 /// Parses the fixed IPv4 header at `l3_offset`.
 #[inline(always)]
 fn parse_ipv4(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, ParseError> {
-    let ip = take::<IPV4_HDR_LEN>(p, l3_offset).ok_or(ParseError::ShortIpHeader)?;
+    let ip = p
+        .bytes(l3_offset, IPV4_HDR_LEN)
+        .ok_or(ParseError::ShortIpHeader)?;
     let version_ihl = ip[0];
     if version_ihl >> 4 != 4 {
         return Err(ParseError::UnsupportedIpVersion);
@@ -198,14 +337,26 @@ fn parse_ipv4(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, Parse
         return Err(ParseError::ShortIpv4Options);
     }
 
+    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    let ip_end = l3_offset + total_len;
     let protocol = ip[9];
-    // A non-first fragment has no L4 header; leave the ports 0.  First
-    // fragments (offset 0) still carry the L4 header and are parsed.
-    let frag_off = u16::from_be_bytes([ip[6], ip[7]]);
-    let (src_port, dst_port) = if frag_off & 0x1fff != 0 {
-        (0, 0)
+    let frag_field = u16::from_be_bytes([ip[6], ip[7]]);
+    let frag_offset = frag_field & 0x1fff;
+    let frag = if frag_offset != 0 {
+        FRAG_NON_FIRST
+    } else if frag_field & 0x2000 != 0 {
+        FRAG_FIRST
     } else {
-        parse_ports(p, l3_offset + header_len, protocol)
+        FRAG_NONE
+    };
+    let l4_offset = l3_offset + header_len;
+    let ((src_port, dst_port), l4) = if frag == FRAG_NON_FIRST {
+        ((0, 0), L4Info::unavailable(protocol))
+    } else {
+        (
+            read_ports(p, l4_offset, protocol).unwrap_or_default(),
+            parse_l4(p, l4_offset, ip_end, protocol),
+        )
     };
 
     let mut src = [0u8; 16];
@@ -220,25 +371,94 @@ fn parse_ipv4(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, Parse
         dst_port,
         protocol,
         family: FAMILY_IPV4,
+        l4,
+        frag,
+        frag_id: u16::from_be_bytes([ip[4], ip[5]]) as u32,
+        frag_off: frag_offset,
+        frag_protocol: protocol,
     })
 }
 
 /// Parses the fixed 40-byte IPv6 base header at `l3_offset`.
 ///
-/// Extension headers are deliberately not walked: `protocol` is the Next Header
-/// field of the base header, which may be 0/43/44/51/60 instead of the final L4
-/// protocol.  Ports are only parsed when that Next Header value is TCP/UDP.
+/// Extension headers are walked only to find a Fragment header. A chain that
+/// has no Fragment header keeps the base-header Next Header as the protocol,
+/// preserving the existing non-fragment IPv6 behavior.
 #[inline(always)]
 fn parse_ipv6(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, ParseError> {
-    let ip = take::<IPV6_HDR_LEN>(p, l3_offset).ok_or(ParseError::ShortIpHeader)?;
+    let ip = p
+        .bytes(l3_offset, IPV6_HDR_LEN)
+        .ok_or(ParseError::ShortIpHeader)?;
 
     // The version is the high nibble of the first header byte.
     if ip[0] >> 4 != 6 {
         return Err(ParseError::UnsupportedIpVersion);
     }
 
-    let protocol = ip[6];
-    let (src_port, dst_port) = parse_ports(p, l3_offset + IPV6_HDR_LEN, protocol);
+    let base_protocol = ip[6];
+    let payload_len = u16::from_be_bytes([ip[4], ip[5]]) as usize;
+    let ip_end = l3_offset + IPV6_HDR_LEN + payload_len;
+
+    let payload_offset = l3_offset + IPV6_HDR_LEN;
+    let mut frag = FRAG_NONE;
+    let mut frag_id = 0u32;
+    let mut frag_off = 0u16;
+    let mut frag_protocol = 0;
+    let mut next = base_protocol;
+    let mut cursor = payload_offset;
+    let mut depth = 0usize;
+
+    while depth < MAX_IPV6_EXT_HEADERS {
+        let is_ah = next == IPV6_NEXT_AH;
+        match next {
+            IPV6_NEXT_HOP_BY_HOP | IPV6_NEXT_ROUTING | IPV6_NEXT_DEST | IPV6_NEXT_AH => {
+                let Some(header) = take_bounded::<2>(p, cursor, ip_end) else {
+                    break;
+                };
+                let units = usize::from(header[1]);
+                let header_len = if is_ah {
+                    (units + 2) * 4
+                } else {
+                    (units + 1) * 8
+                };
+                if (is_ah && header_len < 12) || !range_bounded(p, cursor, header_len, ip_end) {
+                    break;
+                }
+                next = header[0];
+                cursor += header_len;
+            }
+            IPV6_NEXT_FRAGMENT if frag == FRAG_NONE => {
+                let Some(header) = take_bounded::<8>(p, cursor, ip_end) else {
+                    break;
+                };
+                let offset_flags = u16::from_be_bytes([header[2], header[3]]);
+                frag_off = (offset_flags >> 3) & 0x1fff;
+                frag = if frag_off == 0 {
+                    FRAG_FIRST
+                } else {
+                    FRAG_NON_FIRST
+                };
+                frag_id = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+                frag_protocol = header[0];
+                next = frag_protocol;
+                cursor += 8;
+                if frag == FRAG_NON_FIRST {
+                    break;
+                }
+            }
+            // ESP, a repeated Fragment header, and other unsupported headers
+            // end the walk. Only TCP and UDP can expose transport fields.
+            _ => break,
+        }
+        depth += 1;
+    }
+
+    let (src_port, dst_port) = read_ports(p, payload_offset, base_protocol).unwrap_or_default();
+    let l4 = match frag {
+        FRAG_FIRST => parse_l4(p, cursor, ip_end, next),
+        FRAG_NON_FIRST => L4Info::unavailable(frag_protocol),
+        _ => parse_l4(p, payload_offset, ip_end, base_protocol),
+    };
 
     let mut src = [0u8; 16];
     let mut dst = [0u8; 16];
@@ -250,9 +470,13 @@ fn parse_ipv6(p: &(impl Pkt + ?Sized), l3_offset: usize) -> Result<L3Info, Parse
         dst,
         src_port,
         dst_port,
-        // Base-header Next Header.  Do not walk extension headers.
-        protocol,
+        protocol: base_protocol,
         family: FAMILY_IPV6,
+        l4,
+        frag,
+        frag_id,
+        frag_off,
+        frag_protocol,
     })
 }
 
@@ -315,6 +539,31 @@ mod tests {
         l4
     }
 
+    fn tcp(src: u16, dst: u16, flags: u8) -> Vec<u8> {
+        let mut l4 = ports(src, dst);
+        l4.extend_from_slice(&[0u8; 8]);
+        l4.push(0x50); // data offset = 5 words
+        l4.push(flags);
+        l4.extend_from_slice(&[0u8; 6]);
+        l4
+    }
+
+    fn assert_port_rule(info: &L3Info, protocol: u8, port: u16, blocked: bool) {
+        let mut fields = MatchFields::default();
+        info.write_match_fields(&mut fields);
+        let mut rule = crate::RuleEntry {
+            action: crate::ACTION_BLOCK,
+            rule_index: 1,
+            protocol,
+            dst_port_count: 1,
+            ..Default::default()
+        };
+        rule.dst_ports[0] = port.to_be();
+        let decision = crate::evaluate(&[rule], 1, &fields, crate::ACTION_PASS);
+        assert_eq!(decision.action == crate::ACTION_BLOCK, blocked);
+        assert_eq!(decision.rule_id, u32::from(blocked));
+    }
+
     #[test]
     fn u_parse_single_vlan_ipv4_tcp() {
         let mut frame = eth(ETH_P_8021Q);
@@ -335,6 +584,9 @@ mod tests {
         assert_eq!(u16::from_be(info.src_port), 12345);
         assert_eq!(u16::from_be(info.dst_port), 80);
         assert_eq!(info.protocol, IPPROTO_TCP);
+        assert_eq!(info.l4.status, L4_PORTS_ONLY);
+        assert_eq!(info.l4.tcp_flags(), None);
+        assert_eq!(info.frag, FRAG_NONE);
     }
 
     #[test]
@@ -353,6 +605,7 @@ mod tests {
         assert_eq!(u16::from_be(info.src_port), 5000);
         assert_eq!(u16::from_be(info.dst_port), 53);
         assert_eq!(info.protocol, IPPROTO_UDP);
+        assert_eq!(info.l4.status, L4_PORTS_ONLY);
     }
 
     #[test]
@@ -407,6 +660,9 @@ mod tests {
         let info = parse_ip(&frame[..]).expect("first fragment is accepted");
         assert_eq!(u16::from_be(info.src_port), 4000);
         assert_eq!(u16::from_be(info.dst_port), 5000);
+        assert_eq!(info.frag, FRAG_FIRST);
+        assert_eq!(info.frag_id, 1);
+        assert_eq!(info.frag_off, 0);
     }
 
     #[test]
@@ -455,6 +711,147 @@ mod tests {
         assert_eq!(info.src_port, 0);
         assert_eq!(info.dst_port, 0);
         assert_eq!(info.protocol, IPPROTO_TCP);
+        assert_eq!(info.l4.status, L4_TRUNCATED);
+        assert!(!info.l4.ports_available());
+        assert_eq!(info.l4.tcp_flags(), None);
+    }
+
+    #[test]
+    fn u_parse_ip_total_length_limits_l4_reads() {
+        let mut frame = eth(ETH_P_IP);
+        frame.extend_from_slice(&ipv4(
+            IPPROTO_TCP,
+            0,
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            &tcp(12345, 443, 0x12),
+        ));
+        assert_eq!(parse_ip(&frame[..]).unwrap().l4.tcp_flags(), Some(0x12));
+        // Keep the captured TCP bytes but advertise only the four port bytes.
+        frame[16..18].copy_from_slice(&24u16.to_be_bytes());
+
+        let info = parse_ip(&frame[..]).expect("short declared payload is accepted");
+        assert_eq!(u16::from_be(info.dst_port), 443);
+        assert_eq!(info.l4.status, L4_PORTS_ONLY);
+        assert!(info.l4.ports_available());
+        assert_eq!(info.l4.dst_port, info.dst_port);
+        assert_eq!(info.l4.tcp_flags(), None);
+
+        // Keep accepting the L3 header and preserve the observation port.
+        frame[16..18].copy_from_slice(&19u16.to_be_bytes());
+        let info = parse_ip(&frame[..]).expect("captured IPv4 header is accepted");
+        assert_eq!(u16::from_be(info.dst_port), 443);
+        assert_eq!(info.l4.status, L4_TRUNCATED);
+        assert_eq!(info.l4.dst_port, 0);
+        assert_port_rule(&info, IPPROTO_TCP, 443, true);
+    }
+
+    #[test]
+    fn u_parse_ipv6_declared_and_captured_lengths_bound_transport() {
+        let mut frame = eth(ETH_P_IPV6);
+        frame.extend_from_slice(&ipv6(IPPROTO_TCP, [0; 16], [1; 16], &tcp(80, 443, 0x02)));
+        let full = parse_ip(&frame[..]).unwrap();
+        assert_eq!(full.l4.tcp_flags(), Some(0x02));
+
+        let partial = parse_ip(&frame[..frame.len() - 1]).unwrap();
+        assert_eq!(partial.l4.status, L4_PORTS_ONLY);
+        assert_eq!(partial.l4.tcp_flags(), None);
+        assert_port_rule(&partial, IPPROTO_TCP, 443, true);
+
+        frame[18..20].copy_from_slice(&3u16.to_be_bytes());
+        let padding = parse_ip(&frame[..]).unwrap();
+        assert_eq!(padding.l4.status, L4_TRUNCATED);
+        assert_eq!(padding.l4.tcp_flags(), None);
+        assert_port_rule(&padding, IPPROTO_TCP, 443, true);
+    }
+
+    #[test]
+    fn u_parse_ipv6_fragment_extension_is_bounded_and_exposes_inner_l4() {
+        let mut frame = eth(ETH_P_IPV6);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[IPV6_NEXT_AH, 0, 0, 0, 0, 0, 0, 0]);
+        payload.extend_from_slice(&[
+            IPV6_NEXT_FRAGMENT,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        payload.extend_from_slice(&[IPV6_NEXT_DEST, 0, 0, 1, 0, 0, 0x12, 0x34]);
+        payload.extend_from_slice(&[IPPROTO_TCP, 0, 0, 0, 0, 0, 0, 0]);
+        payload.extend_from_slice(&tcp(5000, 443, 0x18));
+        frame.extend_from_slice(&ipv6(IPV6_NEXT_HOP_BY_HOP, [0; 16], [1; 16], &payload));
+
+        let info = parse_ip(&frame[..]).expect("IPv6 first fragment is accepted");
+        assert_eq!(info.protocol, IPV6_NEXT_HOP_BY_HOP);
+        assert_eq!(info.frag, FRAG_FIRST);
+        assert_eq!(info.frag_id, 0x1234);
+        assert_eq!(info.frag_protocol, IPV6_NEXT_DEST);
+        assert_eq!(info.dst_port, 0);
+        assert_eq!(info.l4.protocol, IPPROTO_TCP);
+        assert_eq!(u16::from_be(info.l4.dst_port), 443);
+        assert_eq!(info.l4.tcp_flags(), Some(0x18));
+        assert_port_rule(&info, IPPROTO_TCP, 443, false);
+
+        // ESP stops the walk even with a complete Fragment header later in the frame.
+        frame[ETH_HDR_LEN + IPV6_HDR_LEN] = 50;
+        assert_eq!(parse_ip(&frame[..]).unwrap().frag, FRAG_NONE);
+    }
+
+    #[test]
+    fn u_parse_ipv6_non_first_fragment_hides_l4_fields() {
+        let mut frame = eth(ETH_P_IPV6);
+        let payload = [IPPROTO_TCP, 0, 0, 8 << 3, 0, 0, 0x12, 0x35, 1, 2, 3, 4];
+        frame.extend_from_slice(&ipv6(IPV6_NEXT_FRAGMENT, [0; 16], [1; 16], &payload));
+
+        let info = parse_ip(&frame[..]).expect("IPv6 non-first fragment is accepted");
+        assert_eq!(info.protocol, IPV6_NEXT_FRAGMENT);
+        assert_eq!(info.frag_protocol, IPPROTO_TCP);
+        assert_eq!(info.frag, FRAG_NON_FIRST);
+        assert_eq!(info.frag_off, 8);
+        assert_eq!(info.frag_id, 0x1235);
+        assert_eq!(info.l4.status, L4_UNAVAILABLE);
+        assert_eq!(info.src_port, 0);
+        assert_eq!(info.dst_port, 0);
+    }
+
+    #[test]
+    fn u_parse_ipv6_fragment_walk_stops_at_eight_headers() {
+        let mut frame = eth(ETH_P_IPV6);
+        for preceding in [7, 8] {
+            frame.truncate(ETH_HDR_LEN);
+            let mut payload = Vec::new();
+            for _ in 1..preceding {
+                payload.extend_from_slice(&[IPV6_NEXT_DEST, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            payload.extend_from_slice(&[IPV6_NEXT_FRAGMENT, 0, 0, 0, 0, 0, 0, 0]);
+            payload.extend_from_slice(&[IPPROTO_UDP, 0, 0, 1, 0, 0, 0, 1]);
+            payload.extend_from_slice(&[0, 53, 0, 54, 0, 8, 0, 0]);
+            frame.extend_from_slice(&ipv6(IPV6_NEXT_DEST, [0; 16], [1; 16], &payload));
+
+            let info = parse_ip(&frame[..]).unwrap();
+            assert_eq!(info.protocol, IPV6_NEXT_DEST);
+            assert_eq!(info.dst_port, 0);
+            if preceding == 7 {
+                assert_eq!(info.frag, FRAG_FIRST);
+                assert_eq!(info.l4.status, L4_COMPLETE);
+                assert_eq!(u16::from_be(info.l4.dst_port), 54);
+            } else {
+                assert_eq!(info.frag, FRAG_NONE);
+                assert_eq!(info.l4.status, L4_UNAVAILABLE);
+            }
+        }
     }
 
     #[test]
