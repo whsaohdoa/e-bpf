@@ -56,8 +56,16 @@ pub const STATS_AGG_OVERFLOW: u32 = 1;
 pub const STATS_SAMPLE_FAILED: u32 = 2;
 /// `STATS[STATS_CONFIG_MISSING]`: packets using the fallback config.
 pub const STATS_CONFIG_MISSING: u32 = 3;
-/// Number of slots in the `STATS` per-CPU array (4..7 reserved).
-pub const STATS_LEN: u32 = 8;
+/// First IPv4/IPv6 fragment observed by the parser.
+pub const STATS_FRAG_FIRST: u32 = 4;
+/// Fragment-cache hit slot reserved by E6-c.
+pub const STATS_FRAG_HIT: u32 = 5;
+/// Fragment-cache miss slot reserved by E6-c.
+pub const STATS_FRAG_MISS: u32 = 6;
+/// Unresolved fragments dropped by the E6-c policy stage.
+pub const STATS_FRAG_DROP_UNRESOLVED: u32 = 7;
+/// Number of slots in the `STATS` per-CPU array.
+pub const STATS_LEN: u32 = 12;
 
 /// Kernel fallback window when `CONFIG` is missing or `window_ns == 0`.
 pub const DEFAULT_WINDOW_NS: u64 = 10_000_000_000;
@@ -74,6 +82,12 @@ pub const REASON_NONE: u32 = 0;
 
 /// [`Decision::reason`] when a rule matched; `rule_id` is then non-zero.
 pub const REASON_RULE_MATCH: u32 = 1;
+
+/// `MatchFields.flags` bit set for first and non-first fragments.
+pub const MATCH_FLAG_FRAGMENT: u8 = 1 << 0;
+/// `MatchFields.flags` bit set while a non-first fragment still lacks cached
+/// L4 fields. C2 will clear this bit after a cache hit.
+pub const MATCH_FLAG_UNRESOLVED: u8 = 1 << 1;
 
 /// One first-packet sample, written by eBPF on the first packet of a key in a
 /// window on each CPU.  Userspace deduplicates by `(window_id, AggKey)` and
@@ -279,8 +293,9 @@ pub struct MatchFields {
     pub family: u8,
     /// IANA protocol number (IPv4 protocol / IPv6 base-header Next Header).
     pub protocol: u8,
-    /// Fragment flags reserved for E6-c; E6-a always writes 0 and matching
-    /// ignores this byte.
+    /// Fragment metadata flags. Bit 0 marks a fragment and bit 1 marks an
+    /// unresolved non-first fragment. Rule matching currently ignores this
+    /// byte until the E6-c cache stage is connected.
     pub flags: u8,
     /// Explicit padding, always 0.
     pub pad: u8,
@@ -412,27 +427,18 @@ pub fn mask_src_prefix(addr: &[u8; 16], prefix_len: u8) -> [u8; 16] {
 /// The eBPF data path is at the 512-byte BPF stack frame limit, and assigning
 /// the returned `[u8; 16]` into a struct field keeps a second 16-byte temporary
 /// alive; callers that already own the destination write straight into it.
-#[inline(always)]
+#[cfg_attr(target_arch = "bpf", inline(never))]
 pub fn mask_src_prefix_into(addr: &[u8; 16], prefix_len: u8, out: &mut [u8; 16]) {
-    let bits = if prefix_len > 128 {
-        128
-    } else {
-        prefix_len as usize
-    };
+    let bits = usize::from(prefix_len.min(128));
+    let whole = bits / 8;
+    let remainder = bits % 8;
     let mut i = 0;
     while i < 16 {
-        let base = i * 8;
-        if base >= bits {
-            // `out` is caller-owned and may be dirty; the tail must be zero.
-            out[i] = 0;
-        } else if base + 8 <= bits {
-            out[i] = addr[i];
-        } else {
-            let keep = bits - base; // 1..=7
-            let mask: u8 = 0xffu8 << (8 - keep);
-            out[i] = addr[i] & mask;
-        }
+        out[i] = if i < whole { addr[i] } else { 0 };
         i += 1;
+    }
+    if whole < 16 && remainder != 0 {
+        out[whole] = addr[whole] & (0xffu8 << (8 - remainder));
     }
 }
 
@@ -550,7 +556,11 @@ mod tests {
         assert_eq!(STATS_AGG_OVERFLOW, 1);
         assert_eq!(STATS_SAMPLE_FAILED, 2);
         assert_eq!(STATS_CONFIG_MISSING, 3);
-        assert_eq!(STATS_LEN, 8);
+        assert_eq!(STATS_FRAG_FIRST, 4);
+        assert_eq!(STATS_FRAG_HIT, 5);
+        assert_eq!(STATS_FRAG_MISS, 6);
+        assert_eq!(STATS_FRAG_DROP_UNRESOLVED, 7);
+        assert_eq!(STATS_LEN, 12);
     }
 
     #[test]

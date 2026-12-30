@@ -27,6 +27,7 @@ use probe::{
 };
 use probe_common::{
     ACTION_BLOCK, ACTION_PASS, CONFIG_VERSION, ProbeConfig, RuleEntry, STATS_CONFIG_MISSING,
+    STATS_FRAG_FIRST,
 };
 use probe_testkit::{frames::FrameSpec, net};
 
@@ -266,6 +267,14 @@ fn case_e03_full_frame_matrix() {
     assert_eq!(
         actual_samples, expected_samples,
         "sample rows differ from index.tsv"
+    );
+
+    let program = net::xdp_prog_id(env.pair.probe_iface()).unwrap().unwrap();
+    let maps = net::prog_map_ids(program).unwrap();
+    assert_eq!(
+        net::stat_counter(maps["STATS"], STATS_FRAG_FIRST).unwrap(),
+        1,
+        "only the IPv4 first-fragment fixture counts"
     );
 
     let outcome = probe.finish(STEP_TIMEOUT).unwrap();

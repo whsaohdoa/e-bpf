@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
     // object to `$OUT_DIR/<target name>`, which is what main.rs includes.
     println!("cargo:rerun-if-env-changed=PROBE_EBPF_PREBUILT");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SMALL_MAPS");
+    println!("cargo:rerun-if-changed=../probe-common");
     if let Some(prebuilt) = std::env::var_os("PROBE_EBPF_PREBUILT") {
         let prebuilt = std::path::PathBuf::from(prebuilt);
         let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").context("OUT_DIR")?);

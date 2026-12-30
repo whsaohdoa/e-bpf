@@ -10,9 +10,10 @@ use aya_ebpf::{
 };
 use probe_common::{
     ACTION_BLOCK, ACTION_PASS, AggKey, AggValue, CONFIG_VERSION, DEFAULT_WINDOW_NS,
-    DIRECTION_INGRESS, Decision, FAMILY_IPV4, MatchFields, ProbeConfig, REASON_NONE, RULE_CAP,
-    RuleTable, STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED,
-    SampleEvent, evaluate, mask_src_prefix_into,
+    DIRECTION_INGRESS, Decision, FAMILY_IPV4, MATCH_FLAG_FRAGMENT, MatchFields, ProbeConfig,
+    REASON_NONE, RULE_CAP, RuleTable, STATS_AGG_OVERFLOW, STATS_CONFIG_MISSING, STATS_FRAG_FIRST,
+    STATS_LEN, STATS_PACKETS_TOTAL, STATS_SAMPLE_FAILED, SampleEvent, evaluate,
+    mask_src_prefix_into,
     parse::{Pkt, parse_ip},
 };
 
@@ -53,7 +54,7 @@ static AGG: PerCpuHashMap<AggKey, AggValue> = PerCpuHashMap::with_max_entries(AG
 
 /// Per-CPU counters.  Indexes are the `STATS_*` constants in `probe-common`.
 #[map]
-static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(8, 0);
+static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(STATS_LEN, 0);
 
 /// Borrowed view of the XDP packet window.
 ///
@@ -62,6 +63,22 @@ static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(8, 0);
 struct XdpPkt {
     data: usize,
     data_end: usize,
+}
+
+#[inline(never)]
+fn parse_packet(
+    data: usize,
+    data_end: usize,
+    fields: &mut MatchFields,
+    src_port: &mut u16,
+) -> bool {
+    let frame = XdpPkt { data, data_end };
+    let Ok(pkt) = parse_ip(&frame) else {
+        return false;
+    };
+    pkt.write_match_fields(fields);
+    *src_port = pkt.src_port;
+    true
 }
 
 impl Pkt for XdpPkt {
@@ -121,7 +138,8 @@ fn load_config() -> ProbeConfig {
 fn stat_inc(index: u32) {
     if let Some(counter) = STATS.get_ptr_mut(index) {
         // SAFETY: `index` comes from the fixed `STATS_*` constants, within the
-        // map's 8 slots, and `PerCpuArray` gives this CPU an exclusive slot.
+        // map's `STATS_LEN` slots, and `PerCpuArray` gives this CPU an
+        // exclusive slot.
         unsafe { *counter += 1 };
     }
 }
@@ -264,40 +282,26 @@ fn emit_sample(sample: SampleEvent, key: &AggKey) {
 }
 
 fn try_probe(ctx: XdpContext) -> u32 {
-    let frame = XdpPkt {
-        data: ctx.data(),
-        data_end: ctx.data_end(),
-    };
-
-    if let Ok(pkt) = parse_ip(&frame) {
+    let mut fields = MatchFields::default();
+    let mut src_port = 0;
+    if parse_packet(ctx.data(), ctx.data_end(), &mut fields, &mut src_port) {
         // Exactly one ktime call per packet: the same timestamp is used for the
         // window id and for first/last_seen.
         let ts_ns = unsafe { bpf_ktime_get_ns() };
         stat_inc(STATS_PACKETS_TOTAL);
+        if fields.flags == MATCH_FLAG_FRAGMENT {
+            stat_inc(STATS_FRAG_FIRST);
+        }
 
         let config = load_config();
         let window_id = ts_ns / config.window_ns;
-        let prefix_len = match pkt.family {
+        let prefix_len = match fields.family {
             FAMILY_IPV4 => config.ipv4_prefix_len,
             _ => config.ipv6_prefix_len,
         };
-        // Only the source port is not part of `MatchFields`; copying it out
-        // here lets the parsed packet struct die once `fields` is built, which
-        // keeps two 38-byte structs out of the 512-byte XDP stack frame.
-        let src_port = pkt.src_port;
-
         // The fragment stage runs outside the generation check: the aggregation
         // key's port depends on it as well (E6-c will fill non-first-fragment
         // ports from the first-fragment cache).
-        let mut fields = MatchFields {
-            src: pkt.src,
-            dst: pkt.dst,
-            dst_port: pkt.dst_port,
-            family: pkt.family,
-            protocol: pkt.protocol,
-            flags: 0,
-            pad: 0,
-        };
         frag_resolve(&mut fields);
 
         let decision = resolve_decision(config.config_generation, config.default_action, &fields);
