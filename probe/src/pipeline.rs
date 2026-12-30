@@ -56,6 +56,18 @@ pub struct KernelCounters {
     pub sample_failed: u64,
     pub agg_overflow: u64,
     pub config_missing: u64,
+    pub flow: FlowCounters,
+}
+
+/// Outcomes of flow observation, summed over all CPUs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowCounters {
+    pub first: u64,
+    pub repeat: u64,
+    pub expired: u64,
+    pub unknown: u64,
+    pub update_failed: u64,
+    pub replaced: u64,
 }
 
 /// Everything the process reports when it exits.
@@ -384,12 +396,18 @@ impl Session {
     /// it appearing exactly once.
     pub fn log_metrics(&self, kernel: KernelCounters, scan_ms: u64, scan_interval_ms: u64) {
         info!(
-            "metrics: packets_total={} agg_keys={} agg_overflow={} sample_failed={} late_dropped={} scan_ms={scan_ms} scan_interval_ms={scan_interval_ms}",
+            "metrics: packets_total={} agg_keys={} agg_overflow={} sample_failed={} late_dropped={} scan_ms={scan_ms} scan_interval_ms={scan_interval_ms} flow_first={} flow_repeat={} flow_expired={} flow_unknown={} flow_update_failed={} flow_replaced={}",
             kernel.packets_total,
             self.agg_len(),
             kernel.agg_overflow,
             kernel.sample_failed,
             self.late_dropped(),
+            kernel.flow.first,
+            kernel.flow.repeat,
+            kernel.flow.expired,
+            kernel.flow.unknown,
+            kernel.flow.update_failed,
+            kernel.flow.replaced,
         );
     }
 }

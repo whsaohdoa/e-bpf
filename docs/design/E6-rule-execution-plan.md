@@ -325,6 +325,8 @@ apply_config(cfg, rules):
 
 ## 12. 开放项与后续任务（forward-compat）
 
+TCP/UDP 单接口 ingress 的只观测实现及进入规则前的待定策略见[流观测契约](E7-ingress-flow-observation.md)。
+
 1. `E-08/E-09` 是否进默认 e2e（带特权容器；当前默认 `cargo xtask e2e` 覆盖 E-01..E-07）。
 2. PR1 合入时 `CONFIG_VERSION` 已变 2，是否需要先在 `STATUS.md` 记一条“main 上出现 version=2 但 generation 恒 0”的过渡说明。
 3. `dst_ports` 上限 8 是否写进契约 §6.2 正文（而不是只在校验表备注）。

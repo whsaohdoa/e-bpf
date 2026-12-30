@@ -99,12 +99,13 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | `RULES` | `Array` | 2 | `u32` 索引 | `RuleTable`（2312 B） | agent 更新时先写入并校验下一代槽位，再切换 CONFIG |
 | `AGG` | `PerCpuHashMap` | 131072 | `AggKey`（56 B） | `AggValue`（32 B） | 每 CPU 独立计数；窗口结束后由用户态读走并删除 |
 | `SAMPLES` | `RingBuf` | 256 KiB | — | `SampleEvent`（64 B） | 每 CPU 每窗口每键最多一条首包样本 |
-| `STATS` | `PerCpuArray` | 8 | `u32` 索引 | `u64` | per-CPU 计数器，索引见下表 |
+| `FLOWS` | `Array` | 16384 个桶，关闭时 1 个 | `u32` 桶索引 | 200 B，含锁及 4 个流槽 | TCP/UDP 共用，容量上限 65536 流 |
+| `STATS` | `PerCpuArray` | 14 | `u32` 索引 | `u64` | per-CPU 计数器，索引见下表 |
 
 **本阶段没有 `DROPS` map**：样本预留失败已并入 `STATS[STATS_SAMPLE_FAILED]`，退出统计
 里的 `kernel_dropped` 就是它，字段名沿用旧实现以兼容验证脚本。
 
-`STATS` 共 12 槽，索引由 `probe-common` 定义：
+`STATS` 的索引由 `probe-common` 定义。
 
 | 索引 | 常量 | 含义 |
 |---:|---|---|
@@ -113,7 +114,13 @@ xtask/          开发入口 `cargo xtask`：分层测试、BPF 构建、e2e、�
 | 2 | `STATS_SAMPLE_FAILED` | 样本 ringbuf 预留失败次数（= 退出统计的 `kernel_dropped` / `sample_failed`） |
 | 3 | `STATS_CONFIG_MISSING` | 使用回退配置的包数（不进入固定 stdout 行，供扩展） |
 | 4 | `STATS_FRAG_FIRST` | 已识别的 IPv4/IPv6 首片数，可从 map 读取 |
-| 5–11 | 预留 | 后续分片缓存与策略使用其中的槽位 |
+| 5–7 | 分片缓存预留 | 后续分片缓存与策略使用 |
+| 8 | `STATS_FLOW_FIRST` | 新建方向流槽，包含淘汰后重新出现的流 |
+| 9 | `STATS_FLOW_REPEAT` | 命中尚在空闲 TTL 内的同向元组 |
+| 10 | `STATS_FLOW_EXPIRED` | 命中已超时的同向流槽，重新开始观察 |
+| 11 | `STATS_FLOW_UNKNOWN` | `PASS` 的 IP 包无法取得可靠 TCP/UDP 元组 |
+| 12 | `STATS_FLOW_UPDATE_FAILED` | 可追踪包无法取得流桶，跳过更新 |
+| 13 | `STATS_FLOW_REPLACED` | 首次观测复用了已有流槽，属于 `FLOW_FIRST` 的子集 |
 
 > **内存注意**：`AGG` 是 per-CPU 哈希，值区大小按 CPU 数放大。本环境（20 vCPU）
 > 实测 `bpftool map show`：`AGG` memlock = **100,664,832 B（96.0 MiB，约 768 B/元素）**，
@@ -306,6 +313,7 @@ Ethernet(14B) → [802.1Q/802.1ad ×2，各 4B] → ethertype ┬ 0x0800 → IPv
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--iface <dev>` | `lo` | attach XDP 的网卡；一个进程只 attach 一个接口 |
+| `--flow-tracking` | 关闭 | 观测通过规则的 TCP/UDP ingress 流，见[流观测契约](docs/design/E7-ingress-flow-observation.md) |
 | `--out <path>` | `/workspace/packets.csv` | 样本 CSV；父目录自动创建 |
 | `--agg-out <path>` | `/workspace/aggregates.csv` | 聚合 CSV；父目录自动创建 |
 | `--sink <csv>` | `csv` | 存储后端；`csv` 是当前唯一实现 |

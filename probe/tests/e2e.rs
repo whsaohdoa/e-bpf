@@ -1,11 +1,11 @@
-//! Privileged end-to-end cases E-01..E-09 (TEST-PLAN §5.4).
+//! Privileged end-to-end cases E-01..E-09 and E-12 (TEST-PLAN §5.4).
 //!
 //! These cases need root, an XDP-capable kernel and the ability to create veth
 //! pairs, so they are `#[ignore]`d: a plain `cargo test` never picks them up and
 //! the unprivileged L0–L2 gates stay unchanged.  Run them with
 //!
 //! ```text
-//! cargo xtask e2e              # all nine cases, two build passes, -j 4
+//! cargo xtask e2e              # all ten cases, two build passes, -j 4
 //! cargo xtask e2e --case e03   # one case
 //! ```
 //!
@@ -13,6 +13,7 @@
 //! kernel counter and fails on timeout, so there is no fixed sleep anywhere and
 //! `-j 4` is safe — each case owns its veth pair and its own artifact directory.
 
+mod e2e_flow;
 mod e2e_support;
 
 use std::{collections::BTreeSet, fs, io, net::UdpSocket, path::Path};
@@ -716,9 +717,14 @@ fn case_e08_rule_block() {
 }
 
 fn attach_csv_probe(env: &Env, window_ns: u64) -> Probe {
+    attach_flow_probe(env, window_ns, false)
+}
+
+fn attach_flow_probe(env: &Env, window_ns: u64, flow_tracking: bool) -> Probe {
     let clock = wall_clock().unwrap();
     let options = ProbeOptions {
         iface: env.pair.probe_iface().to_owned(),
+        flow_tracking,
         sink: SinkKind::Csv,
         out: env.samples_csv(),
         agg_out: env.aggregates_csv(),

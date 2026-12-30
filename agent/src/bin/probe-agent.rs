@@ -174,6 +174,10 @@ struct Opt {
     )]
     scan_ms: u64,
 
+    /// Observe passed TCP/UDP flows at ingress.
+    #[arg(long, env = "PROBE_AGENT_FLOW_TRACKING")]
+    flow_tracking: bool,
+
     /// Report samples to the control plane (`on`) or only aggregate windows
     /// (`off`, which makes the pipeline skip sample conversion too).
     #[arg(
@@ -328,6 +332,7 @@ impl SpoolLegacy {
 /// The validated command line: paths turned into bytes, defaults resolved.
 struct Settings {
     iface: String,
+    flow_tracking: bool,
     endpoint: String,
     ca_pem: Vec<u8>,
     cert_pem: Vec<u8>,
@@ -417,6 +422,7 @@ impl Opt {
 
         Ok(Settings {
             iface: self.iface,
+            flow_tracking: self.flow_tracking,
             endpoint: self.control_endpoint,
             ca_pem,
             cert_pem,
@@ -454,6 +460,7 @@ impl Settings {
         };
         ProbeOptions {
             iface: self.iface.clone(),
+            flow_tracking: self.flow_tracking,
             sink: SinkKind::Csv,
             out,
             agg_out,

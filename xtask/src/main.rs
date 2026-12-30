@@ -75,7 +75,7 @@ commands:
   test [--layer l0|l1|l2|agent|all]
                                 run the test layers (default: all)
   bpf                           build the eBPF object; nightly is the default toolchain
-  e2e [--case ID] [--jobs N]    run the privileged L3 driver (E-01..E-09)
+  e2e [--case ID] [--jobs N]    run the privileged L3 driver (E-01..E-09, E-12)
   e2e --legacy [--script NAME]  run the leftover bash suite (verification/run_perf.sh)
   send --iface IF [--frames D] [--count N] [--only accept|reject|all]
                                 replay the fixture frame matrix through AF_PACKET
@@ -333,8 +333,8 @@ const E2E_WORKSPACE: &str = "/workspace";
 const LEGACY_SCRIPTS: [&str; 1] = ["run_perf.sh"];
 
 /// Test function suffixes in `probe/tests/e2e.rs`, in execution order.
-const E2E_CASES: [&str; 9] = [
-    "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08", "e09",
+const E2E_CASES: [&str; 10] = [
+    "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08", "e09", "e12",
 ];
 
 /// Cases that need the `small-maps` data path (AGG shrunk to 1024 entries):
@@ -358,7 +358,7 @@ fn normalize_case(case: &str) -> Result<String, String> {
         Ok(padded)
     } else {
         Err(format!(
-            "unknown e2e case `{case}`: expected one of E-01..E-09\n\n{USAGE}"
+            "unknown e2e case `{case}`: expected one of E-01..E-09, E-12\n\n{USAGE}"
         ))
     }
 }
@@ -558,9 +558,11 @@ fn bpf(args: &[String]) -> Result<ExitCode, String> {
     command
         .current_dir(workspace_root())
         .args(["run", &toolchain, "cargo"])
-        .args(["build", "-p", "probe-ebpf"])
+        .args(["rustc", "-p", "probe-ebpf", "--bin", "probe"])
         .args(["--target", "bpfel-unknown-none"])
-        .args(["-Z", "build-std=core"]);
+        .args(["-Z", "build-std=core"])
+        // The verifier identifies the flow table's bucket locks through BTF.
+        .args(["--", "-C", "debuginfo=2", "-C", "link-arg=--btf"]);
     run(
         command,
         &format!("BPF object build with toolchain `{toolchain}`"),
