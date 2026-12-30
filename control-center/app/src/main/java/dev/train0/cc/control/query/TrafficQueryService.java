@@ -207,8 +207,9 @@ public class TrafficQueryService {
         Instant windowStart = TrafficQueryParser.instant(query.get("window_start"), "window_start");
         int limit = TrafficQueryParser.limit(query.get("limit"), 100, 200);
         CursorCodec.SamplesCursor cursor = decodeSamplesCursor(query.get("cursor"));
+        Long windowId = TrafficQueryParser.optionalWindowId(query.get("window_id"));
 
-        List<SampleRow> rows = repository.samples(agentIds, windowStart, limit + 1, cursor);
+        List<SampleRow> rows = repository.samples(agentIds, windowStart, windowId, limit + 1, cursor);
         boolean hasMoreRaw = rows.size() > limit;
 
         List<TrafficQueryResponses.SampleItem> items = new ArrayList<>(Math.min(rows.size(), limit));

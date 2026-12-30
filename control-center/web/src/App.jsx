@@ -1,101 +1,90 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
+import { getJson, useRead } from './api.js'
+import { DataTable, Facts, QueryStatus } from './ReadViews.jsx'
+import Traffic from './Traffic.jsx'
+import { formatters, languageKey, languages, preferredLanguage, translator } from './i18n/index.mjs'
 
-async function getJson(path) {
-  const res = await fetch(path, { headers: { Accept: 'application/json' } })
-  if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`)
-  return res.json()
-}
+const loadMachines = signal => Promise.all([
+  getJson('/api/health', signal), getJson('/api/machines', signal),
+])
 
-export default function App() {
-  const [health, setHealth] = useState(null)
-  const [machines, setMachines] = useState([])
-  const [error, setError] = useState(null)
-  const [busy, setBusy] = useState(false)
-
-  const load = useCallback(async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      const [h, m] = await Promise.all([getJson('/api/health'), getJson('/api/machines')])
-      setHealth(h)
-      setMachines(m)
-    } catch (e) {
-      setError(e.message)
-    } finally {
-      setBusy(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    load()
-  }, [load])
-
+function Machines({ t, fmt }) {
+  const read = useRead(loadMachines)
+  const [health, machines] = read.data ?? []
   return (
     <main>
-      <header>
-        <h1>Train 0 控制中心</h1>
-        <p className="sub">管理面骨架 · 只读视图 · 认证与授权在 S1-2 落地</p>
-        <button onClick={load} disabled={busy}>
-          {busy ? '刷新中…' : '刷新'}
-        </button>
+      <header className="section-heading">
+        <h1>{t('machines')}</h1>
+        <button type="button" onClick={read.refresh}>{t('refresh')}</button>
       </header>
-
-      {error && (
-        <section className="error">
-          <strong>请求失败</strong>
-          <code>{error}</code>
-          <span>后端未就绪或 /api 代理未生效。</span>
-        </section>
-      )}
-
+      <QueryStatus read={read} t={t} />
       {health && (
         <section className="card">
-          <h2>服务</h2>
-          <dl>
-            <dt>service</dt>
-            <dd>{health.service}</dd>
-            <dt>role</dt>
-            <dd>{health.role}</dd>
-            <dt>version</dt>
-            <dd>{health.version}</dd>
-            <dt>utc</dt>
-            <dd>{health.utc}</dd>
-          </dl>
+          <h2>{t('service')}</h2>
+          <Facts entries={[
+            [t('service'), health.service], [t('role'), health.role], [t('version'), health.version], [t('utc'), fmt.date(health.utc)],
+          ]} />
         </section>
       )}
-
-      <section className="card">
-        <h2>机器 ({machines.length})</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>id</th>
-              <th>名称</th>
-              <th>组</th>
-              <th>状态</th>
-              <th>最后心跳</th>
-            </tr>
-          </thead>
-          <tbody>
-            {machines.map((m) => (
-              <tr key={m.id}>
-                <td><code>{m.id}</code></td>
-                <td>{m.name}</td>
-                <td>
-                  {m.group_name} <span className="muted">({m.group_id})</span>
-                </td>
-                <td><span className={`badge ${m.status}`}>{m.status}</span></td>
-                <td className="muted">{m.last_seen ?? '—'}</td>
-              </tr>
-            ))}
-            {machines.length === 0 && (
-              <tr>
-                <td colSpan="5" className="muted">没有数据</td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </section>
+      {machines && (
+        <section className="card">
+          <h2>{t('machines')} ({fmt.number(machines.length)})</h2>
+          {machines.length ? (
+            <DataTable columns={['machine', 'name', 'group', 'status', 'lastSeen'].map(t)}>
+              {machines.map(machine => (
+                <tr key={machine.id}>
+                  <td><code>{machine.id}</code></td><td>{machine.name}</td>
+                  <td>{machine.group_name} <span className="muted">({machine.group_id})</span></td>
+                  <td><span className={`badge ${machine.status}`}>{t(machine.status)}</span></td>
+                  <td className="muted">{fmt.date(machine.last_seen)}</td>
+                </tr>
+              ))}
+            </DataTable>
+          ) : <p className="muted">{t('noMachines')}</p>}
+        </section>
+      )}
     </main>
+  )
+}
+
+const currentPage = () => window.location.hash === '#traffic' ? 'traffic' : 'machines'
+
+export default function App() {
+  const [page, setPage] = useState(currentPage)
+  const [visitedTraffic, setVisitedTraffic] = useState(() => currentPage() === 'traffic')
+  const [language, setLanguage] = useState(() => preferredLanguage(localStorage.getItem(languageKey), navigator.languages))
+  const t = translator(language)
+  const fmt = formatters(language, t)
+
+  useEffect(() => {
+    document.documentElement.lang = language
+    document.title = t('controlCenter')
+    localStorage.setItem(languageKey, language)
+  }, [language])
+
+  useEffect(() => {
+    const navigate = () => {
+      const next = currentPage()
+      setPage(next)
+      if (next === 'traffic') setVisitedTraffic(true)
+    }
+    window.addEventListener('hashchange', navigate)
+    return () => window.removeEventListener('hashchange', navigate)
+  }, [])
+
+  return (
+    <>
+      <nav className="app-nav" aria-label={t('navigation')}>
+        <strong>{t('controlCenter')}</strong>
+        {['machines', 'traffic'].map(item => (
+          <a key={item} href={`#${item}`} aria-current={item === page ? 'page' : undefined}>{t(item)}</a>
+        ))}
+        <select aria-label={t('language')} value={language} onChange={event => setLanguage(event.target.value)}>
+          {Object.entries(languages).map(([tag, entry]) => <option key={tag} value={tag} lang={tag}>{entry.label}</option>)}
+        </select>
+      </nav>
+      {page === 'machines' && <Machines t={t} fmt={fmt} />}
+      {visitedTraffic && <div hidden={page !== 'traffic'}><Traffic active={page === 'traffic'} t={t} fmt={fmt} /></div>}
+    </>
   )
 }

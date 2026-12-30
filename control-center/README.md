@@ -73,6 +73,19 @@ bash scripts/down.sh --wipe   # 停栈并删数据卷（重跑 initdb 的唯一�
 `make up / smoke / p95 / audit-check / migrate DB=mgmt N=1 / psql DB=mgmt / k3d-up` 是同一批脚本
 的别名；Windows 没有 make 时直接用 `bash scripts/*.sh`。
 
+### 流量页（S2-7）
+
+在隔离的本地 Compose 开发环境中，于启动前设置 `CC_TRAFFIC_DEV_ENABLED=true`，打开
+[`/#traffic`](http://127.0.0.1:8080/#traffic)。浏览器通过管理面的 `/api/traffic/*` 发起只读查询，
+管理面通过部署内的 `http://cc-control:8080` 调用控制面。机器名称来自管理库，Agent 与机器的绑定来自
+控制库的 `control.agent.machine_id`，用机器 ID 精确关联。仅控制库有绑定记录时仍显示该机器 ID。
+窗口事实和实际判决来自上报，历史规则用上报版本解析，样本五元组按上报值展示。
+
+Compose 和 k3d 默认关闭流量查询，管理面返回 `403 traffic_access_restricted`。共享部署启用前需接入
+管理面会话认证及组读取权限，按调用者权限生成可见的机器和 Agent 列表，并在服务端对目录、配置状态、
+所有聚合、窗口与样本请求逐次校验 Agent 范围。Agent mTLS 用于上报身份；管理面调用者权限由管理面会话提供。
+查询字段与分页规则见[查询契约](docs/query-api.md)，画板及差异见[S2-7 设计记录](../docs/design/s2-7-traffic/README.md)。
+
 ## 4. k3d
 
 ```bash

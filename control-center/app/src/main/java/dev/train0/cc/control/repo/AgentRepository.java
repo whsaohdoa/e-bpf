@@ -2,6 +2,7 @@ package dev.train0.cc.control.repo;
 
 import dev.train0.cc.control.AgentIdentityLookup;
 import dev.train0.cc.control.AgentPrincipal;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -58,6 +59,18 @@ public class AgentRepository implements AgentIdentityLookup {
 
     public record ConfigStatusRow(String machineId, String groupId, String status,
                                   String capabilities, Integer appliedVersion) {}
+
+    @Transactional(readOnly = true)
+    public List<AgentEntry> directory() {
+        return jdbc.query("""
+                select agent_id, machine_id, group_id from control.agent order by agent_id
+                """, (rs, rowNum) -> new AgentEntry(rs.getString("agent_id"),
+                        rs.getString("machine_id"), rs.getString("group_id")));
+    }
+
+    public record AgentEntry(@JsonProperty("agent_id") String agentId,
+                             @JsonProperty("machine_id") String machineId,
+                             @JsonProperty("group_id") String groupId) {}
 
     /**
      * Binds the machine id on first registration and refreshes the enrollment facts afterwards.

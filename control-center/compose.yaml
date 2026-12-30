@@ -54,6 +54,8 @@ services:
     image: cc-java:dev
     environment:
       CC_ROLE: mgmt
+      CC_TRAFFIC_DEV_ENABLED: ${CC_TRAFFIC_DEV_ENABLED:-false}
+      CC_CONTROL_QUERY_URL: http://cc-control:8080
       CC_VERSION: ${CC_VERSION:-0.1.0-dev}
       CC_DB_URL: jdbc:postgresql://cc-pg:5432/mgmt
       CC_DB_SCHEMA: mgmt
